@@ -67,6 +67,10 @@ second lock; without it a cell has one lock and says so on start.
 only programs with an AppArmor profile create user namespaces;
 `rsandbox doctor` says when that is the problem, and
 [docs/architecture.md](docs/architecture.md#requirements) says what to do.
+Where rSandBox itself runs, `/proc` must be whole: a container that masks
+paths under it, as Docker does by default, has to be started with
+`--security-opt systempaths=unconfined`, or the kernel lets no cell have a
+`/proc` of its own. `rsandbox doctor` says so too.
 
 ## What a cell is
 

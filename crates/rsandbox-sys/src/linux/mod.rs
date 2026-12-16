@@ -344,6 +344,33 @@ pub fn filesystem_type(path: &CStr) -> io::Result<u64> {
     Ok(stats.f_type as u64)
 }
 
+/// How to ask for a new mount over one that is in view, as a kernel wants
+/// when it lets a process without privileges mount a procfs at all: read-only
+/// when that one is, and with its way of updating access times. The bits are
+/// those of the `flags` of `mount`.
+pub fn mount_flags(path: &CStr) -> io::Result<libc::c_ulong> {
+    // SAFETY: a zeroed `statvfs` is a valid value for the kernel to overwrite.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid string and `stats` is a valid, writable struct.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } < 0 {
+        return Err(last_error());
+    }
+    // A mount that updates access times none of the two ways does it strictly.
+    let atime = if stats.f_flag & libc::ST_NOATIME != 0 {
+        libc::MS_NOATIME
+    } else if stats.f_flag & libc::ST_RELATIME != 0 {
+        libc::MS_RELATIME
+    } else {
+        libc::MS_STRICTATIME
+    };
+    let readonly = if stats.f_flag & libc::ST_RDONLY != 0 {
+        libc::MS_RDONLY
+    } else {
+        0
+    };
+    Ok(atime | readonly)
+}
+
 /// Which side of a `fork` this process is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fork {

@@ -49,14 +49,13 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
   options, resolves the host paths, forks the stage, passes stop requests on,
   waits, and reports the end with its exit code.
 * **The stage** enters the namespaces, builds the root, attaches the grants,
-  lets go of the host, forks `init`, and waits for it. It is charged to the
-  cell's user namespace for as long as the cell lives, and it never runs again
-  after the fork.
+  forks `init`, and waits for it. It is charged to the cell's user namespace
+  for as long as the cell lives, and it never runs again after the fork.
 * **`init`** is the first process of the cell's PID namespace. It mounts
-  `/proc`, hides itself, closes both locks on itself and on everything it will
-  start, forks the command, and then does two things only: pass stop requests
-  on, and take notice of every process that ends, so that nothing the command
-  leaves behind stays as a zombie.
+  `/proc`, lets go of the host's root, hides itself, closes both locks on
+  itself and on everything it will start, forks the command, and then does two
+  things only: pass stop requests on, and take notice of every process that
+  ends, so that nothing the command leaves behind stays as a zombie.
 * **The command** is PID 2. It runs as the launcher's user, in a session of its
   own, with no controlling terminal.
 
@@ -101,9 +100,9 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
     directory, a device file, a socket, or another file.
 11. **Bring up the cell's loopback.**
 12. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
-    `nodev`, and make a `proc` directory in it.
+    `nodev`, and make two directories in it, `proc` and `.host`.
 13. **Change root.** `pivot_root` puts the empty root in place and parks the
-    host's root at `/proc`, the one mount point that `init` fills next.
+    host's root at `/.host`.
 14. **Attach the grants, in mount order**, from the descriptors the stage holds:
     a bind mount for each, recursive for a directory, so that mounts the host
     has under it come along and are locked with it. A read-only grant is made
@@ -115,14 +114,19 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 17. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
     from the host, a `devpts` of the cell's own, the links programs expect
     around them, and a `/dev/shm` of its own.
-18. **Let go of the host's root** and of every descriptor the stage held. Once
-    the grants are attached they are of no use to anyone, and no process of the
-    cell may hold one: through `/proc`, a process's descriptors are files of
-    its own.
+18. **Let go of every descriptor the stage held.** Once the grants are attached
+    they are of no use to anyone, and no process of the cell may hold one:
+    through `/proc`, a process's descriptors are files of its own. The host's
+    root stays where it is parked until `init` has mounted `/proc` (step 19).
 
 ### In `init`
 
-19. **Mount `/proc`** of the cell's PID namespace: `nosuid`, `nodev`, `noexec`.
+19. **Mount `/proc`** of the cell's PID namespace, `nosuid`, `nodev`, `noexec`,
+    while the host's `/proc` is still in view and asked for as that one was
+    mounted: read-only if it is, with its way of updating access times. The
+    kernel insists on both (section 11, fact 10). Then let go of the host's
+    root and remove the place it waited at. If the kernel still refuses, the
+    message names what is mounted under the host's `/proc`.
 20. **Start a session of its own.** No controlling terminal, ever.
 21. **Hide itself.** `init` is marked as not dumpable, so that nothing in the
     cell may look at it through `/proc`: not its descriptors, not its program,
@@ -345,7 +349,8 @@ metal.
 
 ## 11. Kernel facts the design relies on
 
-Each was measured in a cell on kernel 6.18, or read in the kernel's source.
+Each was measured in a cell on kernel 6.18 or 7.0, or read in the kernel's
+source.
 
 1. **A read-only mount is not applied to a special file.** `do_dentry_open`
    asks whether the mount is writable only for a regular file. A device file
@@ -375,6 +380,18 @@ Each was measured in a cell on kernel 6.18, or read in the kernel's source.
 9. **In an unprivileged mount namespace, a bind mount without `MS_REC` of a
    mount that has submounts is refused**, and the flags `rdonly`, `nosuid`,
    `nodev`, `noexec` are locked when a mount propagates into one.
+10. **A procfs is mounted by a process without privileges only where a whole
+    procfs is in view**, with nothing mounted over any of it, and only when it
+    is asked for as that one was mounted: read-only if it is, and with the same
+    way of updating access times (`fs/namespace.c`, `mount_too_revealing`).
+    Measured on kernel 7.0: with the host's root let go of first, `mount` of a
+    procfs is refused `EPERM`; with the host's `/proc` in view it works; asked
+    for another atime mode than the host's, it is refused. Inside a container
+    that masks paths under `/proc`, as Docker does by default, it is refused
+    even then, and it works when that container was started with
+    `--security-opt systempaths=unconfined`. One kernel did not hold the first
+    part: the 6.18 that WSL2 ships let the mount through with no procfs in
+    view, which is how the order came to be wrong on every other kernel.
 
 ## 12. Requirements
 
@@ -395,6 +412,12 @@ Each was measured in a cell on kernel 6.18, or read in the kernel's source.
   in `/etc/apparmor.d/`, or lifts the restriction with
   `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Shipping that
   profile with the package is on the roadmap.
+* **A whole `/proc`.** The kernel lets a process without privileges mount a
+  `/proc` of its own only where a whole one is in view (section 11, fact 10).
+  A container that masks paths under `/proc`, as Docker does by default, gives
+  its programs none: start it with `--security-opt systempaths=unconfined`.
+  `rsandbox doctor` mounts one the way a cell does, and names the sub-mounts
+  when the kernel refuses.
 * **No privileges are used**, and none are asked for. Started by root, the
   launcher maps root to root: the cell's processes are root on the files they
   are given.

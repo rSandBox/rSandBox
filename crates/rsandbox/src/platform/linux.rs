@@ -33,6 +33,7 @@ fn probes() -> Vec<Probe> {
         namespace("user namespace", "unshare-user"),
         mount_namespace(),
         namespace("PID namespace", "unshare-user-pid"),
+        own_proc(),
         namespace("network namespace", "unshare-user-net"),
         namespace("IPC namespace", "unshare-user-ipc"),
         namespace("UTS namespace", "unshare-user-uts"),
@@ -247,7 +248,43 @@ fn child(probe: &str, arg: Option<&str>) -> Result<String, String> {
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if output.status.success() {
         Ok(text)
+    } else if namespaces_restricted() {
+        Err(format!("{text}; {NAMESPACE_ADVICE}"))
     } else {
         Err(text)
+    }
+}
+
+/// Whether this system's AppArmor lets only programs with a profile create
+/// user namespaces, as Ubuntu's does by default since 24.04.
+fn namespaces_restricted() -> bool {
+    util::read_line("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_some_and(|value| value == "1")
+}
+
+/// What to do about that setting.
+const NAMESPACE_ADVICE: &str = "this system's AppArmor lets only programs with a profile \
+     create user namespaces (kernel.apparmor_restrict_unprivileged_userns is 1): give \
+     this program a profile, or lift the setting as an administrator; \
+     docs/architecture.md says how";
+
+/// A `/proc` for a PID namespace of its own, as every cell mounts one. Without
+/// it there is no cell.
+fn own_proc() -> Probe {
+    let name = "the cell's own /proc";
+    let dir = std::env::temp_dir().join(format!("rsandbox-probe-{}-proc", std::process::id()));
+    if let Err(error) = std::fs::create_dir(&dir) {
+        return Probe::new(
+            name,
+            Status::Unknown,
+            format!("could not create {}: {error}", dir.display()),
+        );
+    }
+    let outcome = child("mount-own-proc", dir.to_str());
+    // Only the directory itself is removed: the mount left with its namespace.
+    drop(std::fs::remove_dir(&dir));
+    match outcome {
+        Ok(note) => Probe::new(name, Status::Ok, note),
+        Err(error) => Probe::new(name, Status::Missing, error),
     }
 }

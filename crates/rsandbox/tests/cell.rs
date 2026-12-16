@@ -323,6 +323,11 @@ fn unavailable() -> Option<&'static str> {
             125 if ran.err.contains("does not let the user create namespaces") => {
                 Some("this system does not let the user create user namespaces".to_string())
             }
+            // A /proc with sub-mounts over it, as containers mask theirs: the
+            // kernel lets no cell mount one of its own there.
+            125 if ran.err.contains("/proc has sub-mounts") => {
+                Some("this host's /proc has sub-mounts over it".to_string())
+            }
             _ => panic!(
                 "a cell with no grants but the system could not be run: {}",
                 ran.describe()

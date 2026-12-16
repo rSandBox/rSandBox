@@ -125,9 +125,12 @@ impl Unlocks {
     }
 }
 
-/// Where the host's root waits while the grants are attached to the cell's.
-/// It is the one mount point that is filled after they are.
-const OLD_ROOT: &str = "/proc";
+/// Where the host's root waits while the cell is built. It is gone before
+/// anything runs in the cell.
+const OLD_ROOT: &str = "/.host";
+
+/// The cell's own process table, mounted by its `init`.
+const PROC: &str = "/proc";
 
 /// The device files every cell gets. They hold no information and reach no hardware.
 const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
@@ -538,15 +541,13 @@ fn prepare(plan: &Plan, alive: &OwnedFd) -> io::Result<()> {
     if sys::process_id() != 1 {
         return Err(io::Error::other("the cell got no PID namespace of its own"));
     }
+    step("mounting /proc", mount_procfs())?;
+    // Only now: the kernel lets a process without privileges mount a procfs
+    // only where a whole one is in view, and the host's was that one.
+    step("letting go of the host's root", sys::unmount(c"/.host"))?;
     step(
-        "mounting /proc",
-        sys::mount(
-            Some(c"proc"),
-            c"/proc",
-            Some(c"proc"),
-            sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
-            None,
-        ),
+        "removing the place of the host's root",
+        std::fs::remove_dir(OLD_ROOT),
     )?;
     sys::die_on_parent_death()?;
     // The parent-death signal cannot cover the moment before it was asked
@@ -563,6 +564,79 @@ fn prepare(plan: &Plan, alive: &OwnedFd) -> io::Result<()> {
     // could otherwise open its descriptors as files of its own.
     step("hiding this process from the cell", sys::set_undumpable())?;
     lock(plan)
+}
+
+/// Mount the cell's own `/proc`: the process table of its PID namespace and
+/// nothing of any other.
+///
+/// The kernel lets a process without privileges mount a procfs only where a
+/// procfs is in view already, with nothing mounted over any of it, and only
+/// when asked for the same way that one was: read-only if it is, and with its
+/// way of updating access times. The host's is still in view here, under the
+/// root that waits at `OLD_ROOT`.
+fn mount_procfs() -> io::Result<()> {
+    let shown = Path::new(OLD_ROOT).join("proc");
+    // When nothing is in view under that name, the kernel's answer says so
+    // better than this failure to look.
+    let asked = sys::mount_flags(&c(&shown)?).unwrap_or(0);
+    sys::mount(
+        Some(c"proc"),
+        c"/proc",
+        Some(c"proc"),
+        sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC | asked,
+        None,
+    )
+    .map_err(said_procfs)
+}
+
+/// Say why the kernel would not mount the cell's `/proc`, when the host's
+/// `/proc` is what stands in the way.
+fn said_procfs(error: io::Error) -> io::Error {
+    if error.raw_os_error() != Some(sys::EPERM) {
+        return error;
+    }
+    let table = std::fs::read_to_string(Path::new(OLD_ROOT).join("proc/self/mountinfo"));
+    let prefix = format!("{OLD_ROOT}/proc/");
+    let over: Vec<String> = table
+        .iter()
+        .flat_map(|table| table.lines())
+        .filter_map(|line| line.split_whitespace().nth(4))
+        .filter_map(|point| point.strip_prefix(&prefix))
+        .map(|under| format!("{PROC}/{under}"))
+        .collect();
+    if over.is_empty() {
+        return error;
+    }
+    io::Error::other(format!(
+        "{error}. The host's /proc has sub-mounts over it ({}), and this kernel lets a \
+         process without privileges mount a /proc of its own only where a whole one is \
+         in view. Start the container with --security-opt systempaths=unconfined, or \
+         run rSandBox where /proc is whole",
+        over.join(", ")
+    ))
+}
+
+/// What to do about a system that forbids programs without privileges the
+/// namespaces a cell is made of.
+fn said_namespaces(error: &io::Error) -> String {
+    let apparmor =
+        crate::platform::util::read_line("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_some_and(|value| value == "1");
+    if apparmor {
+        format!(
+            "{error}. This system does not let the user create namespaces: its AppArmor \
+             lets only programs with a profile do it \
+             (kernel.apparmor_restrict_unprivileged_userns is 1). Give this program a \
+             profile, or lift the setting as an administrator; docs/architecture.md \
+             says how"
+        )
+    } else {
+        format!(
+            "{error}. This system does not let the user create namespaces: look at \
+             kernel.unprivileged_userns_clone, or at an AppArmor restriction as on \
+             Ubuntu 24.04"
+        )
+    }
 }
 
 /// Close both locks on this process and on everything it will start.
@@ -631,7 +705,7 @@ fn landlock(plan: &Plan) -> io::Result<()> {
     // The skeleton may be crossed and listed: it holds nothing but the grants.
     allow(Path::new("/"), lock::EXECUTE | lock::READ_DIR)?;
     // Executing `/proc/self/exe` is how many a program starts itself again.
-    allow(Path::new(OLD_ROOT), dir_read)?;
+    allow(Path::new(PROC), dir_read)?;
     for grant in &plan.grants {
         let (read, write) = if grant.directory {
             (dir_read, dir_write)
@@ -825,11 +899,7 @@ fn enter_namespaces() -> io::Result<()> {
         }
     }
     if refused.raw_os_error() == Some(sys::EPERM) {
-        return Err(io::Error::other(format!(
-            "{refused}. This system does not let the user create namespaces: \
-             look at kernel.unprivileged_userns_clone, or at an AppArmor restriction \
-             as on Ubuntu 24.04"
-        )));
+        return Err(io::Error::other(said_namespaces(&refused)));
     }
     Err(refused)
 }
@@ -869,7 +939,16 @@ fn die_with(parent: sys::Process) -> io::Result<()> {
 fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
     let (uid, gid) = (sys::real_uid(), sys::real_gid());
     enter_namespaces()?;
-    step("mapping the launcher's user", map_ids(uid, gid))?;
+    step(
+        "mapping the launcher's user",
+        map_ids(uid, gid).map_err(|error| {
+            if matches!(error.raw_os_error(), Some(sys::EPERM) | Some(sys::EACCES)) {
+                io::Error::other(said_namespaces(&error))
+            } else {
+                error
+            }
+        }),
+    )?;
     step("arming the link to the launcher", die_with(launcher))?;
     // From here on, every mount stays inside this namespace.
     step("making mounts private", sys::make_mounts_private())?;
@@ -889,18 +968,22 @@ fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
             Some(c"mode=0755,size=16m"),
         ),
     )?;
-    // The old root is parked at /proc, the one mount point the init fills next.
+    // The old root waits at OLD_ROOT until the cell's /proc is mounted; /proc
+    // is an empty directory until then.
     let parked = inside(&plan.anchor, Path::new(OLD_ROOT));
     step(
         "making room for the host's root",
         std::fs::create_dir(&parked),
     )?;
+    step(
+        "making room for /proc",
+        std::fs::create_dir(inside(&plan.anchor, Path::new(PROC))),
+    )?;
     step("changing root", sys::pivot_root(&anchor, &c(&parked)?))?;
     step("entering the cell", std::env::set_current_dir("/"))?;
     // From within the cell: wherever a grant is attached, no path on the way
     // to it can lead out of it.
-    attach(plan)?;
-    step("letting go of the host's root", sys::unmount(c"/proc"))
+    attach(plan)
 }
 
 /// Name the step a failure happened in.
@@ -909,7 +992,7 @@ fn step<T>(what: &str, result: io::Result<T>) -> io::Result<T> {
 }
 
 /// Fill the empty root with the grants. The host's root waits at `OLD_ROOT`
-/// meanwhile, and is let go of when this is done.
+/// meanwhile, and is let go of once the cell's `/proc` is mounted.
 fn attach(plan: &Plan) -> io::Result<()> {
     for alias in &plan.aliases {
         std::os::unix::fs::symlink(&alias.target, &alias.name).map_err(|error| {
@@ -1683,19 +1766,21 @@ fn check_device_grant(
     Ok(())
 }
 
-/// Refuse a place that is the cell's own to fill: `/proc` altogether; and
-/// with device files, `/dev` and everything in it that the cell fills. A
-/// grant or a tmpfs there would be mounted over, or would be nothing.
+/// Refuse a place that is the cell's own to fill: `/proc` altogether; the
+/// place the host's root waits at while the cell is built; and, with device
+/// files, `/dev` and everything in it that the cell fills. A grant or a tmpfs
+/// there would be mounted over, or would be nothing.
 fn check_place(path: &Path, dev: bool) -> io::Result<()> {
     let within = |own: &str| path == Path::new(own) || path.starts_with(format!("{own}/"));
-    if within(OLD_ROOT) {
+    if within(PROC) {
         return Err(io::Error::other(
             "nothing can be mounted over the cell's own /proc",
         ));
     }
-    if path == Path::new(CLOSED) {
+    if within(OLD_ROOT) || path == Path::new(CLOSED) {
         return Err(io::Error::other(format!(
-            "'{CLOSED}' is the cell's own, while it is being built"
+            "'{}' is the cell's own, while it is being built",
+            path.display()
         )));
     }
     if !dev {
