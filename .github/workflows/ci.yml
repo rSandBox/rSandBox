@@ -42,8 +42,11 @@ jobs:
       # Ubuntu 24.04 lets unprivileged processes create user namespaces only
       # for programs with an AppArmor profile. rSandBox ships without one, so
       # that the system's own policy decides; here the restriction is lifted.
+      # A runner whose kernel has no such setting needs nothing: the tests
+      # fail on their own where they cannot run a cell.
       - name: Let unprivileged processes create user namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        shell: bash
       - run: cargo test --locked
       - run: cargo test --locked --release
       # The tests must pass when run one after another as well as at once.
