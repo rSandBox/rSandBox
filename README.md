@@ -75,6 +75,7 @@ GPUs, and no display server, toolkit or browser. Those are written in Rust.
 | [docs/rust.md](docs/rust.md) | What Rust buys, the safety architecture, a 36-item playbook, what C-to-Rust tools can and cannot do, the porting pipeline |
 | [docs/nist-alignment.md](docs/nist-alignment.md) | Each design primitive mapped to its NIST source |
 | [docs/roadmap.md](docs/roadmap.md) | Six phases with exit criteria; risks |
+| [tools/census/](tools/census/README.md) | The scripts that measured FreeBSD, kept so the numbers can be reproduced |
 
 ## Rules of the project
 
