@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security issue
+    url: https://github.com/rsh1k/rSandBox/security/advisories/new
+    about: Anything that lets a command do what its grants did not allow. Report it privately; see SECURITY.md.
+  - name: How to contribute
+    url: https://github.com/rsh1k/rSandBox/blob/main/CONTRIBUTING.md
+    about: What is welcome, what is not, and the invariants a change must keep.
+  - name: What is planned
+    url: https://github.com/rsh1k/rSandBox/blob/main/docs/roadmap.md
+    about: The order of work, and what would show each step is finished.

@@ -1,0 +1,52 @@
+name: Bug report
+description: A cell did not behave as its command line said it would, or rSandBox did not start.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If a command in a cell could do what its grants did not allow, that is a
+        security issue: please report it privately, as [SECURITY.md](https://github.com/rsh1k/rSandBox/blob/main/SECURITY.md)
+        says, and not here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: And what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command you ran
+      description: The whole `rsandbox run` line, with paths changed if they are private, and what it printed.
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `rsandbox doctor`
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: kernel
+    attributes:
+      label: Kernel and system
+      description: The output of `uname -a`, and the distribution and version.
+      render: console
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: The rSandBox version or commit
+      description: What `rsandbox --version` prints, or the commit if you built it yourself.
+    validations:
+      required: true
+  - type: textarea
+    id: smallest
+    attributes:
+      label: The smallest command that shows it
+      description: One command that anyone can run to see the problem is worth more than a description of one.

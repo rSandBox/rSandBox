@@ -1,0 +1,78 @@
+# Security policy
+
+rSandBox is for Linux. It confines a command by what the Linux kernel lets an
+ordinary user process do to itself; it does not defend the kernel.
+
+## Reporting a vulnerability
+
+Report privately through GitHub's advisory form:
+**https://github.com/rsh1k/rSandBox/security/advisories/new**
+
+Please do not open a public issue for anything exploitable. You will get an
+acknowledgement within 72 hours and an assessment within seven days. If a fix
+takes longer than that, you will be told why rather than left waiting.
+
+There is no bug bounty. Credit in the advisory and the release notes is offered
+unless you would rather stay anonymous.
+
+Include the kernel version (`uname -a`), the output of `rsandbox doctor`, the
+command line you ran, and what the command could do that its grants did not
+allow. A program that shows the problem in one command is worth more than a
+description of one.
+
+## What is in scope
+
+A cell promises that a command can touch what its grants say and nothing else.
+The interesting failures are the ones that break the promise quietly:
+
+- A command in a cell reading, changing, creating or removing anything outside
+  the grants it was given, on any kernel rSandBox supports.
+- A grant meaning something other than what the documents say: a read-only
+  grant that can be written; a device, a socket or a named pipe reachable
+  when the documents say it is closed or inert.
+- A command changing the cell's view: mounting, unmounting, changing root,
+  making a namespace, changing its own locks, or gaining privileges through
+  `exec`.
+- A command reaching another process, on the host or in another cell: seeing
+  it, signalling it, looking at it through `/proc`, or reaching its abstract
+  Unix sockets.
+- A cell that does not end with its launcher, or that leaves a process, a
+  mount or a directory behind on the host.
+- A way for a release build to open one of the locks.
+- A way to make the launcher build a different cell from the one its command
+  line describes, by changing the host while the cell is being built.
+
+## What is not in scope
+
+- **An exploit of the Linux kernel itself.** The kernel is shared with the
+  host. A cell was never meant to survive one.
+- **What the launcher's caller hands over on purpose.** A writable grant is
+  writable; a socket or a device granted by itself is reached; the standard
+  streams are passed as they are.
+- **Limits the documents state.** A named pipe in a read-only grant takes
+  writes on a kernel without Landlock; a socket in a read-only grant is closed
+  only if it is on the list, on kernels before Landlock ABI 9; a cell has no
+  limit on processor time or memory. These are in the README under "Limits,
+  stated plainly". Improving them is a pull request, not a vulnerability.
+- **A cell using up the host's resources.** There are no limits on time or
+  memory yet, as the README says.
+- **Findings that need an attacker who already controls the launcher's own
+  process, its binary, or the account that starts it.**
+- **Docker, bubblewrap or another tool's behaviour** compared with rSandBox's.
+
+## What is known and not yet proven
+
+Stated here so that a report of it is welcome and a report *about* it is not
+surprising:
+
+- The suite has run on one machine: x86-64, kernel 6.18, in WSL2. Other
+  kernels and machines have been compiled for, not run.
+- The path that lets the kernel itself close the sockets of a read-only grant
+  needs Landlock ABI 9 (Linux 7.1). It is written from the kernel's
+  documentation and has not been run on such a kernel. If you have one, please
+  run `cargo test` there and report what you see.
+
+## Supported versions
+
+Pre-1.0. Only the latest commit on `main` gets fixes; there are no releases
+yet. Fixes land on `main` and are announced in the advisory.

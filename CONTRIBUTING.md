@@ -1,0 +1,158 @@
+# Contributing to rSandBox
+
+rSandBox is a security boundary that people run thousands of times an hour,
+and it is for Linux: it has no features for Windows or macOS, and no graphical
+interface, and neither is wanted. A cell that allows one thing more than its
+grants said is worse than a cell that refuses to start. That shapes what review
+here cares about.
+
+## Setup
+
+You need Linux, Rust on the stable channel (see `rust-toolchain.toml`), and
+Python 3 if you want to regenerate the table of system calls. The cell tests
+need a kernel that lets an ordinary user create a user namespace; where the
+host does not, they say so and skip, and `rsandbox doctor` says why.
+
+```console
+$ cargo build
+$ cargo test                      # the same suite CI runs, in debug
+$ cargo test --release
+$ cargo fmt --all --check
+$ cargo clippy --locked --all-targets -- -D warnings
+$ cargo clippy --locked --release --all-targets -- -D warnings
+```
+
+Those are the commands CI runs, so a green run on your machine means a green
+one there. To be sure the suite passes one test at a time as well as all at
+once, as CI also checks: `cargo test -- --test-threads=1`.
+
+On Windows, run all of this in WSL2; that is how the first cells were built.
+
+## Invariants that are load-bearing
+
+A few things here look like ordinary code and are not. Changing one without
+noticing is the main way to break a cell quietly. Each one was learned from a
+bug, and most have a test that fails if it is broken; [architecture.md](docs/architecture.md#11-kernel-facts-the-design-relies-on)
+says what the kernel does in each case.
+
+**Two locks, and they have to agree.** Read-only is held by the mounts and by
+Landlock, independently. A new kind of grant has to say how each lock holds it,
+and the test has to take each lock off in turn. Where the kernel lets only one
+of them do the job, the grant says so, as a device granted `--ro` does, and is
+refused where that one lock is missing.
+
+**A right the Landlock ruleset does not name is restricted nowhere.** Adding a
+right to "what a writable place may do" means adding it to the ruleset, or it
+becomes allowed in read-only places too. This is why making a socket file or a
+named pipe is in the ruleset.
+
+**Grants are pinned, after the mount namespace is entered.** Name by name, no
+link followed, and held by descriptor until they are attached. A path opened
+before the namespace belongs to the old one, and the kernel refuses to mount
+from it. Anything that moves this ordering breaks every cell.
+
+**Mounts go parents first, and nothing is stacked over a closing mount.** One
+place holds one mount. The kernel will not let a file go that a mount sits on:
+a mount over a socket rSandBox has just closed makes the helper file busy and
+the cell unbuildable.
+
+**Landlock rules follow the file, not its name.** A device or a socket the
+cell already holds under one path is held under every path to it. Anything that
+grants one by itself has to check what the cell already has.
+
+**The kernel does not apply a read-only mount to a device file or a named
+pipe.** If a change lets one of those be granted in a new way, measure it
+before you trust it, in a cell, with the mount lock alone taken off.
+
+**`init` stays hidden, and the command does not.** The cell's first process is
+marked not dumpable so that nothing in the cell can look at it; the mark is
+inherited, so the command sets it back before it execs.
+
+**A lock can be taken off only in a debug build.** `RSANDBOX_TEST_UNLOCK` is
+read under `cfg(debug_assertions)` and nowhere else. A release binary must have
+no way to open a lock.
+
+**`unsafe` lives in one crate.** `rsandbox-sys` is the only place a raw Linux
+call is made: one call per function, a `// SAFETY:` line on every block. Every
+other file carries `#![forbid(unsafe_code)]`; CI refuses an `unwrap` or an
+`expect`.
+
+**It fails closed, and says why.** A cell that cannot be built is not built,
+and the error is one sentence a person or a model can act on. No silent
+fallback to a weaker cell; the one warning there is (a kernel without Landlock)
+is printed where the caller reads it.
+
+**The table of system calls is generated.** Do not edit
+`crates/rsandbox-sys/src/linux/syscalls.rs` by hand; the header of
+`tools/syscalls.py` says how to regenerate it from a kernel tag, and how to
+compare it with the `libc` crate.
+
+**Every document says it is for Linux.** A change that adds something for
+another system, or a graphical interface, is not a change to rSandBox.
+
+## Testing a change
+
+* **A test should fail if the change is reverted.** Several bugs here were
+  found by tests that passed without exercising anything. Check yours by
+  reverting.
+* **To look at a cell from within**, add a check to `rsandbox __check` in
+  `crates/rsandbox/src/check.rs` and call it from a test in
+  `crates/rsandbox/tests/cell.rs`. A check prints what it saw and fails when a
+  refusal came only because a path was missing.
+* **If your change touches what a cell may do**, take each lock off in a test:
+  `.unlocking(&[MOUNTS])`, `[LANDLOCK]`, `[SECCOMP]`. Those tests skip
+  themselves in a release build.
+* **If your change touches a raw call**, `cargo clippy` on one machine is not
+  a portability check. The request number of `ioctl`, for one, is an `int`
+  with musl and an `unsigned long` with glibc. CI compiles every Linux target
+  the Rust toolchain publishes for desktops and servers; run
+  `cargo check --locked --all-targets --target <target>` yourself for any
+  you suspect.
+* **If your change could cost time**, measure it. A cell starts in about
+  three milliseconds and the documents say so with numbers; a change that
+  makes that slower needs a reason, and a new number.
+
+## What is welcome
+
+The [roadmap](docs/roadmap.md) has the order of work. Beyond it, the most
+valuable things right now:
+
+* **The suite run on other kernels and machines.** It has run on one x86-64
+  machine so far. A report of what passed and what did not, with
+  `rsandbox doctor` output and `uname -a`, is worth a great deal, and so is a
+  fix that comes with it.
+* **A report from a kernel with Landlock ABI 9 or later** (Linux 7.1 and
+  later), where the kernel closes sockets by itself. That path is written from
+  the kernel's documentation and has not been run on such a kernel.
+* **Packaging**, and an AppArmor profile for the systems that want one before
+  they let a program create a user namespace.
+
+Not welcome, because the owner has ruled them out: features for Windows or
+macOS; a graphical interface; telemetry, tracking or advertising of any kind;
+a daemon, an image or a virtual machine; a dependency where the standard
+library will do; anything that makes a cell slower without a measured reason.
+
+## Pull requests
+
+- One concern per pull request. Tests with the change, not after it.
+- Prose in this codebase carries reasoning, not decoration. If you change
+  behaviour a comment explains, change the comment.
+- Say what you did not do and why. A stated gap is worth more than a silent one.
+- Update the document that made a claim your change alters. The README and
+  `docs/architecture.md` state what a cell does; a pull request that changes
+  what a cell does and not the sentence describing it is incomplete.
+
+The template for pull requests asks for these.
+
+## Reporting a bug
+
+Open an issue with the template: the command line you ran, `rsandbox doctor`
+output, `uname -a`, what happened and what you expected. If a cell let a
+command do what its grants did not allow, that is a security issue and belongs
+in [SECURITY.md](SECURITY.md), not in a public issue.
+
+## Licence
+
+rSandBox is AGPL-3.0-or-later. By contributing you agree that your
+contribution is under the same terms, as [NOTICE](NOTICE) says. Every source
+file carries the SPDX lines; add them to a new one.

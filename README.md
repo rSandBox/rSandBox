@@ -202,6 +202,20 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
   kernels and machines have been compiled for, not run.
 * **No limits yet** on processor time and memory, only on processes (`--pids`).
 
+## Contributing
+
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to
+build and test, which invariants a change must keep, what is welcome and what
+is not. The most valuable things right now are the test-suite run on other
+kernels and machines, a report from a kernel with Landlock ABI 9 or later,
+and packaging.
+
+* Something exploitable goes to [SECURITY.md](SECURITY.md), never to a public
+  issue.
+* [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies to everyone.
+* [MAINTAINERS.md](MAINTAINERS.md) says who decides.
+* [docs/roadmap.md](docs/roadmap.md) says what is next.
+
 ## Repository
 
 ```
