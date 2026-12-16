@@ -1,0 +1,28 @@
+[package]
+name = "rsandbox-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The only rSandBox crate where unsafe is allowed: one raw system call per function"
+
+# The same lints as the workspace, with one difference: this crate may use
+# `unsafe`, and every unsafe block must carry its justification.
+# (Cargo does not allow inheriting workspace lints and overriding one.)
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+# The MIPS n32 ABI has a kernel table here, although no built-in Rust target uses it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_abi, values("abin32"))'] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

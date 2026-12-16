@@ -1,112 +1,143 @@
 # NIST alignment
 
 The owner's direction: "follow NIST guidelines for everything". This document
-maps each rBSD design primitive to the NIST source that asks for it. Evidence
-gathered on 2026-12-16.
+maps each thing rSandBox does, or plans, to the NIST source that asks for it,
+and says which is which. rSandBox is for Linux; nothing here depends on any
+other system. Evidence gathered on 2026-12-16; each provision quoted was read
+in the publication named.
 
 ## 1. How to read this
 
 * **They are guidelines.** NIST publications bind only United States federal
-  agencies. rBSD uses them as its reference standard and treats each as a
+  agencies. rSandBox uses them as its reference standard, and treats each as a
   provision to cite and a control to implement.
 * **The vocabulary changed.** A CSRC note (created 2026-10-05) cites an
   executive order of 2026-09-29 directing agencies to use "Super Intelligence"
   and "SI" in place of "Artificial Intelligence" and "AI". Earlier
   publications keep their titles. Source: [CSRC SI Note](https://csrc.nist.gov/si-note). **verified**
-* **Agent guidance is young.** AI RMF 1.0 is still the only final risk
-  framework; its successor, "SI RMF 2.0" (SP 2400-101), is an initial public
-  draft of 2026-12-09. The most applicable text on agents is a concept paper,
-  and the agent control catalog is planned for 2027.
-* **There is no NIST memory-safety publication.** SP 800-227 is about
-  key-encapsulation mechanisms. The nearest text is the draft SSDF practice
-  PO.6.2: "Use new languages or features in existing languages that eliminate
-  classes of vulnerabilities." Rust is justified by that practice and by NSA
-  and CISA guidance, not by a NIST standard.
+* **AI RMF 1.0 is the final framework.** NIST AI 100-1 (January 2023) is
+  final. Its successor, "SI RMF 2.0" (SP 2400-101), is an initial public draft
+  of 2026-12-09, with comments due on 2027-02-08; it is cited as informative
+  and tracked, not as normative. **verified**
+* **Agent guidance is young.** The most applicable text is a concept paper of
+  the National Cybersecurity Center of Excellence on agent identity and
+  authorization (2026-02-05); an RFI on securing agent systems closed on
+  2026-03-09. NIST's effort is now the "SI Agent Standards Initiative", under
+  CAISSI. **verified**
+* **No NIST publication says how to confine a process with Landlock.** SP
+  800-190 names host mandatory access control and seccomp profiles. The
+  mapping of namespaces, Landlock and seccomp to least privilege below is ours.
 
-## 2. Design primitive to NIST source to rBSD mechanism
+## 2. What is built, and what asks for it
 
-| rBSD primitive | NIST source | The provision | rBSD mechanism |
+Status "built" means implemented and covered by the test-suite
+([architecture](architecture.md)).
+
+| rSandBox mechanism | NIST source | The provision | Status |
 |---|---|---|---|
-| Agent identity and authentication | NCCoE concept paper (Feb 2026); IR 8596 (draft); SP 800-53r5 IA-2, IA-4, IA-5, IR 8587 | Agents must be "known, trusted, and properly governed" with distinct non-human identities; "signing and verifying agent assertions and tokens … supports organizations in verifying that only the expected agents are operating" | Key pair per agent; an MAC label naming the agent on everything it creates; an audit session per activity |
-| Authorization and delegation | NCCoE concept paper; SP 800-53r5 AC-3, AC-4; SP 800-207; SP 800-162 | Enforce access on the agent's identity; support "on behalf of" delegation; bind the agent to a human principal | Capabilities derived by signed attenuation from a human login; the kernel refuses anything outside the chain |
-| Least privilege per task | IR 8596 (draft); SI RMF 2.0 draft §3.3; AC-6; CM-7 | "Apply the principle of least privilege to AI agents by granting only the permissions necessary to carry out their role", and review privileges over time | Agent declarations; rights that only narrow; rctl limits; Capsicum mode with no ambient authority |
-| Sandboxing agent-run code | IR 8596 (draft); SP 800-190; SP 800-53r5 SC-7, SI-14, SI-17 | "AI agent systems are sometimes allowed to execute arbitrary code. In most applications, this ability should be curtailed, sandboxed, subject to approval and monitoring, or completely disallowed." | Agent tools and apps run in jails in capability mode; agent-written native code never runs |
-| Audit logging of agent actions | NCCoE concept paper; SI RMF 2.0 draft §3.3; AU-2, AU-3, AU-6, AU-9; SP 800-92 | Log actions and intent "in a tamper-proof and verifiable manner" with non-repudiation; keep the provenance of prompts and inputs | Kernel audit plus a signed hash-chained action log; fail-closed when it cannot be written |
-| Integrity and boot | SI-7, CM-2, CM-5; SP 800-193; SP 800-147B; FIPS 204, FIPS 205 | Verify software and firmware integrity; protect the boot chain; sign updates | Signed images; read-only root; veriexec; A/B partitions; TPM 2.0 measurements where the phone has one |
-| Cryptography | FIPS 140-3, FIPS 180-4, FIPS 203/204/205; SP 800-227; SP 800-131Ar2; IR 8547 | Use approved algorithms; plan the post-quantum transition | RustCrypto and rustls; ML-DSA for long-lived signatures (update keys, identity roots) per IR 8547 |
-| Memory protection and tainting | SP 800-53r5 SI-16, SI-20; SP 800-218, SP 800-218A; SSDF draft PO.6.2 | Protect memory from unauthorised code execution; taint-mark untrusted inputs; use languages that eliminate vulnerability classes | Rust with one `unsafe` crate; integrity labels on files written from untrusted input |
-| Risk assessment and documentation | AI 100-1; AI 600-1; SI RMF 2.0 draft; RA-2, RA-3, PL-2, PL-8, SA-5, CA-6; IR 8605 (draft) | Map context, risks and affected parties; document the system and its authorisation | A card per agent: purpose, data, tools, model, known risks, owner |
-| Monitoring and incident response | SI-2, SI-3, SI-4, AU-6, CA-7; SP 800-137; SP 800-61 Rev. 3; AI 800-4; CAISSI, NSA and CISA Key Practices (Oct 2026) | Treat uninstructed agent actions as incidents; "validate that monitors, logging, egress allowlists, shutdown mechanisms, permission restrictions, and other containment layers are functional before" deployment | The Guardian agent; containment as one call; a pre-release drill that proves containment works |
-| Human oversight | NCCoE concept paper; IR 8596 (draft); SI RMF 2.0 draft §3.2 | Support "controlled human-in-the-loop approval to autonomous action"; keep "the ability for rapid intervention" | Approval gates by consequence; one-touch takeover of the screen; a global agent pause |
-| Multi-agent systems | IR 8596 (draft) lists "Single Agent & Multi-Agent"; IR 8605 (draft) names indirect prompt injection, tool manipulation and workflow hijacking | **No NIST document yet specifies inter-agent authorization, communication mediation or shared-resource governance.** | rBSD designs these itself (bus permissions, leases, attenuation) and documents them for alignment with IR 8605D when it appears |
+| A cell holds only its grants, and runs as an ordinary user | SP 800-53 Rev. 5 **AC-6** LEAST PRIVILEGE; AC-6(2) NON-PRIVILEGED ACCESS FOR NONSECURITY FUNCTIONS; AC-6(8) PRIVILEGE LEVELS FOR CODE EXECUTION | only the accesses "necessary to accomplish assigned tasks" | built |
+| The grants are enforced, whatever the command does | **AC-3** ACCESS ENFORCEMENT | "enforce approved authorizations for logical access" | built: two locks and a filter |
+| Nothing enters or leaves a cell but its grants and streams | **AC-4** INFORMATION FLOW ENFORCEMENT; **SC-7** BOUNDARY PROTECTION | enforce the approved flow of information within and between systems | built: no network, sockets closed, devices by name |
+| Each cell is a domain of its own | AC-6(4) SEPARATE PROCESSING DOMAINS | | built: namespaces per cell |
+| What was granted read-only stays as it was | **SI-7** SOFTWARE, FIRMWARE, AND INFORMATION INTEGRITY | | built: read-only mounts |
+| A cell is the session's least privilege, given per run | [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf), tenet 3: access per session "with the least privileges needed"; tenet 4: dynamic policy, with "artifacts to authenticate automated tasks" | | built: grants per cell; the artifacts are designed (section 3) |
+| Agent-run code is confined | [SP 800-190](https://csrc.nist.gov/pubs/sp/800/190/final): seccomp profiles "constrain the system-level capabilities containers are allocated at runtime" | | built: the call filter, on top of two locks |
+| A cell can be stopped, and fails safe | AI 100-1 **MEASURE 2.6**: evaluated so that "it can fail safely"; **MANAGE 2.4**: mechanisms "to supersede, disengage, or deactivate AI systems that demonstrate performance or outcomes inconsistent with intended use"; AI 600-1 **GV-1.7-001**: "Protocols are put in place to ensure GAI systems are able to be deactivated when necessary." | | built: a stop request, a grace period, an end with the launcher |
+| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated; [SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final) SSDF v1.1 (PO, PS, PW, RV) | | built: 73 tests, each lock taken off in turn; continuous integration defined |
+| The threats are named | AI 600-1 **MS-2.7-001** lists "autonomous agents" among the threats to assess; **MEASURE 2.7**: security and resilience are evaluated and documented | | this document; [research](research.md) |
 
-## 3. The AI RMF functions applied to rBSD
+## 3. What is designed, and what asks for it
 
-| Function | In rBSD |
+| rSandBox design | NIST source | The provision | Where |
+|---|---|---|---|
+| A record per cell: what, when, where, who, and the outcome | **AU-2** EVENT LOGGING; **AU-3** CONTENT OF AUDIT RECORDS; **AU-12** AUDIT RECORD GENERATION; AI 600-1 **MS-2.8-003**: "a tamper-proof history of the content" | | [agents.md §5](agents.md#5-the-cell-record) |
+| The record cannot be quietly changed | **AU-9** PROTECTION OF AUDIT INFORMATION; AU-9(4) ACCESS BY SUBSET OF PRIVILEGED USERS; **AU-11** AUDIT RECORD RETENTION; **AU-10** NON-REPUDIATION: "irrefutable evidence that an individual (or process acting on behalf of an individual) has performed" defined actions | | as above: a chain, a signature, a witness |
+| The record holds digests, not content | **MEASURE 2.10**: privacy risk is examined and documented; [SP 800-188](https://csrc.nist.gov/pubs/sp/800/188/final), de-identification as removing the association between data and subject; the [Privacy Framework](https://www.nist.gov/privacy-framework) | | as above |
+| A person owns what has residue | AI 600-1 **MS-4.2-004**: "Monitor and document instances where human operators or other systems override the GAI's decisions"; **MANAGE 1.3**: responses to high-priority risks are developed, planned and documented | | [agents.md §6](agents.md#6-policy) |
+| Reversibility is known before the command runs | **MANAGE 2.3**: procedures to respond to and recover from a previously unknown risk; **GOVERN 1.7**: processes for decommissioning and phasing out safely | | [agents.md §4](agents.md#4-reversibility-read-from-the-grants) |
+| A signed delegation says who asked for a cell | The NCCoE [concept paper](https://csrc.nist.gov/pubs/other/2026/02/05/accelerating-the-adoption-of-software-and-ai-agent-identity/ipd) on agent identity and authorization: identification, authorization, auditing, non-repudiation | | [agents.md §7](agents.md#7-identity-and-delegation) |
+| The host is re-examined before a run, and cells are watched | **SI-4** SYSTEM MONITORING; **MANAGE 4.1**: post-deployment monitoring, with "appeal and override, decommissioning, incident response, recovery, and change management"; AI 600-1 MG-2.2-007, MG-4.3-002 | | [agents.md §8](agents.md#8-built-in-agents) |
+| The record's hashes and signatures | [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final) (SHA-256); [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final) (EdDSA); [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) (ML-DSA) and [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) (SLH-DSA), both of 2024-08-13, for signatures that must outlast a quantum computer | | as above |
+| Development with generative models in view | [SP 800-218A](https://csrc.nist.gov/pubs/sp/800/218/a/final), the SSDF community profile for generative AI | | [rust.md](rust.md) |
+
+## 4. The AI RMF functions applied to rSandBox
+
+| Function | In rSandBox |
 |---|---|
-| GOVERN | Agent declarations are reviewed artefacts. Autonomy is earned by adversarial testing. The phone's owner is the policy owner. |
-| MAP | Each agent card records what it can see and touch, which models it uses, where data flows and which apps are involved. |
-| MEASURE | Refused calls, approval rates, revert rates, containment drills, fuzzing coverage and the `unsafe` count are tracked as numbers. |
-| MANAGE | Work is routed by consequence. Containment is one operation: kill the cells, revert the transactions, revoke the credential subtree. There is a written incident playbook. |
+| GOVERN | The grant list is the policy, written once and enforced by the kernel. A profile file, reviewed as any code, is designed. |
+| MAP | The grants of a cell say what it can see and touch. `rsandbox plan`, which would print the posture before a run, is designed. |
+| MEASURE | The suite counts: cells that hold with each lock off, what is refused, what is left behind, what a cell costs. The numbers are in [architecture.md](architecture.md#9-what-was-measured). |
+| MANAGE | Stopping a cell is built. Containment by grant, and undo from a copy taken before the run, are designed. |
 
-## 4. Gaps, stated plainly
+## 5. Gaps, stated plainly
 
-* NIST has no memory-safety standard and no final agent control catalog.
-* Nothing in NIST says how agents should authorize, mediate or share with
-  each other. rBSD's multi-agent rules are its own design.
-* SP 800-63-4 covers people only: "these guidelines do not explicitly address
-  some subjects including, but not limited to, machine-to-machine
-  authentication, interconnected devices …, or access to Application
-  Programming Interfaces (APIs) on behalf of subjects." Agent identity
-  follows the NCCoE concept paper instead.
-* For several documents (SP 800-207, 800-190, 800-162, 800-92, 800-137,
-  800-61 Rev. 3, the FIPS other than dates) only number, title, date, status
-  and URL were checked; the content summaries rest on prior knowledge.
+* No NIST document maps user namespaces, Landlock and seccomp to least
+  privilege; SP 800-190 names namespaces, seccomp and host mandatory access
+  control only. The mapping in section 2 is ours.
+* The AI RMF's second version is a draft. Its identifiers may change.
+* There is no NIST glossary definition of an "AI agent", and no NIST text on
+  how agents should authorize, mediate or share with each other; rSandBox's
+  rules for that are its own design.
+* SP 800-63-4 covers people authenticating; agent identity follows the NCCoE
+  concept paper instead.
+* For several documents only the landing page was read (SP 800-92 on log
+  management among them); what is said of them is limited to what the page
+  states.
+* Outside NIST: the [EU AI Act](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX%3A02024R1689-20260727)
+  asks, for high-risk systems, that they "technically allow for the automatic
+  recording of events (logs) over the lifetime of the system" (Article 12),
+  that they have "a 'stop' button or a similar procedure that allows the system
+  to come to a halt in a safe state" (Article 14(4)(e)), and that logs be kept
+  at least six months (Article 19). By Regulation (EU) 2026/1744, the duties
+  apply to Annex III systems from 2027-12-02 and to Annex I systems from
+  2028-08-28. **verified** Whether rSandBox's users are in scope is theirs to
+  determine. [ISO/IEC 42001:2023](https://www.iso.org/standard/42001) exists;
+  its content was not read.
 
-## 5. Privacy, to be mapped in detail
+## 6. Privacy
 
-Privacy is a first-class requirement (architecture.md section 8). The NIST
-sources that apply are the NIST Privacy Framework, SP 800-122 on protecting
-the confidentiality of personally identifiable information, the privacy
-control families of SP 800-53 Rev. 5, and the data-privacy risks that AI
-600-1 lists among its generative-AI risks. Beyond titles, these were not
-read in this session. The detailed mapping is a Phase 1 task, produced
-together with the agent cards.
+The owner's direction: "extreme use privacy". rSandBox's rules: a cell record
+holds digests in place of content; the command's output is never held; nothing
+is sent anywhere; there is no telemetry. The NIST sources behind the first two
+are in section 3; the law behind them is GDPR Article 5(1)(c), data "adequate,
+relevant and limited to what is necessary", and 5(1)(e), kept "no longer than
+is necessary". A detailed mapping to the privacy control families is work of
+the roadmap's first phase, to be made together with the record format.
 
-rBSD's privacy rules stand on their own meanwhile: data stays on the device
-by default; sensors and personal data are capabilities granted through the
-one policy gate and recorded in the audit chain, which is what makes use
-visible to the person; and a CI test proves that an idle system emits no
-unexpected traffic.
+## 7. What rSandBox cites
 
-## 6. What rBSD cites
+**Final, normative:** NIST AI 100-1 (AI RMF 1.0); AI 600-1 (Generative AI
+Profile); SP 800-53 Rev. 5; SP 800-207; SP 800-190; SP 800-218 and SP 800-218A;
+SP 800-188; FIPS 180-4, 186-5, 203, 204, 205.
 
-**Final, cite as normative**
+**Draft or concept, informative and tracked:** SP 2400-101 (SI RMF 2.0); the
+NCCoE concept paper on agent identity and authorization.
 
-* AI 100-1 (AI RMF 1.0), AI 600-1 (Generative AI Profile), AI 100-2e2025
-* SP 800-53 Rev. 5 and SP 800-53B
-* SP 800-218 (SSDF), SP 800-218A
-* SP 800-207 (Zero Trust), SP 800-190 (containers), SP 800-162 (attribute-based access control), SP 800-92 (log management)
-* SP 800-61 Rev. 3, CSWP 29 (Cybersecurity Framework 2.0)
-* IR 8587 (protecting tokens), IR 8547 (post-quantum transition)
-* FIPS 140-3, 180-4, 203, 204, 205; SP 800-227; SP 800-131Ar2
-* SP 800-193, SP 800-147B
-* Key Practices for Incident Readiness and Response (Oct 2026)
-* Outside NIST: the NSA and CISA memory-safe-language guidance
+## 8. Sources
 
-**Draft, cite as informative and track**
-
-* SP 2400-101 (SI RMF 2.0)
-* NCCoE concept paper on agent identity and its comment summary
-* IR 8596 (Cyber AI Profile), IR 8605 (COSIS), IR 8605D (planned)
-* AI 800-5, SP 800-218r1
-
-## 7. Sources
-
-* [NIST AI Risk Management Framework](https://www.nist.gov/itl/ai-risk-management-framework) and its [resources](https://www.nist.gov/itl/ai-risk-management-framework/ai-risk-management-framework-resources)
-* [SI RMF 2.0 initial public draft](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.2400-101.ipd.pdf)
-* [CSRC SI Note](https://csrc.nist.gov/si-note), [CAISSI](https://www.nist.gov/caissi), [SI Agent Standards Initiative](https://www.nist.gov/super-intelligence/si-agent-standards-initiative)
-* [NCCoE Agentic SI Identity and Authorization project](https://pages.nist.gov/nccoe-ai-identity/) and [concept paper](https://www.nccoe.nist.gov/sites/default/files/2026-02/accelerating-the-adoption-of-software-and-ai-agent-identity-and-authorization-concept-paper.pdf)
-* [Analysis of responses on securing AI agents](https://www.nist.gov/publications/summary-analysis-responses-request-information-regarding-security-considerations-ai)
-* [COSIS project](https://csrc.nist.gov/Projects/cosis), [CSRC SP 800 index](https://csrc.nist.gov/publications/sp800)
-* [CISA: The Case for Memory Safe Roadmaps](https://www.cisa.gov/resources-tools/resources/case-memory-safe-roadmaps)
+* [NIST AI Risk Management Framework](https://www.nist.gov/itl/ai-risk-management-framework);
+  [AI 100-1](https://nvlpubs.nist.gov/nistpubs/ai/NIST.AI.100-1.pdf);
+  [AI 600-1](https://nvlpubs.nist.gov/nistpubs/ai/NIST.AI.600-1.pdf);
+  [SI RMF 2.0 initial public draft](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.2400-101.ipd.pdf);
+  [CSRC SI Note](https://csrc.nist.gov/si-note);
+  [SI Agent Standards Initiative](https://www.nist.gov/news-events/news/2026/02/announcing-ai-agent-standards-initiative-interoperable-and-secure);
+  [CAISSI](https://www.nist.gov/caisi);
+  [the RFI on securing agent systems](https://www.nist.gov/news-events/news/2026/01/caisi-issues-request-information-about-securing-ai-agent-systems);
+  [the concept paper](https://csrc.nist.gov/pubs/other/2026/02/05/accelerating-the-adoption-of-software-and-ai-agent-identity/ipd).
+* [SP 800-53 Rev. 5](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf);
+  [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf);
+  [SP 800-190](https://csrc.nist.gov/pubs/sp/800/190/final);
+  [SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final);
+  [SP 800-218A](https://csrc.nist.gov/pubs/sp/800/218/a/final);
+  [SP 800-188](https://csrc.nist.gov/pubs/sp/800/188/final);
+  [Privacy Framework](https://www.nist.gov/privacy-framework).
+* [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final);
+  [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final);
+  [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final);
+  [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final);
+  [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final).
+* Outside NIST: the consolidated
+  [EU AI Act](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX%3A02024R1689-20260727)
+  and its [amending regulation](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=celex%3A32026R1744);
+  [ISO/IEC 42001](https://www.iso.org/standard/42001);
+  [CISA on memory-safe roadmaps](https://www.cisa.gov/resources-tools/resources/case-memory-safe-roadmaps).

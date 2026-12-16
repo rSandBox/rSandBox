@@ -1,425 +1,426 @@
-# rBSD architecture
+# rSandBox architecture
 
-Status: design, 2026-12-16. Nothing described here is built yet. Targets in
-sections 10, 11 and 8 are goals with stated measurements, not results.
+How a cell is built, what holds it, and what it does not defend against.
+rSandBox is for Linux; there is no code for any other system.
 
-## 1. Goals and non-goals
+Status: 16 December 2026. Everything in sections 3 to 8 and 12 is implemented
+and tested. Section 9 gives the measurements with their method; section 10
+states the threat model; section 11 lists the kernel facts the design relies
+on, each one measured here or read in the kernel's source.
 
-| # | Goal | What "done" means |
-|---|---|---|
-| G1 | Lightweight | Only required features. Every component justifies its lines, memory and boot time. |
-| G2 | Extremely fast | Faster than Android on the same hardware by the measurements in section 11. |
-| G3 | Secure | Stronger than Android by the measurements in section 10. |
-| G4 | Fully agentic by default | Agents are present on first boot; every system capability is a tool; system maintenance itself runs through the agent path. |
-| G5 | Web apps are native apps | Full native parity for installed web apps; nobody builds apps for rBSD. |
-| G6 | Everything in Rust | Kernel, userland, agents, GUI, loader. |
-| G7 | ARM64 phones, new systems only | No laptop, no legacy hardware paths. |
-| G8 | Reliable | Memory-safe code, crash-only services, atomic updates, rollback. |
-| G9 | NIST-aligned | The mapping in nist-alignment.md. |
-| G10 | Private by architecture | No ads, no tracking, no telemetry, no bloatware. Data stays on the device by default; anything that leaves is shown and consented. Section 8. |
-| G11 | Every tool is a tool | Each capability exists once, as a tool behind the gate. GUI, command line and agents are front-ends. Section 9. |
+## 1. The idea
 
-Non-goals: laptops, desktops and servers as product targets; x86 and RISC-V;
-Android package compatibility; ZFS and DTrace; a legacy BIOS and old I/O.
+A **cell** is a process tree that the Linux kernel confines. It starts from an
+empty root and holds only what was granted on its command line. The process
+that starts a cell builds it itself, from what the running kernel has, without
+privileges, and then waits for the command. No daemon holds power over cells;
+no code of rSandBox runs between the command and the kernel.
 
-**One consequence to accept explicitly.** Web apps are the only app model, so
-an app that does not exist as a web app does not run on rBSD. rBSD does not
-run Android packages: that would require Android's C++ runtime and Linux
-compatibility, which breaks G6.
+The grants are enforced three times over, by three mechanisms that share no
+code:
 
-## 2. Platform baseline
+1. **The mounts.** A read-only grant is a bind mount made read-only by the
+   kernel, with every mount the host has under it.
+2. **Landlock.** A ruleset that allows exactly the granted rights, whatever the
+   mounts say.
+3. **A seccomp filter.** It refuses the calls that could change the view, such
+   as mounting and making namespaces.
 
-| Kept | Dropped |
-|---|---|
-| AArch64 (ARMv8-A), GICv3, ARM generic timer, PSCI firmware calls | x86-64, 32-bit ARM, RISC-V and their crypto assembly |
-| UEFI boot or U-Boot with a signed device tree | BIOS, MBR, 32-bit ABI compatibility, Linux compatibility |
-| Device tree; ACPI only where firmware provides it | PS/2, VGA text modes, IDE, SATA, NVMe, PCI as a core feature |
-| eMMC and UFS storage, I2C, SPI, GPIO, clocks, regulators | Floppy, ISA, LPC, TPM 1.2 |
-| Touch (HID over I2C, USB), power and volume keys | Laptop keyboards, trackpads, docking, external displays |
-| xHCI and DesignWare USB, including device mode | EHCI, UHCI and OHCI |
-| Wi-Fi through a chip whose firmware runs the MAC | The Linux Wi-Fi drivers (C, 605k lines on a 101k-line compatibility layer) |
-| Bluetooth, audio codecs, sensors, battery and charging | Printing, PPP, NIS, RPC, Kerberos |
+A bug in any one leaves the other two. The suite takes each lock off in turn,
+in debug builds only, to show that the others hold on their own.
 
-FreeBSD has no drivers for flash-storage controllers, cellular modems,
-cameras or phone sensors, and almost none for phone GPUs. Those are written in
-Rust. This is the largest and riskiest part of the project; see roadmap.md,
-open decision O1.
+## 2. Goals and non-goals
 
-## 3. Layers
+Goals: a cell starts in a few milliseconds; nothing is needed but an ordinary
+user's rights; what a cell can touch is stated completely on one command line;
+every mistake is named in a sentence; nothing is left behind when a cell ends.
+
+Non-goals: Windows and macOS (there are no features for either); a graphical
+interface; images; a daemon; a network for cells (for now, see section 10);
+defending against an exploit of the kernel itself.
+
+## 3. The process tree
 
 ```
-  rbsd-shell   the agentic GUI: compositor, system UI, agent surface
-  ---------------------------------------------------------------------------
-  rbsd-web     web apps as native apps: one engine, one sandbox, app runtime
-  ---------------------------------------------------------------------------
-  agent plane  agentd · policyd · commitd · auditd · busd · leased · llmd
-  ---------------------------------------------------------------------------
-  base userland (Rust)  supervisor and init · shell · networking · packages
-                          · keystore · settings · telephony · sensors
-  ---------------------------------------------------------------------------
-  kernel (FreeBSD-derived, moving to Rust)
-      sched · vm · vfs · net · device frameworks
-      jail · Capsicum · MAC · rctl · audit · pf · keystore hooks
-  ---------------------------------------------------------------------------
-  Rust UEFI loader · signed read-only root · encrypted data · A/B partitions
+launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 ```
 
-Each layer only talks to the layer below through a capability-checked
-interface. There is no shared all-powerful "system server".
+* **The launcher** is the `rsandbox` process the caller started. It reads the
+  options, resolves the host paths, forks the stage, passes stop requests on,
+  waits, and reports the end with its exit code.
+* **The stage** enters the namespaces, builds the root, attaches the grants,
+  lets go of the host, forks `init`, and waits for it. It is charged to the
+  cell's user namespace for as long as the cell lives, and it never runs again
+  after the fork.
+* **`init`** is the first process of the cell's PID namespace. It mounts
+  `/proc`, hides itself, closes both locks on itself and on everything it will
+  start, forks the command, and then does two things only: pass stop requests
+  on, and take notice of every process that ends, so that nothing the command
+  leaves behind stays as a zombie.
+* **The command** is PID 2. It runs as the launcher's user, in a session of its
+  own, with no controlling terminal.
 
-## 4. Web apps are native apps
+## 4. Building a cell, step by step
 
-### One engine instead of three runtimes
+### In the launcher
 
-Android runs apps on ART (Java and Kotlin), the NDK (native code) and a
-WebView, and every app may ship its own native libraries. rBSD has one
-application runtime: a web engine. Apps cannot ship native code. They ship
-HTML, CSS, JavaScript and WebAssembly, executed inside one hardened engine.
+1. **Read the options.** A mistake is reported with the usage and exit code 2.
+2. **Resolve the host paths.** Each grant's source is canonicalised. The whole
+   host filesystem cannot be granted; a place cannot be granted twice, be both
+   a grant and a tmpfs, or be a tmpfs twice; nothing can be mounted over the
+   cell's own `/proc`, over the root, or, while the cell has device files, over
+   `/dev` and what the cell fills it with.
+3. **Order the mounts.** Grants and tmpfs directories are sorted parents first,
+   so that a path is mounted after the mount it sits on, whatever order they
+   were given in.
+4. **Keep the host's links into `/usr`.** On a system where `/bin` is a link to
+   `usr/bin`, the cell keeps that link, unless something is to be mounted at or
+   under its name.
+5. **Choose an anchor.** The cell's root is a tmpfs mounted over a host
+   directory: the first of `/opt`, `/srv`, `/mnt`, `/media`, `/run/lock` that
+   neither holds a grant nor lies in one; else a new directory, removed
+   afterwards. Nothing on the host changes: the mount lives in the cell's own
+   namespace and disappears with it.
 
-The engine is [Servo](https://github.com/servo/servo), the browser engine
-written in Rust and stewarded by Linux Foundation Europe (MPL-2.0). Writing a
-browser engine is out of scope; evaluating and hardening Servo on rBSD is
-Phase 3 of the roadmap.
+### In the stage
 
-### An app is an installed web app
+6. **Enter every namespace there is, in one call**: user, mount, PID, network,
+   IPC, UTS, cgroup and time, so that the new user namespace owns the rest. A
+   kernel that does not know the last two gets fewer; the first six are the
+   cell.
+7. **Map the launcher's user and group to themselves**, and nobody else.
+8. **Tie the cell to the launcher.** The stage asks to die when the launcher
+   dies, and checks through a pipe that the launcher did not die a moment
+   earlier.
+9. **Make every mount private**, so that nothing the stage mounts propagates.
+10. **Open the grants, name by name, following no link**, and hold on to them.
+    This has to come after the mount namespace was entered: a descriptor opened
+    before belongs to the old namespace, and the kernel refuses to make a mount
+    from it. The cell gets what the launcher resolved, whatever is put in a
+    path's place from now on. The stage learns here what each grant is: a
+    directory, a device file, a socket, or another file.
+11. **Bring up the cell's loopback.**
+12. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
+    `nodev`, and make a `proc` directory in it.
+13. **Change root.** `pivot_root` puts the empty root in place and parks the
+    host's root at `/proc`, the one mount point that `init` fills next.
+14. **Attach the grants, in mount order**, from the descriptors the stage holds:
+    a bind mount for each, recursive for a directory, so that mounts the host
+    has under it come along and are locked with it. A read-only grant is made
+    read-only with `mount_setattr`, all of its mounts at once (Linux 5.12; on
+    older kernels the one mount, and a read-only grant with mounts under it is
+    refused).
+15. **Close the sockets of a directory granted read-only** (section 6).
+16. **Mount the tmpfs directories**: 64 MB each, `nosuid`, `nodev`, mode 1777.
+17. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
+    from the host, a `devpts` of the cell's own, the links programs expect
+    around them, and a `/dev/shm` of its own.
+18. **Let go of the host's root** and of every descriptor the stage held. Once
+    the grants are attached they are of no use to anyone, and no process of the
+    cell may hold one: through `/proc`, a process's descriptors are files of
+    its own.
 
-* **Installed web app.** Any site with a [Web App Manifest](https://www.w3.org/TR/appmanifest/) and a service worker can be installed from its page or through the catalog. This is how the existing web becomes the app ecosystem without anyone writing for rBSD.
-* **Packaged web app.** For offline-first or catalog-distributed apps: a signed archive holding manifest, resources and service worker, served from its own `app://` origin. Updates are signed.
-* **System apps are web apps.** Settings, Phone, Messages, Camera, Gallery and Clock are built on the same runtime, with access to the rBSD extension API. rBSD proves its runtime is good enough for its own apps.
+### In `init`
 
-### What "full support" means
+19. **Mount `/proc`** of the cell's PID namespace: `nosuid`, `nodev`, `noexec`.
+20. **Start a session of its own.** No controlling terminal, ever.
+21. **Hide itself.** `init` is marked as not dumpable, so that nothing in the
+    cell may look at it through `/proc`: not its descriptors, not its program,
+    not its memory.
+22. **Close the locks**: no new privileges on exec, then Landlock, then the
+    seccomp filter.
 
-The definition of done for G5. Tier 1 blocks the first release.
+### In the command
 
-| Tier 1: launch-blocking | Tier 2: next |
+23. **Change to the directory given**, close everything but the standard
+    streams, set the process limit, and be an ordinary process again: dumpable,
+    so that a crash dumps core and what it starts may look at it; every signal
+    let through, as a shell hands a program; a broken pipe ends the write, not
+    the program.
+24. **Look the program up in the cell's PATH**, and exec it with the environment
+    given and nothing more.
+
+## 5. The three enforcements
+
+### The mounts
+
+A read-only grant is read-only because the kernel says so: `mount_setattr` with
+`rdonly`, `nosuid` and `nodev`, set recursively on a directory. Every mount the
+host has under a grant comes along and is locked with it. `nodev` is what makes
+device files inside a directory inert.
+
+### Landlock
+
+One ruleset, written from the grants:
+
+| Place | Allowed |
 |---|---|
-| Install with icon, name, theme and splash | Web Push through rBSD's relay or a self-hosted one |
-| Standalone display with no browser chrome; safe areas and cutouts | Background sync, limited by policy |
-| Launch, resume, suspend, and restore after a kill | Web Bluetooth, USB, serial and HID, capability-gated |
-| Back gesture and system navigation | Contacts, calendar and photo pickers |
-| Runtime permissions: camera, microphone, location, notifications, storage | WebGPU and WebRTC, when the engine supports them |
-| System notifications | Payment Request, app shortcuts, autofill |
-| Web Share and Share Target: apps exchange content | Virtual keyboard, audio session priority |
-| File pickers and File System Access | Accessibility tree for assistive technology and for agents |
-| Keyboard, input methods, text selection, clipboard | |
-| Offline through service workers; persistent per-app storage | |
-| `fetch`, WebSockets, WebAssembly, IndexedDB, fullscreen, orientation, wake lock, badge | |
-| Deep links: an app is the handler for URLs and schemes | |
+| `/` | crossed and listed: the skeleton holds nothing but the grants |
+| `/proc` | read |
+| a file granted `--ro` | executed and read |
+| a file granted `--rw` | and written |
+| a directory granted `--ro` | entered, listed, its files read and executed |
+| a directory granted `--rw` | and changed: files, sockets and named pipes made, files written, removed, renamed |
+| a device file granted `--rw` | and commanded with `ioctl` |
+| a socket granted by itself | reached |
+| a tmpfs | changed |
+| the cell's own devices, `/dev/pts`, `/dev/shm` | read, written, commanded |
 
-Compatibility is measured, not assumed: a dashboard tracks the engine's
-web-platform-tests pass rate and a list of the 100 most-used web apps.
+Device files can never be made anywhere: the two rights are handled by the
+ruleset and no rule grants them. Every right the ruleset names is restricted
+everywhere it is not granted, and a right it does not name is restricted
+nowhere: so the rights to make a socket file and a named pipe are named too.
+With the mount lock alone taken off, Landlock is still what refuses to make
+them in a read-only grant. Nothing can reach the host's abstract Unix sockets
+or signal a process outside the cell (ABI 6).
 
-### How an app is confined
+Rights that a kernel's Landlock does not have are left out of its ruleset; the
+kernel then enforces the rest. A kernel without Landlock leaves this lock open
+and says so when the cell starts.
 
-| Android | rBSD |
-|---|---|
-| One UID per app; SELinux domain; seccomp-BPF filter | One jail per app: its own UID, read-only base mounted with nullfs, its own encrypted storage, an MAC label naming the app |
-| The renderer and GPU processes are sandboxed | The engine's content processes run in the app's jail **in Capsicum capability mode**: no ambient authority, only the file descriptors they were handed |
-| App permissions checked by the framework | The same policy gate that agents use (`policyd`), so no interface bypasses a rule |
-| Apps ship native libraries | Apps cannot ship native code |
-| Google Play services hold broad system privileges | No component has privileges beyond its declared capabilities |
+### The filter
 
-Known limitations, stated plainly: DRM-protected streaming video (for example
-Netflix in HD) depends on content-decryption modules rBSD will not have. H.264
-and AAC have patent-licensing costs (open decision O4). Some sites degrade or
-block unfamiliar engines.
+The seccomp program is generated from the Linux 6.18 kernel headers, for every
+machine the kernel has a table for. It checks the machine code first, then the
+call number:
 
-## 5. The GUI: rbsd-shell
+* **Refused, with `EPERM`:** the mount family (`mount`, `umount`, `umount2`,
+  `pivot_root`, `open_tree`, `move_mount`, `mount_setattr`, the new mount API,
+  `chroot`), namespaces (`unshare`, `setns`), modules and `kexec`, `reboot`,
+  swap, accounting and quotas, NFS, `bpf`, `perf`, `userfaultfd`, the keyring,
+  `io_uring`, `syslog`, and the x86 port-I/O and `ldt` calls.
+* **`clone3`** answers `ENOSYS`, so that programs fall back to `clone`, which
+  the filter inspects: a `clone` with a namespace flag is refused.
+* **Every number the kernel gives to no call** answers `ENOSYS`, and so does
+  everything above the highest call, except the private range ARM keeps. A
+  kernel that is newer than the table may have a call rSandBox does not know;
+  the cell cannot make it.
+* **The x32 table** on x86-64: a call through it is killed.
 
-### Principles
+## 6. Devices and sockets
 
-1. **One thing on screen.** One foreground app, edge to edge. The system UI is a thin layer: status bar, gesture area, notification shade, quick settings, agent surface.
-2. **The agent is a surface, not an app.** An edge swipe opens it as a sheet over whatever is on screen. It understands the screen semantically and can act on it. Touching the screen hands control back instantly.
-3. **Navigate without chrome.** Back: edge swipe. Home: swipe up. Recents: swipe up and hold. Shade: swipe down. Agent: swipe in from a bottom corner. Everything also works by keyboard and switch access.
-4. **Only what is required.** No desktop, no free-form windows, no theming engine beyond light, dark and one accent colour.
-5. **A visible trail.** The Activity view lists what agents did, with what was approved, and what can be reverted.
+"Read-only" is a promise about files. Two kinds of path in a granted tree are
+not files to be written, and each needed a rule of its own.
 
-### Information architecture
+### Device files
 
-| Surface | Contents |
-|---|---|
-| Home | App grid; agent cards showing running activities with approve and revert |
-| Agent sheet | Conversation, the plan the agent is proposing, what it can see and do |
-| Shade | Notifications; agent results awaiting a decision |
-| Quick settings | Connectivity, brightness, battery, do-not-disturb, agent pause |
-| Activity | Chronological record of agent actions; each entry is revertible if its transaction allows |
-| Settings | Connections, display, sound, apps and permissions, agents and autonomy, privacy, accounts, system update |
-| Lock screen | Time, notifications, agent-at-a-glance; agent actions need unlock |
+* A directory grant is mounted `nodev`: the device files in it are inert,
+  whether the grant is read-only or not, because the grant did not name them.
+* A device file granted by itself is the grant: its mount is not `nodev`, and
+  it works. `--rw /dev/ttyUSB0` gives the cell the port, with the launcher's
+  own rights over it.
+* A device file cannot be made read-only by a mount: the kernel checks a
+  read-only mount only when a regular file is opened for writing, not when a
+  device is. Landlock does hold it. So a device granted `--ro` is held by one
+  lock, and is refused on a kernel without Landlock.
+* Landlock rules follow the device, not its name. The cell already has
+  `null`, `zero`, `full`, `random` and `urandom` for writing; one of those
+  granted `--ro` under another name would be writable all the same. So that is
+  refused too, and so is one device granted with two kinds of right.
 
-"Unique" comes from the agent being the thread through every screen: anything
-visible can be asked about, and anything an agent changes is shown and
-reversible. The visual language (typography, spacing, motion, icon set) is a
-separate design task with mockups, before any system UI is written.
+### Sockets
 
-### Built in Rust
+What listens on a Unix socket acts with the rights of the user that owns it. A
+session bus starts programs; a container daemon is root on the host; an SSH
+agent signs with the user's keys. Connecting to a socket is not a file
+operation: neither lock saw it. Measured here, with both locks on, a command in
+a cell reached a socket inside a directory granted read-only.
 
-| Part | Candidate | Why |
+So a directory granted read-only has its sockets closed:
+
+* **On every kernel**, an empty file of the cell's own is mounted over each
+  socket on a short list of those that lead far, at its path from the grant's
+  root. Nothing is mounted over a closing mount, because the kernel would not
+  let the helper file go (section 11).
+* **On kernels with Landlock ABI 9 or later**, the kernel closes every pathname
+  socket in the grant: the right to resolve one (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`)
+  is granted with writing and nowhere else.
+* **A socket the cell must reach is granted by itself**: `--ro
+  /run/user/1000/bus`. A socket can be bind-mounted like a file.
+
+What is left open, stated: on kernels before ABI 9, a socket in a read-only
+grant that is not on the list can still be reached. Do not grant a directory
+with sockets in it unless that is meant.
+
+### Named pipes
+
+A named pipe inside a read-only grant takes no write while Landlock is on. The
+mount lock alone does not stop it, for the same kernel reason as with devices.
+
+## 7. Ending a cell
+
+* **The command ends.** `init` takes notice of every process that ends, reaps
+  what the command left behind, and ends when the command has. Ending the first
+  process of a PID namespace makes the kernel end whatever is left in it.
+* **The launcher is asked to stop**, by `TERM`, `INT`, `HUP` or `QUIT`. The
+  request is passed on unchanged to the command and to everything it started.
+  If the command has not ended ten seconds later, or a second request comes, it
+  is sent `SIGKILL`. The launcher then dies by the signal the command died of,
+  so that whatever started the cell sees what it would have seen had it started
+  the command itself.
+* **The launcher is killed.** The stage dies with it, `init` dies with the
+  stage, and the kernel ends the cell.
+* **An alarm from anywhere else** ends nothing: only the alarm that a stop
+  request armed counts.
+
+Exit codes: the command's own; `125` when the cell could not be built; `127`
+when the command could not start, saying whether the program is missing or
+there but without the loader or libraries it needs; `128 + n` when the command
+was killed by signal `n`; `2` for a mistake in the options.
+
+## 8. Limits
+
+`--pids N` limits the command and all it starts to `N` processes, a thread
+counting as one. It is `RLIMIT_NPROC`, which Linux 5.14 started to count per
+user namespace; on older kernels the limit would count every process of the
+user on the whole system, so `--pids` is refused there. The cell's `init` and
+the stage are charged to the same namespace, so the number is raised by two.
+
+There are no limits on processor time or memory yet. The kernel's cgroup v2
+can give a user a delegated subtree (`Delegate=` on `user@.service`, or
+`systemd-run --scope`); `rsandbox doctor` reports whether this user has one.
+That is on the roadmap.
+
+## 9. What was measured
+
+Method: release build, WSL2, kernel 6.18.33, one x86-64 machine. Start-up is
+the median of 300 runs of a static program that exits at once. System calls
+are timed inside a static program, 2 million `getpid`, 200 thousand
+`open`+`close`, 1 million `pread`, the median of five runs. Real commands were
+run 60 times each way, alternating the two ways so that drift hits both.
+
+| | directly | in a cell |
 |---|---|---|
-| Compositor | [Smithay](https://github.com/Smithay/smithay), a Wayland compositor library in Rust | Standard Wayland clients work; no X11 |
-| Rendering | vello or tiny-skia for CPU; wgpu once a GPU driver exists | Runs on any display before the GPU driver is written |
-| Text | cosmic-text or parley | Pure Rust shaping and layout |
-| System UI toolkit | iced or a small retained-mode engine | Pure Rust |
-| Input pipeline | New: touch to gestures over the kernel's evdev-compatible interface | libinput is C |
+| a static program that exits at once | 0.28 ms | 2.82 ms |
+| the same with `/usr` and `/etc` | | 3.08 ms |
+| the same and a writable directory, a tmpfs, `--pids 256` | | 3.15 ms |
+| `getpid` | 94 ns | 105 ns |
+| `open` + `close` | 806 ns | 1,201 ns |
+| `pread` | 191 ns | 208 ns |
+| `gcc -O2 -c` a small file | 34.1 ms | 37.6 ms |
+| `sh`: 2000 loops, `seq` in a child | 1.55 ms | 4.28 ms |
+| Python: start, import `json`, `http`, `ssl` | 26.9 ms | 30.1 ms |
+| `git init`, add, commit | 10.2 ms | 13.2 ms |
 
-### The UI-for-agents interface
+For scale, on the same machine: `unshare -U -r` 0.90 ms; bubblewrap with every
+namespace 3.44 ms, with user, PID and mount namespaces 3.06 ms.
 
-Agents do not click pixels. The compositor exposes the accessibility tree of
-whatever is on screen, including web apps through the engine's accessibility
-tree, with stable node identifiers. Four calls cover it: `ui.tree()`,
-`ui.act(node, action)`, `ui.observe(filter)` and `ui.speak(text)`. Every
-`ui.act` passes the policy gate and is audited like any other tool call. While
-an agent acts, a visible indicator shows it; a touch suspends it. Apps that
-draw only to a canvas fall back to a screenshot plus a vision model.
+What the locks cost, from runs with one taken off: the call filter is the
+10 ns on every call; Landlock is the 0.4 µs on every `open` (without Landlock
+the `open`+`close` costs 853 ns in a cell, against 806 outside). Building the
+cell is the rest: about 2.5 ms, of which namespaces and locks are the bulk.
 
-## 6. The agent model
+These are numbers from one machine, in a virtual machine, to be redone on bare
+metal.
 
-Four abstractions, enforced in the kernel:
+## 10. Threat model
 
-| Abstraction | What it is | Enforced by |
-|---|---|---|
-| **Agent** | A long-lived principal with a key pair, a declaration (purpose, capabilities, tools, budget) and an autonomy tier. Each agent owns a jail, a UID and an MAC label, so everything it creates is attributable. | Kernel: jail, MAC label, audit session |
-| **Activity** | One unit of work: plan, act, verify, then commit or revert. It runs in a **cell**, a fresh thin jail built from the read-only base with a writable tmpfs, under rctl limits. | Kernel: rctl, Capsicum |
-| **Capability** | A typed, delegable right that can only be narrowed: a Capsicum file capability, a path scope, a network endpoint, a tool. | Kernel: Capsicum, pf, MAC |
-| **Transaction** | The only way an activity changes the phone: a staged change set that `commitd` applies atomically after the policy decision and, where required, the person's approval. The undo record is written before the change. | Kernel: action journal, A/B partitions |
+**Held against:**
 
-Agents never write the real system directly. Their work is staged in a cell
-and committed as a transaction. This is the "undo before action" principle
-from the author's revoco and retie projects, made a property of the kernel.
+* **A command that does anything a program can do** from inside the cell: it
+  finds nothing outside its grants to open; it cannot change a read-only grant;
+  it cannot mount, unmount, change root, make a namespace, load kernel code,
+  or reach the network; it cannot see another process; it cannot look at
+  `init`; it cannot acquire privileges by exec.
+* **A program placed or swapped on the host while the cell is built.** The
+  grants are held by descriptors opened name by name with no link followed,
+  after the mount namespace was entered.
+* **A launcher that is started carelessly**: with signals held back, or with
+  other descriptors open. The launcher frees its own signals, and the command
+  gets nothing but the standard streams.
+* **A command that ignores a stop request**, or one that leaves processes
+  behind.
 
-### The mediation path
+**Not held against:**
 
-Every tool call, from an agent, from the GUI, from the shell, or from an app,
-walks one path:
+* **The kernel.** It is shared with the host; an exploit of it is outside what
+  rSandBox can do.
+* **What the caller hands over on purpose.** A writable grant is writable. A
+  socket granted by itself is reached. A device granted by itself works.
+* **The standard streams.** They are passed as they are.
+* **The launcher's own resources.** A cell has no limit on processor time or
+  memory yet.
+* **The binary.** rSandBox does not verify itself; as any program, it is worth
+  what its copy is worth.
 
-```
-caller identity  ->  policyd decision  ->  approval if required
-                  ->  budget and taint checks  ->  audit record is writable
-                  ->  execute in a cell  ->  record result
-```
+## 11. Kernel facts the design relies on
 
-"An agent does nothing it cannot record": if the audit log cannot be written,
-the call is refused. Refuse rather than warn.
+Each was measured in a cell on kernel 6.18, or read in the kernel's source.
 
-### Identity
+1. **A read-only mount is not applied to a special file.** `do_dentry_open`
+   asks whether the mount is writable only for a regular file. A device file
+   in a read-only grant, and a named pipe in one, could be opened for writing
+   with the mount lock alone. Landlock refused both.
+2. **Landlock rules are keyed by the inode** (`security/landlock/fs.c`,
+   `hook_file_open`). The cell's own read-write rule for `/dev/urandom` made a
+   copy of it, granted read-only under another name, writable.
+3. **A pathname Unix socket can be reached from anywhere its path is visible**,
+   until Landlock ABI 9 (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, kernel 7.1), which
+   checks `connect` and addressed `sendmsg` against sockets made outside the
+   Landlock domain.
+4. **A file with a mount on its dentry cannot be removed**
+   (`vfs_unlink`: `is_local_mountpoint`, `EBUSY`). A mount stacked over a
+   bind-mounted file records the file's dentry as its mount point. This is why
+   nothing is mounted over a closing mount before the helper file is removed.
+5. **A descriptor opened before `unshare(CLONE_NEWNS)` cannot be bind-mounted
+   afterwards**: the kernel answers `EINVAL`, since it belongs to the old mount
+   namespace.
+6. **A socket can be bind-mounted like a file.** That is how a socket is
+   granted by itself.
+7. **`RLIMIT_NPROC` is counted per user namespace since Linux 5.14** (commit
+   `9b624988221b`).
+8. **A process marked not dumpable is refused `/proc/<pid>/{fd,exe,root,cwd,environ,mem,maps}`
+   to every other process with the same user**, whatever Yama's level; and the
+   mark is inherited across `fork` and `exec`, so the command sets it back.
+9. **In an unprivileged mount namespace, a bind mount without `MS_REC` of a
+   mount that has submounts is refused**, and the flags `rdonly`, `nosuid`,
+   `nodev`, `noexec` are locked when a mount propagates into one.
 
-Every agent credential is derived by signed attenuation from a human login
-(the provenance chain of the author's veritrail project). A child agent's
-rights are the intersection of its own declaration and its parent's; its
-budget is the smaller of the two. The kernel refuses anything outside the
-chain and records the refusal.
+## 12. Requirements
 
-### Built-in agents
+* **Linux.** Written against 5.13 and later, where Landlock exists. The
+  `mount_setattr` call needs 5.12; older kernels lock the one mount.
+* **Unprivileged user namespaces.** The cell is built with no privileges, so
+  the user must be allowed to create a user namespace. `rsandbox doctor` probes
+  it and names the two common refusals: `kernel.unprivileged_userns_clone`
+  set to 0, and, on Ubuntu 24.04 and later, `kernel.apparmor_restrict_unprivileged_userns`,
+  which lets only programs with an AppArmor profile create one. For the second,
+  the system's administrator either ships a profile for `rsandbox` of the form
+  ````
+  abi <abi/4.0>,
+  /usr/bin/rsandbox flags=(unconfined) {
+    allow userns create,
+  }
+  ````
+  in `/etc/apparmor.d/`, or lifts the restriction with
+  `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Shipping that
+  profile with the package is on the roadmap.
+* **No privileges are used**, and none are asked for. Started by root, the
+  launcher maps root to root: the cell's processes are root on the files they
+  are given.
 
-| Agent | Job | Autonomy |
-|---|---|---|
-| Assistant | The agent surface: answers, operates apps, runs tasks on request | Asks before anything outside its grants |
-| Keeper | Updates, storage, battery, backups: proposes, and applies after approval for restarts | Reversible actions unprompted |
-| Guardian | Watches other agents and the audit log; raises anomalies | Read-only |
-| Router | Installs web apps the person asks for | Asks before installing |
-| Auditor | Reviews transactions before commit | Read-only; its opinion gates high-impact commits |
+## 13. How it is tested
 
-Autonomy is earned: an agent gains a tier by passing adversarial tests with
-planted instructions, never by declaration.
+73 tests, run in debug and in release builds:
 
-### Fully agentic by default
+* **50 cell tests** start the real `rsandbox` and look at the cell from within,
+  through `rsandbox __check NAME`, a program of about forty-five checks that report
+  what they find: what the root holds, what can be read and written, what can
+  be made, what is refused, the network, the processes, the user, the signals,
+  the devices, the sockets, what is left behind, and how a cell ends.
+* **Each lock is taken off in turn**, in debug builds only (a release build
+  cannot), to show that the other two hold on their own.
+* **23 unit tests** cover the option reader, the mount order, the doctor's
+  report, the filter's generated program (interpreted instruction by
+  instruction), the signal sets and the raw calls.
+* `rustfmt` and `clippy -D warnings` in both profiles; `forbid(unsafe_code)`
+  everywhere but the crate of raw calls, where every block carries its reason.
 
-1. The agent surface exists on first boot. The default model runs on the
-   device; a cloud model is used only with explicit consent.
-2. Every system capability is a tool behind the mediation path.
-3. System maintenance is agents using those tools. There are no privileged
-   maintenance scripts that bypass the gate.
-4. Apps offer tools. A web app's manifest may declare actions the Assistant
-   can call, so apps are both interfaces and capabilities.
+## 14. Architectures
 
-## 7. Many agents at once
-
-| Problem | Mechanism |
-|---|---|
-| Isolation | Process per trust domain, task per agent. Orchestrators run in their own jails; each agent is an actor handling one message at a time, so its state needs no locks. Tool execution, tokenisation and inference run in separate jailed processes under Capsicum and rctl. |
-| Talking | `busd`: a publish-subscribe bus in which topics are access-controlled objects. An agent publishes or subscribes only to topics in its grants. Every message is attributed, logged in the hash chain and rate-limited. |
-| Shared resources | `leased`: leases on host resources such as the package database, network settings or a service. A write lease is exclusive and expires. Conflicts surface at commit, because each transaction records the preconditions it observed at plan time. |
-| Retries | Idempotency keys (Begun, In-doubt, Repeat-of) so an action retried after a crash happens once. |
-| Delegation | A supervisor spawns children with attenuated rights and a smaller budget, charged to the starter. Chain depth is bounded. |
-| Load | Bounded mailboxes everywhere; `send().await` is the backpressure. |
-| The phone is small | One inference service (`llmd`) holds one copy of each model's weights and schedules all agents' requests against it, so weights are not duplicated per agent. A concurrency budget caps live activities by device class and thermal state. Agents pause at screen-off unless granted background budget. |
-| Cost by consequence | Reversible work runs unprompted in throwaway cells with a small model; irreversible or unknown work gets the strongest model and a person. |
-
-None of the prior art, including the author's own tools, models this; it is
-new work and is prototyped early in the roadmap.
-
-## 8. Privacy by architecture
-
-The requirement: extreme privacy, because that is what an OS with agents
-needs. No bloatware, no ads, no tracking. The only data flows are those the
-person, or an agent the person authorised, started.
-
-### What is absent, by rule
-
-Advertising identifiers, analytics, telemetry, crash reports that leave the
-phone unreviewed, promotional apps, proprietary components, and any need for
-an account. The image contains only what the public keep-list admits.
-
-### Data stays on the device
-
-* Storage is encrypted at rest. Each app has its own key, bound to the
-  person's credential and to hardware where the phone has it.
-* The default language model runs on the device. Contexts, memories and agent
-  histories are stored locally, encrypted, per agent.
-* Agent conversations can be incognito: nothing is kept beyond the action
-  record, which holds metadata, never content.
-
-### Data that leaves is shown and consented
-
-* **Agents.** Each agent card states whether it uses an on-device or a cloud
-  model and which classes of data may leave. A cloud model needs explicit
-  consent, per agent, revocable at any time.
-* **Apps.** A network permission per app (deny, ask, allow), with local
-  network as a separate permission. An app without network permission has no
-  interface through which to reach the network.
-* **Agents.** Egress is default-deny: an agent reaches only the endpoints in
-  its grant.
-* **Updates.** Requests carry the version, the channel and a rotating random
-  identifier, never a device identifier.
-
-### In use, it is visible
-
-* One permission system serves apps and agents alike: the policy gate. Camera,
-  microphone, location, contacts, photos, files and sensors are capabilities.
-* The status bar shows when the camera or microphone is in use.
-* A Privacy view, built from the audit chain the OS already keeps, shows
-  which app or agent used which capability, when. Apps cannot edit it.
-
-### Tracking on the web is contained structurally, not by blocklists
-
-* Storage is partitioned per top-level site, so a tracker present on many
-  sites sees a different identity on each.
-* Third-party storage access is denied by default.
-* The engine sends the Global Privacy Control signal and uses a strict
-  referrer policy.
-* All rBSD phones report one user agent string. High-entropy client hints are
-  off unless an app asks and the person allows.
-* Encrypted DNS is on by default, with a resolver the person chooses at setup.
-* The Wi-Fi address is randomised per connection, where the chip's driver
-  supports it.
-* WireGuard is built in, with a kill switch, for an always-on VPN.
-
-rBSD does not alter pages to remove the ads a site shows itself; that is the
-site's own content (open decision O7).
-
-### Private from agents too
-
-* Agents see the screen and the phone's data only within their grants.
-* **Private Space.** Apps and data the person marks private are invisible to
-  agents and locked behind authentication.
-* One tap in quick settings pauses every agent.
-
-### Proved, not promised
-
-* **A traffic test in CI.** An idle system with no apps and no tasks emits no
-  packets beyond the connectivity the person enabled. A new outbound flow
-  fails the build until it is on a public allow-list with a written reason.
-* **Every tool and app declares its network use** in its manifest. The
-  declaration is checked against observed behaviour.
-* **A per-app privacy summary** is computed from the capabilities an app
-  actually used, not from developer promises.
-
-## 9. Every tool is a tool
-
-The requirement: every tool made for the OS is agentic, and extremely secure,
-fast and private.
-
-**The rule: a capability exists once, as a tool.** Settings, networking,
-files, apps, updates, messaging, telephony: each function is implemented once
-as a Rust function with a tool descriptor, registered in one registry, and
-reachable only through `policyd`. The GUI, the command line and the agents are
-three thin front-ends to that single implementation. This is Quilzo's "three
-ways in, one set of rules".
-
-What it buys: one policy for every caller; one test suite per capability; an
-agent can do anything the person can do and nothing more; nothing bypasses
-the audit.
-
-**The tool standard.** A tool is admitted to the registry only if it has all
-of these:
-
-| Property | Requirement |
-|---|---|
-| Descriptor | Typed inputs and outputs, published for discovery through MCP |
-| Capabilities | Declares exactly what it needs: paths, devices, network endpoints |
-| Privacy | Whether any data leaves the device. The default is none. |
-| Reversibility | Reversible, irreversible or unknown; this decides whether it asks a person |
-| Safety | Memory-safe; inputs fuzzed; no `unsafe` outside the framework crate |
-| Speed | A latency budget, measured in CI; a regression fails the build |
-| Audit | Writes its record through the gate, or does not run |
-
-Command-line programs are front-ends over the same tools, so the command line
-carries the same guarantees.
-
-## 10. Security against Android
-
-### Where rBSD is designed to be stronger
-
-| Layer | Android | rBSD |
-|---|---|---|
-| Language of the trusted base | Kernel, HALs, codecs, the runtime and libc in C and C++; system services and apps in Java and Kotlin. Rust since 2021, about 5 MLoC. | Rust throughout; all `unsafe` in one framework crate, counted in CI |
-| Attack surface per app | Each app may ship native libraries | Apps cannot ship native code |
-| App confinement | UID per app, SELinux, seccomp-BPF | Jail per app **and** Capsicum capability mode with no ambient authority |
-| Privileged components | Google Play services hold broad system privileges | None; every daemon is a jailed Rust process |
-| Agents | A proprietary assistant layered on top | First-class principals with attenuated credentials, mediated tools and a tamper-evident trail |
-| Audit | Vendor logs | Kernel audit plus a signed hash-chained action log, fail-closed |
-| Code volume | Tens of millions of lines in the platform | About 2.8 million lines to port, then Rust |
-
-### Where Android is stronger today
-
-Fifteen years of hardening, monthly security updates across the ecosystem,
-and industrial-scale fuzzing. rBSD has none of that yet. It earns assurance
-the same way: fuzzing from the first line, proofs on the mediation path,
-reproducible builds, and independent audits.
-
-### What would justify "more secure than Android"
-
-Measured, published, and reproducible: the `unsafe` line count and its share;
-fuzzing coverage of every parser; verified-boot and signed-update tests; the
-results of an independent audit; and a public record of vulnerabilities and
-their fix times.
-
-## 11. Speed
-
-Targets, to be measured against Android on the same hardware or published
-side by side on hardware of the same class:
-
-| Measurement | Target |
-|---|---|
-| Cold boot to lock screen | under 3 s |
-| Memory with the system idle at the home screen | under 200 MB |
-| Cold launch of an installed web app to first frame | under 500 ms |
-| System UI frame time | within the display's refresh interval (16.7 ms at 60 Hz, 8.3 ms at 120 Hz) |
-| Processes running idle | under 25 |
-| Mediation overhead per tool call | under 100 µs |
-| Agent pause to screen-off | no agent wake-ups unless granted background budget |
-
-Why the design allows this: there is no Java runtime to warm, no JIT, no
-preload of large managed heaps, no proprietary services stack; services are
-statically linked and start only on demand. Why it is not automatic: without
-a GPU driver the GUI renders on the CPU, and a web engine has its own start-up
-cost that a pre-warmed process pool must hide.
-
-## 12. Reliability
-
-* **Memory safety** in every layer, with the `unsafe` boundary in one crate.
-* **Crash-only services** under one supervisor: each daemon persists its intent before acting and recovers on restart. No daemon depends on a clean shutdown.
-* **No hidden state**: the kernel action journal makes every committed transaction replayable, and every agent action traceable.
-* **Atomic updates with rollback**: two system partitions, like NanoBSD's A/B scheme; an update either boots or the previous partition is booted.
-* **Verified before release**: differential tests against the C implementation while it exists; Miri, Kani and cargo-fuzz in CI; kernel fuzzing on ARM64, which upstream syzkaller does not cover.
-
-## 13. Open decisions
-
-| # | Decision | Needed by | Current recommendation |
-|---|---|---|---|
-| O1 | The first physical phone. It needs a SoC with public documentation, eMMC or SD storage, a Wi-Fi chip with firmware MAC, and a USB modem. | Phase 4 | Decide after Phases 1 to 3, which run in a VM. Flagship phones are out of reach without vendor documentation. |
-| O2 | Whether any C driver may be used temporarily during hardware bring-up. | Phase 4 | None in the shipped system; revisit only if bring-up stalls. |
-| O3 | Cryptography with FIPS validation (aws-lc-rs, a C core validated on Linux only) or pure Rust (RustCrypto, not validated). | Phase 2 | Pure Rust for everything; revisit if a deployment requires validation. |
-| O4 | Media codecs under patent licences (H.264, AAC). | Phase 3 | Open codecs first (AV1 through rav1d); licence decision later. |
-| O5 | When cellular voice and SMS are in scope. | Phase 5 | Data connectivity first; voice and SMS last, as the highest-risk item. |
-| O6 | How the libc is replaced. | Phase 5 | Port FreeBSD's libc behaviour into a Rust libc, ABI-compatible with rBSD's own kernel only. |
-| O7 | Whether rBSD offers optional blocking of the ads a web page shows itself. | Phase 3 | Not in the image. rBSD removes no page content by default; a list the person adds is a later option. |
+The table of system calls is generated by `tools/syscalls.py` from the kernel's
+own headers at a given tag (6.18 today): thirteen tables, twenty-three machine
+codes for the audit header the filter checks. The cells are built and tested on
+x86-64. rSandBox is compile-checked for every Linux target the official Rust
+toolchain publishes (35, Android and OpenHarmony left out). The kernel has tables for machines Rust publishes no
+target for; those tables are generated but could not be compiled here.

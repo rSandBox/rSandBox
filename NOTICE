@@ -1,46 +1,22 @@
-rBSD NOTICE
-===========
+rSandBox NOTICE
+===============
 
-rBSD is licensed under the GNU Affero General Public License, version 3
-(see LICENSE; SPDX: AGPL-3.0-or-later). It is derived from FreeBSD.
+rSandBox is licensed under the GNU Affero General Public License, version 3
+(see LICENSE; SPDX: AGPL-3.0-or-later).
 
-
-1. FreeBSD and the Regents
---------------------------
-
-rBSD contains code derived from the FreeBSD source tree
-(https://www.freebsd.org, git.freebsd.org/src), release 15.2 and later.
-
-    Copyright (c) 1992-2026 The FreeBSD Project.
-    Copyright 1979, 1980, 1983, 1986, 1988, 1989, 1991, 1992, 1993, 1994
-      The Regents of the University of California.  All rights reserved.
-
-Source files inherited from FreeBSD keep their original copyright notices and
-licence conditions: BSD-2-Clause, BSD-3-Clause, or the 4-clause licence whose
-advertising clause the University of California waived on July 22, 1999.
-Those conditions are met by keeping the notices in the source and in the
-documentation that accompanies binary distributions.
-
-The FreeBSD Project and the Regents do not endorse rBSD. The name "rBSD"
-implies no endorsement by The FreeBSD Project.
+The project was called rBSD until 2026-12-16. It contains no code from
+FreeBSD or from any other operating system. The early FreeBSD-based plan is
+kept, for reference only, under docs/history/.
 
 
-2. Code that is deliberately not used
--------------------------------------
+1. Host operating systems
+-------------------------
 
-FreeBSD's tree contains code whose licences do not permit combining it with
-an AGPL-3.0 work. rBSD must not derive code from:
-
-  * CDDL files: OpenZFS and DTrace (sys/cddl, sys/contrib/openzfs, cddl/)
-  * GPL-only or LGPL-only files
-  * 4-clause BSD files whose advertising clause is not covered by the 1999
-    waiver (always check the copyright holder, not just the licence text)
-
-Functionality that depended on this code is either re-implemented from
-public documentation and standards, or dropped. ZFS and DTrace are dropped.
+rSandBox is for Linux. It has no features for Windows or macOS. It uses
+what the Linux kernel provides; it contains no code from it and modifies none of it.
 
 
-3. Third-party Rust crates
+2. Third-party Rust crates
 --------------------------
 
 Rust dependencies keep their own licences, typically MIT, Apache-2.0, BSD,
@@ -50,13 +26,13 @@ cargo-deny policy in the workspace. Their licence texts are reproduced in the
 documentation accompanying binary distributions.
 
 
-4. Contribution terms
+3. Contribution terms
 ---------------------
 
-Contributions are accepted under AGPL-3.0-or-later. Every new source file
+Contributions are accepted under AGPL-3.0-or-later. Every source file
 carries:
 
     SPDX-License-Identifier: AGPL-3.0-or-later
-    SPDX-FileCopyrightText: 2026 The rBSD Project and contributors
+    SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
 
 This file records the project's licensing policy; it is not legal advice.

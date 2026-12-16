@@ -1,7 +1,7 @@
 # Census scripts
 
 One-off research instruments, kept so the numbers in
-[docs/research.md](../../docs/research.md) can be reproduced. They are not
+[freebsd-research.md](../freebsd-research.md) can be reproduced. They are not
 part of rBSD and never ship in an image. They count physical lines in `*.c`,
 `*.h` and `*.S` files; nothing else is counted.
 

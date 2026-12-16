@@ -1,0 +1,980 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
+
+//! Raw Linux system calls.
+//!
+//! Every function makes exactly one call to the kernel. `rsandbox doctor` uses
+//! them to ask what the kernel allows; the Linux cell builder uses them to
+//! build a cell. Nothing is called unless one of them needs it.
+//!
+//! The numbers of the calls are in [`syscalls`], one row per machine
+//! architecture, generated from the kernel's own tables.
+
+pub mod landlock;
+pub mod seccomp;
+pub mod signal;
+pub mod syscalls;
+
+use std::ffi::CStr;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+
+/// `CLONE_NEWUSER`: a new user namespace.
+pub const CLONE_NEWUSER: libc::c_int = libc::CLONE_NEWUSER;
+/// `CLONE_NEWNS`: a new mount namespace.
+pub const CLONE_NEWNS: libc::c_int = libc::CLONE_NEWNS;
+/// `CLONE_NEWPID`: a new PID namespace.
+pub const CLONE_NEWPID: libc::c_int = libc::CLONE_NEWPID;
+/// `CLONE_NEWNET`: a new network namespace.
+pub const CLONE_NEWNET: libc::c_int = libc::CLONE_NEWNET;
+/// `CLONE_NEWIPC`: a new IPC namespace.
+pub const CLONE_NEWIPC: libc::c_int = libc::CLONE_NEWIPC;
+/// `CLONE_NEWUTS`: a new UTS namespace.
+pub const CLONE_NEWUTS: libc::c_int = libc::CLONE_NEWUTS;
+/// `CLONE_NEWCGROUP`: a new cgroup namespace.
+pub const CLONE_NEWCGROUP: libc::c_int = libc::CLONE_NEWCGROUP;
+/// `CLONE_NEWTIME`: a new time namespace.
+pub const CLONE_NEWTIME: libc::c_int = libc::CLONE_NEWTIME;
+
+/// `MS_RDONLY`: no writes through this mount.
+pub const MS_RDONLY: libc::c_ulong = libc::MS_RDONLY;
+/// `MS_NOSUID`: set-user-ID bits are ignored on this mount.
+pub const MS_NOSUID: libc::c_ulong = libc::MS_NOSUID;
+/// `MS_NODEV`: device nodes on this mount cannot be opened.
+pub const MS_NODEV: libc::c_ulong = libc::MS_NODEV;
+/// `MS_NOEXEC`: nothing on this mount can be executed.
+pub const MS_NOEXEC: libc::c_ulong = libc::MS_NOEXEC;
+/// `MS_REMOUNT`: change an existing mount.
+pub const MS_REMOUNT: libc::c_ulong = libc::MS_REMOUNT;
+/// `MS_BIND`: mount an existing file or directory somewhere else.
+pub const MS_BIND: libc::c_ulong = libc::MS_BIND;
+/// With `MS_BIND`: bind everything that is mounted under the source as well.
+pub const MS_REC: libc::c_ulong = libc::MS_REC;
+
+/// A mount that cannot be written to.
+pub const MOUNT_RDONLY: u64 = 1;
+/// A mount whose set-user-ID bits are ignored.
+pub const MOUNT_NOSUID: u64 = 2;
+/// A mount whose device nodes cannot be opened.
+pub const MOUNT_NODEV: u64 = 4;
+/// A mount from which nothing can be executed.
+pub const MOUNT_NOEXEC: u64 = 8;
+/// Apply a mount change to everything mounted under the mount as well.
+pub const AT_RECURSIVE: libc::c_int = 0x8000;
+/// `AT_FDCWD`: a path is taken from the working directory.
+const AT_FDCWD: libc::c_int = -100;
+
+/// The kernel's `mount_attr`, first version.
+#[repr(C)]
+struct MountAttr {
+    set: u64,
+    clear: u64,
+    propagation: u64,
+    user_namespace: u64,
+}
+
+/// Add `attributes` to the mount at `path` and, with `recursive`, to every
+/// mount under it: one call, so nothing is ever locked only half way.
+///
+/// Needs Linux 5.12. Kernels without it answer `ENOSYS`.
+pub fn set_mount_attributes(path: &CStr, attributes: u64, recursive: bool) -> io::Result<()> {
+    let attr = MountAttr {
+        set: attributes,
+        clear: 0,
+        propagation: 0,
+        user_namespace: 0,
+    };
+    raw_call(
+        syscalls::Call::MountSetattr.number(),
+        &[
+            AT_FDCWD as libc::c_ulong,
+            path.as_ptr() as libc::c_ulong,
+            if recursive {
+                AT_RECURSIVE as libc::c_ulong
+            } else {
+                0
+            },
+            std::ptr::from_ref(&attr).cast::<libc::c_void>() as libc::c_ulong,
+            std::mem::size_of::<MountAttr>() as libc::c_ulong,
+        ],
+    )?;
+    Ok(())
+}
+
+/// `EPERM`: what the kernel and seccomp answer to a refused call.
+pub const EPERM: i32 = libc::EPERM;
+/// `EACCES`: what Landlock answers to a refused open.
+pub const EACCES: i32 = libc::EACCES;
+/// `EINVAL`: what the kernel answers to a flag it does not know.
+pub const EINVAL: i32 = libc::EINVAL;
+/// `ENOSYS`: what a kernel without the call answers.
+pub const ENOSYS: i32 = libc::ENOSYS;
+/// `ENOENT`: there is no such path.
+pub const ENOENT: i32 = libc::ENOENT;
+/// `EEXIST`: there is one already.
+pub const EEXIST: i32 = libc::EEXIST;
+/// `EROFS`: the filesystem is read-only.
+pub const EROFS: i32 = libc::EROFS;
+/// `ELOOP`: a link is where a path is looked for through none.
+pub const ELOOP: i32 = libc::ELOOP;
+/// `ENOTDIR`: a file is where a directory should be.
+pub const ENOTDIR: i32 = libc::ENOTDIR;
+/// `SIGTERM`: the signal that asks a process to end.
+pub const SIGTERM: libc::c_int = libc::SIGTERM;
+/// `SIGINT`: what Ctrl-C sends.
+pub const SIGINT: libc::c_int = libc::SIGINT;
+/// `SIGHUP`: what a closing terminal sends.
+pub const SIGHUP: libc::c_int = libc::SIGHUP;
+/// `SIGQUIT`: what Ctrl-\\ sends.
+pub const SIGQUIT: libc::c_int = libc::SIGQUIT;
+/// `SIGKILL`: the signal no process can resist.
+pub const SIGKILL: libc::c_int = libc::SIGKILL;
+/// `SIGALRM`: what `alarm` sends.
+pub const SIGALRM: libc::c_int = libc::SIGALRM;
+/// `SIGCHLD`: what a process gets when a child of its changes state.
+pub const SIGCHLD: libc::c_int = libc::SIGCHLD;
+/// `SIGPIPE`: what a program gets when it writes into a pipe nobody reads.
+pub const SIGPIPE: libc::c_int = libc::SIGPIPE;
+
+/// The signals by which a parent asks a program to end. They are passed on to
+/// the cell's command, which may take its time.
+pub const STOP_SIGNALS: [libc::c_int; 4] = [SIGTERM, SIGINT, SIGHUP, libc::SIGQUIT];
+
+/// The signals every process that looks after a child has to be told about.
+pub const SUPERVISOR_SIGNALS: [libc::c_int; 6] =
+    [SIGTERM, SIGINT, SIGHUP, libc::SIGQUIT, SIGCHLD, SIGALRM];
+
+/// A process ID, as the kernel counts them in the caller's PID namespace.
+pub type Process = libc::pid_t;
+
+/// The filesystem magic number of tmpfs.
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// The filesystem magic number of cgroup v2.
+pub const CGROUP2_MAGIC: u64 = 0x6367_7270;
+
+pub(super) fn last_error() -> io::Error {
+    io::Error::last_os_error()
+}
+
+/// The effective user ID of the calling process.
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments, reads nothing and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The real user ID of the calling process.
+pub fn real_uid() -> u32 {
+    // SAFETY: getuid takes no arguments, reads nothing and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+/// The real group ID of the calling process.
+pub fn real_gid() -> u32 {
+    // SAFETY: getgid takes no arguments, reads nothing and cannot fail.
+    unsafe { libc::getgid() }
+}
+
+/// The seccomp mode of the calling process: 0 none, 1 strict, 2 filter.
+pub fn seccomp_mode() -> io::Result<i32> {
+    // SAFETY: PR_GET_SECCOMP returns an integer and takes no pointers.
+    let result = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok(result)
+}
+
+/// Set `no_new_privs` on the calling process. It cannot be unset.
+pub fn set_no_new_privs() -> io::Result<()> {
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes an integer flag and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Install a filter that allows every system call. It restricts nothing.
+///
+/// Installing it only answers the question "can this process install a
+/// seccomp filter?".
+pub fn install_allow_all_seccomp_filter() -> io::Result<()> {
+    seccomp::install(&[seccomp::answer(libc::SECCOMP_RET_ALLOW)])
+}
+
+/// What a call to `io_uring_setup` with an empty parameter block returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoUring {
+    /// The kernel accepted the call or rejected only the pointer.
+    Reachable,
+    /// A policy refused it before anything else was checked.
+    Blocked,
+    /// The kernel was built without io_uring.
+    Absent,
+    /// Any other error.
+    Other(i32),
+}
+
+/// Ask whether io_uring is reachable from this process.
+pub fn io_uring_reachable() -> IoUring {
+    let number = syscalls::Call::IoUringSetup.number();
+    if number < 0 {
+        return IoUring::Absent;
+    }
+    // SAFETY: the parameter pointer is null, so the kernel reads an invalid
+    // address, answers EFAULT and allocates nothing.
+    let result = unsafe { libc::syscall(number, 1u32, std::ptr::null_mut::<libc::c_void>()) };
+    if result >= 0 {
+        // Unexpected: a ring was created. Close it.
+        // SAFETY: `result` is a fresh, open file descriptor.
+        unsafe { libc::close(result as libc::c_int) };
+        return IoUring::Reachable;
+    }
+    match last_error().raw_os_error() {
+        Some(libc::EFAULT) => IoUring::Reachable,
+        Some(libc::EPERM) => IoUring::Blocked,
+        Some(libc::ENOSYS) => IoUring::Absent,
+        other => IoUring::Other(other.unwrap_or(-1)),
+    }
+}
+
+/// Call `unshare(2)` with the given namespace flags.
+pub fn unshare(flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `unshare` takes integer flags and no pointers.
+    if unsafe { libc::unshare(flags) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Stop mounts made in this mount namespace from propagating to others.
+pub fn make_mounts_private() -> io::Result<()> {
+    // SAFETY: the source, type and data pointers are null, as mount(2) allows
+    // for a propagation change. The target is a string literal.
+    if unsafe {
+        libc::mount(
+            std::ptr::null::<libc::c_char>(),
+            c"/".as_ptr(),
+            std::ptr::null::<libc::c_char>(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null::<libc::c_void>(),
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+fn optional(text: Option<&CStr>) -> *const libc::c_char {
+    text.map_or(std::ptr::null(), CStr::as_ptr)
+}
+
+/// Call `mount(2)`. `None` stands for the arguments mount(2) accepts as null.
+pub fn mount(
+    source: Option<&CStr>,
+    target: &CStr,
+    kind: Option<&CStr>,
+    flags: libc::c_ulong,
+    data: Option<&CStr>,
+) -> io::Result<()> {
+    // SAFETY: every pointer is either null or a valid NUL-terminated string.
+    // mount(2) only reads through them, and copies what it needs.
+    if unsafe {
+        libc::mount(
+            optional(source),
+            target.as_ptr(),
+            optional(kind),
+            flags,
+            optional(data).cast::<libc::c_void>(),
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Mount a tmpfs with no setuid bits and no devices over `target`.
+pub fn mount_tmpfs(target: &CStr) -> io::Result<()> {
+    mount(
+        Some(c"tmpfs"),
+        target,
+        Some(c"tmpfs"),
+        MS_NOSUID | MS_NODEV,
+        None,
+    )
+}
+
+/// Detach the mount at `target` from this mount namespace. The memory it
+/// holds is returned once nothing uses it any more.
+pub fn unmount(target: &CStr) -> io::Result<()> {
+    // SAFETY: `target` is a valid string; umount2 only reads it.
+    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Make `new_root` the root of this mount namespace. The old root stays
+/// reachable at `put_old`, a directory beneath `new_root`, until unmounted.
+///
+/// The C library has no wrapper for this call on every system rSandBox builds
+/// for, so it is made by number.
+pub fn pivot_root(new_root: &CStr, put_old: &CStr) -> io::Result<()> {
+    raw_call(
+        syscalls::Call::PivotRoot.number(),
+        &[
+            new_root.as_ptr() as libc::c_ulong,
+            put_old.as_ptr() as libc::c_ulong,
+            0,
+            0,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The filesystem magic number of the filesystem at `path`.
+pub fn filesystem_type(path: &CStr) -> io::Result<u64> {
+    // SAFETY: a zeroed `statfs` is a valid value for the kernel to overwrite.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid string and `stats` is a valid, writable struct.
+    if unsafe { libc::statfs(path.as_ptr(), &mut stats) } < 0 {
+        return Err(last_error());
+    }
+    Ok(stats.f_type as u64)
+}
+
+/// Which side of a `fork` this process is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fork {
+    /// The process that called `fork`, with the ID of its new child.
+    Parent(libc::pid_t),
+    /// The new child.
+    Child,
+}
+
+/// Fork the calling process. Call it only from a process with one thread, so
+/// that no lock can be held by another thread when the address space is copied.
+pub fn fork() -> io::Result<Fork> {
+    // SAFETY: fork takes no arguments and cannot fail except by returning -1.
+    let result = unsafe { libc::fork() };
+    match result {
+        child if child > 0 => Ok(Fork::Parent(child)),
+        0 => Ok(Fork::Child),
+        _ => Err(last_error()),
+    }
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// A normal return from `main`, or a call to `exit`.
+    Code(i32),
+    /// Killed by a signal with this number.
+    Signal(i32),
+}
+
+impl Exit {
+    /// The code an init process passes up: the exit code, or 128 plus the
+    /// signal number as shells report it.
+    pub fn to_code(self) -> i32 {
+        match self {
+            Self::Code(code) => code & 0xff,
+            Self::Signal(signal) => 128 + signal,
+        }
+    }
+
+    fn from_status(status: libc::c_int) -> Option<Self> {
+        if libc::WIFEXITED(status) {
+            Some(Self::Code(libc::WEXITSTATUS(status)))
+        } else if libc::WIFSIGNALED(status) {
+            Some(Self::Signal(libc::WTERMSIG(status)))
+        } else {
+            // Stopped or continued: the process is still running.
+            None
+        }
+    }
+}
+
+/// The process ID of the calling process, in its own PID namespace.
+pub fn process_id() -> libc::pid_t {
+    // SAFETY: getpid takes no arguments and cannot fail.
+    unsafe { libc::getpid() }
+}
+
+/// The process ID of the calling process's parent.
+pub fn parent_process_id() -> libc::pid_t {
+    // SAFETY: getppid takes no arguments and cannot fail.
+    unsafe { libc::getppid() }
+}
+
+/// End the calling process at once, without running destructors. For a
+/// forked child only.
+pub fn exit_now(code: i32) -> ! {
+    // SAFETY: _exit takes an integer and never returns.
+    unsafe { libc::_exit(code) }
+}
+
+/// Make the calling process one that only a process with a capability may
+/// look into. Nothing of it under `/proc` is opened by another process of the
+/// same user then: neither its descriptors, nor its program, nor its memory.
+///
+/// The mark is carried over `fork` and `exec`: a program started by such a
+/// process has to be given back its own with [`set_dumpable`], or it could
+/// not dump core.
+pub fn set_undumpable() -> io::Result<()> {
+    // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Whether the calling process is of the ordinary kind, as [`set_dumpable`]
+/// makes it: one that dumps core when it crashes.
+pub fn dumpable() -> io::Result<bool> {
+    // SAFETY: PR_GET_DUMPABLE returns an integer and takes no pointers.
+    let result = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok(result == 1)
+}
+
+/// Make the calling process one of the ordinary kind again: a crash of it
+/// dumps core where the system puts cores, and its processes may look at it.
+pub fn set_dumpable() -> io::Result<()> {
+    // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Ask the kernel to send this process `SIGKILL` when its parent dies.
+/// The request is dropped whenever the process's credentials change, so
+/// set it after the last such change.
+pub fn die_on_parent_death() -> io::Result<()> {
+    // SAFETY: prctl takes integer arguments here and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Look at `child` without waiting: `Some` says how it ended, `None` that it runs.
+pub fn ended(child: libc::pid_t) -> io::Result<Option<Exit>> {
+    let mut status: libc::c_int = 0;
+    // SAFETY: `status` is a valid, writable integer. waitpid writes to it and
+    // reads nothing else from user memory; WNOHANG keeps it from waiting.
+    let result = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok((result == child)
+        .then_some(status)
+        .and_then(Exit::from_status))
+}
+
+/// A child that ended, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ended {
+    /// Its process ID, in the caller's PID namespace.
+    pub process: Process,
+    /// How it ended.
+    pub exit: Exit,
+}
+
+/// Look at any child without waiting: `Some` names one that ended and how,
+/// `None` that none did. The first process of a PID namespace adopts every
+/// process whose parent ended, so it has to ask for any child, not only the
+/// one it started: one that ended and is never taken notice of stays behind
+/// as a zombie.
+pub fn ended_any() -> io::Result<Option<Ended>> {
+    let mut status: libc::c_int = 0;
+    // SAFETY: `status` is a valid, writable integer. waitpid writes to it and
+    // reads nothing else from user memory; WNOHANG keeps it from waiting.
+    let result = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+    if result < 0 {
+        // No child is left to end.
+        if last_error().raw_os_error() == Some(libc::ECHILD) {
+            return Ok(None);
+        }
+        return Err(last_error());
+    }
+    Ok((result > 0)
+        .then_some(status)
+        .and_then(Exit::from_status)
+        .map(|exit| Ended {
+            process: result,
+            exit,
+        }))
+}
+
+/// The calling process's root directory, as a descriptor to open things under.
+pub fn open_root() -> io::Result<OwnedFd> {
+    // SAFETY: the path is a string literal; the flags only read. The call
+    // returns a new, open descriptor or -1.
+    let root = unsafe { libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if root < 0 {
+        return Err(last_error());
+    }
+    Ok(owned(root))
+}
+
+/// Open the directory `name` under `dir`. A link is not followed: the call
+/// fails instead. Nothing is read from the directory, so it needs no rights
+/// on it beyond passing through `dir`.
+pub fn open_directory_at(dir: &impl AsFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: `dir` is an open descriptor and `name` a valid string. The call
+    // returns a new, open descriptor or -1.
+    let opened = unsafe {
+        libc::openat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if opened < 0 {
+        return Err(last_error());
+    }
+    Ok(owned(opened))
+}
+
+/// Make the directory `name` under `dir`. It fails when there is one already.
+pub fn make_directory_at(dir: &impl AsFd, name: &CStr) -> io::Result<()> {
+    // SAFETY: `dir` is an open descriptor and `name` a valid string.
+    if unsafe { libc::mkdirat(dir.as_fd().as_raw_fd(), name.as_ptr(), 0o755) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Make the empty file `name` under `dir`, unless there is one already. A link
+/// is not followed.
+pub fn make_file_at(dir: &impl AsFd, name: &CStr) -> io::Result<()> {
+    // SAFETY: `dir` is an open descriptor, `name` a valid string and the mode
+    // plain. The call returns a new, open descriptor or -1.
+    let opened = unsafe {
+        libc::openat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if opened < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: `opened` is a fresh, open descriptor.
+    drop(unsafe { OwnedFd::from_raw_fd(opened) });
+    Ok(())
+}
+
+/// Make a named pipe at `path`. Nothing is opened through it.
+pub fn make_fifo(path: &CStr) -> io::Result<()> {
+    // SAFETY: `path` is a valid string and the mode is plain. The call makes
+    // a file or reports failure.
+    if unsafe { libc::mkfifo(path.as_ptr(), 0o644) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Open `name` under `dir` itself, whatever it is. A link is not followed:
+/// the call fails instead. Nothing is read through such a descriptor, so it
+/// needs no rights on the file.
+pub fn open_at(dir: &impl AsFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: `dir` is an open descriptor and `name` a valid string. The call
+    // returns a new, open descriptor or -1.
+    let opened = unsafe {
+        libc::openat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if opened < 0 {
+        return Err(last_error());
+    }
+    Ok(owned(opened))
+}
+
+/// Whether `name` under `dir` is a file of some kind, which another may be
+/// mounted over: a plain file, a socket, a pipe or a device file. A directory
+/// and a link are none.
+pub fn mountable_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
+    // SAFETY: a zeroed `stat` is a valid value for the kernel to overwrite.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open descriptor, `name` a valid string and `info` a
+    // valid, writable struct.
+    if unsafe {
+        libc::fstatat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            &mut info,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(matches!(
+        info.st_mode & libc::S_IFMT,
+        libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFCHR | libc::S_IFBLK
+    ))
+}
+
+/// Whether `name` under `dir` is a link.
+pub fn link_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
+    // SAFETY: a zeroed `stat` is a valid value for the kernel to overwrite.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open descriptor, `name` a valid string and `info` a
+    // valid, writable struct.
+    if unsafe {
+        libc::fstatat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            &mut info,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(info.st_mode & libc::S_IFMT == libc::S_IFLNK)
+}
+
+/// End every possibility of a core dump from the calling process. The limit
+/// is not lowered for processes that were started already.
+pub fn no_core_dump() -> io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: RLIMIT_CORE is a valid resource and `none` is a valid, readable struct.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// A pipe whose ends close when the program that holds them is executed.
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends = [-1 as libc::c_int; 2];
+    // SAFETY: `ends` is a valid, writable pair of integers; pipe2 writes two
+    // open descriptors into it, or none.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: both descriptors are new and open.
+    Ok((unsafe { OwnedFd::from_raw_fd(ends[0]) }, unsafe {
+        OwnedFd::from_raw_fd(ends[1])
+    }))
+}
+
+/// Whether nobody holds the other end of the pipe `reader` belongs to.
+pub fn other_end_gone(reader: &impl AsFd) -> io::Result<bool> {
+    let mut poller = libc::pollfd {
+        fd: reader.as_fd().as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `poller` is one valid pollfd, as the count says, and the
+    // timeout is zero, so nothing waits.
+    if unsafe { libc::poll(&mut poller, 1, 0) } < 0 {
+        return Err(last_error());
+    }
+    Ok(poller.revents & libc::POLLHUP != 0)
+}
+
+/// Close a descriptor by number. Closing what was never open is an error.
+pub fn close(descriptor: libc::c_int) -> io::Result<()> {
+    // SAFETY: close takes a descriptor number and nothing else.
+    if unsafe { libc::close(descriptor) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Put the calling process into a session and a process group of its own, so
+/// that no terminal is its controlling terminal.
+pub fn start_own_session() -> io::Result<()> {
+    // SAFETY: setsid takes nothing and only reports failure.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// The version of the running kernel: its first two numbers, as in `uname -r`.
+pub fn kernel_version() -> Option<(u32, u32)> {
+    // SAFETY: a zeroed utsname is a valid value for the kernel to overwrite.
+    let mut info: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, writable struct; uname only writes to it.
+    if unsafe { libc::uname(&mut info) } < 0 {
+        return None;
+    }
+    let text: Vec<u8> = info
+        .release
+        .iter()
+        .take_while(|slot| **slot != 0)
+        .map(|slot| *slot as u8)
+        .collect();
+    parse_release(&String::from_utf8(text).ok()?)
+}
+
+/// The first two numbers of a kernel's release string, such as `6.18` of
+/// `6.18.33.2-microsoft-standard-WSL2`. A release without a dot has no minor
+/// number, which counts as zero.
+fn parse_release(release: &str) -> Option<(u32, u32)> {
+    fn leading(digits: &str) -> Option<(u32, &str)> {
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        let value = digits[..end].parse().ok()?;
+        Some((value, &digits[end..]))
+    }
+
+    let (major, rest) = leading(release)?;
+    let minor = match rest.strip_prefix('.') {
+        Some(after) => leading(after)?.0,
+        None => 0,
+    };
+    Some((major, minor))
+}
+
+/// Bring up the loopback interface of the calling process's network namespace.
+/// Then programs can talk to themselves over 127.0.0.1, and nowhere else.
+pub fn loopback_up() -> io::Result<()> {
+    // SAFETY: plain arguments; the call returns a new descriptor or -1.
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if socket < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: a fresh, open descriptor.
+    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    // SAFETY: a zeroed ifreq is a valid value for the kernel to read and write.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (slot, byte) in request.ifr_name.iter_mut().zip(b"lo\0") {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: SIOCGIFFLAGS reads the name of a valid ifreq and writes its flags.
+    // The kernel takes the same number everywhere; the C library's type for
+    // it is `int` with musl and `unsigned long` with glibc, hence the cast.
+    if unsafe {
+        libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCGIFFLAGS as libc::Ioctl,
+            &mut request,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    // SAFETY: a union field may be read only after being written as that type.
+    // The kernel has just written the flags, as the short every Linux uses.
+    let flags = unsafe { request.ifr_ifru.ifru_flags };
+    request.ifr_ifru.ifru_flags = flags | libc::IFF_UP as libc::c_short;
+    // SAFETY: SIOCSIFFLAGS reads a valid ifreq and writes nothing.
+    if unsafe {
+        libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCSIFFLAGS as libc::Ioctl,
+            &request,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Lift the lock on the slave side of the pseudo-terminal whose master is
+/// `master`, as every program does before it opens the slave.
+pub fn unlock_pty(master: &impl AsFd) -> io::Result<()> {
+    // SAFETY: unlockpt only lifts the lock on the slave side of an open master.
+    if unsafe { libc::unlockpt(master.as_fd().as_raw_fd()) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// The number of the pseudo-terminal whose master is `master`.
+pub fn pty_number(master: &impl AsFd) -> io::Result<u32> {
+    let mut number: u32 = 0;
+    // SAFETY: TIOCGPTN writes one integer into a valid, writable place.
+    if unsafe { libc::ioctl(master.as_fd().as_raw_fd(), libc::TIOCGPTN, &mut number) } < 0 {
+        return Err(last_error());
+    }
+    Ok(number)
+}
+
+/// The session of the calling process, in its own PID namespace.
+pub fn session_id() -> io::Result<libc::pid_t> {
+    // SAFETY: getsid takes a descriptor number and only reports failure.
+    let result = unsafe { libc::getsid(0) };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok(result)
+}
+
+/// Make `number` in the x32 table of calls, which a program on x86-64 can
+/// reach beside the usual one. Only used to show that the filter stops it.
+#[cfg(target_arch = "x86_64")]
+pub fn call_in_x32(number: libc::c_long) -> io::Result<libc::c_long> {
+    const X32_SYSCALL_BIT: libc::c_long = 0x4000_0000;
+    // SAFETY: one plain integer; whether the call reads memory is for the
+    // caller to get right, as for any system call.
+    let result = unsafe { libc::syscall(number | X32_SYSCALL_BIT) };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok(result)
+}
+
+/// Fit a process limit into the kernel's own integer for it.
+#[cfg(target_pointer_width = "64")]
+fn rlim(limit: u64) -> libc::rlim_t {
+    limit
+}
+
+/// Fit a process limit into the kernel's own integer for it. It is narrower
+/// on 32-bit machines, and a limit that does not fit would be the kernel's
+/// own "no limit": the largest one that fits is used instead, so that a limit
+/// stays a limit.
+#[cfg(not(target_pointer_width = "64"))]
+fn rlim(limit: u64) -> libc::rlim_t {
+    limit.try_into().unwrap_or(libc::rlim_t::MAX - 1)
+}
+
+/// Limit how many processes this user may run at once inside this user
+/// namespace. Needs Linux 5.14, where the kernel began to count them per
+/// namespace; before, it counted every process of the user on the host.
+pub fn set_max_processes(limit: u64) -> io::Result<()> {
+    let limit = rlim(limit);
+    let value = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    // SAFETY: RLIMIT_NPROC is a valid resource and `value` is a valid,
+    // readable struct.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &value) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Make the system call of this number, with no arguments. For a number the
+/// kernel gives to no call, to show what answers it.
+pub fn call(number: u32) -> io::Result<libc::c_long> {
+    raw_call(i64::from(number) as libc::c_long, &[])
+}
+
+/// Make a system call by number, for the calls that have no C wrapper.
+///
+/// Integers are pointer-sized so that the call is laid out the same way on
+/// every architecture.
+pub(super) fn raw_call(number: libc::c_long, args: &[libc::c_ulong]) -> io::Result<libc::c_long> {
+    // SAFETY: the arguments are integers; whether one of them is a pointer is
+    // for the caller to get right, as for any system call.
+    let result = unsafe {
+        match args {
+            [] => libc::syscall(number),
+            [a] => libc::syscall(number, *a),
+            [a, b] => libc::syscall(number, *a, *b),
+            [a, b, c] => libc::syscall(number, *a, *b, *c),
+            [a, b, c, d] => libc::syscall(number, *a, *b, *c, *d),
+            [a, b, c, d, e] => libc::syscall(number, *a, *b, *c, *d, *e),
+            _ => return Err(io::Error::other("no system call here takes six arguments")),
+        }
+    };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok(result)
+}
+
+/// Turn a fresh descriptor number into an owned descriptor.
+pub(super) fn owned(descriptor: libc::c_int) -> OwnedFd {
+    // SAFETY: callers pass only the result of a successful call that returned
+    // a new, open descriptor.
+    unsafe { OwnedFd::from_raw_fd(descriptor) }
+}
+
+/// The number of an owned descriptor, for passing it to the kernel.
+pub(super) fn descriptor_of(descriptor: &OwnedFd) -> libc::c_int {
+    descriptor.as_raw_fd()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::syscalls::Call;
+
+    /// The generated table must agree with the libc crate on this machine.
+    #[test]
+    fn table_matches_libc_on_this_machine() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(Call::Mount.number(), libc::SYS_mount);
+            assert_eq!(Call::Unshare.number(), libc::SYS_unshare);
+            assert_eq!(Call::OpenTree.number(), libc::SYS_open_tree);
+            assert_eq!(Call::Clone3.number(), libc::SYS_clone3);
+            assert_eq!(Call::Clone.number(), libc::SYS_clone);
+            assert_eq!(Call::IoUringSetup.number(), libc::SYS_io_uring_setup);
+            assert_eq!(
+                Call::LandlockCreateRuleset.number(),
+                libc::SYS_landlock_create_ruleset
+            );
+            assert_eq!(
+                super::syscalls::audit_arch(),
+                // `AUDIT_ARCH_X86_64` of `linux/audit.h`.
+                Some(0xc000_003e)
+            );
+            const _: () = assert!(super::syscalls::X32_SHARES_THE_MACHINE_CODE);
+        }
+    }
+
+    #[test]
+    fn every_call_has_a_number_where_the_kernel_has_the_call() {
+        // Calls made since Linux 5.13, the oldest kernel rSandBox is written
+        // for, have the same number everywhere.
+        for call in [
+            Call::MountSetattr,
+            Call::QuotactlFd,
+            Call::LandlockCreateRuleset,
+            Call::LandlockAddRule,
+            Call::LandlockRestrictSelf,
+            Call::IoUringSetup,
+            Call::Clone3,
+            Call::Unshare,
+            Call::Setns,
+            Call::Bpf,
+            Call::Userfaultfd,
+            Call::PerfEventOpen,
+        ] {
+            assert!(call.number() >= 0, "{call:?} has no number on this machine");
+        }
+    }
+
+    #[test]
+    fn kernel_versions_are_read_from_the_release() {
+        use super::{kernel_version, parse_release};
+        assert_eq!(
+            parse_release("6.18.33.2-microsoft-standard-WSL2"),
+            Some((6, 18))
+        );
+        assert_eq!(parse_release("5.15.0-122-generic"), Some((5, 15)));
+        assert_eq!(parse_release("6.1.0-30-amd64"), Some((6, 1)));
+        assert_eq!(parse_release("4.18.0-553.el8.x86_64"), Some((4, 18)));
+        assert_eq!(parse_release("6"), Some((6, 0)));
+        assert_eq!(parse_release("6-rc2"), Some((6, 0)));
+        assert_eq!(parse_release(""), None);
+        assert_eq!(parse_release("-generic"), None);
+        // And the running kernel reports something sensible.
+        let (major, minor) = kernel_version().expect("uname works");
+        assert!(major >= 3 && minor < 1000);
+    }
+}

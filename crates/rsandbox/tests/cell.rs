@@ -1,0 +1,1713 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
+
+//! Cells, tested from the outside with a program that reports from the inside.
+//!
+//! Every test starts the real `rsandbox` and, where a cell has to be looked at
+//! from within, runs its `__check` inside the cell. A check passes when the
+//! cell behaves as the test expects, and prints what it saw when it does not.
+//!
+//! Where a host cannot provide cells (a system that forbids unprivileged user
+//! namespaces), the tests say so and return. Set `RSANDBOX_REQUIRE_CELLS=1`
+//! to make that a failure, as continuous integration does.
+// A test that cannot prepare a file of its own, or start the launcher, has
+// nothing left to test: it may panic there and say why.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// The launcher, as it is on this host.
+const EXE: &str = env!("CARGO_BIN_EXE_rsandbox");
+/// Where the tests put it inside a cell: a place of its own, so that no
+/// directory of the host is in a cell for its sake.
+const BIN: &str = "/rsandbox/rsandbox";
+const UNLOCK: &str = "RSANDBOX_TEST_UNLOCK";
+const SIGKILL: i32 = 9;
+const SIGSYS: i32 = 31;
+
+// ---- the helpers ----------------------------------------------------------------------------
+
+/// One run of the launcher.
+#[derive(Debug)]
+struct Ran {
+    status: ExitStatus,
+    out: String,
+    err: String,
+}
+
+impl Ran {
+    /// The code the launcher ended with, counting a signal death as 128 plus it.
+    fn code(&self) -> i32 {
+        self.status
+            .code()
+            .unwrap_or_else(|| 128 + self.status.signal().unwrap_or(0))
+    }
+
+    fn signal(&self) -> Option<i32> {
+        self.status.signal()
+    }
+
+    /// The command ran its check, and the check found the cell as expected.
+    fn passed(&self) -> bool {
+        self.status.success() && self.out.starts_with("ok ")
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "exit {} (signal {:?})\nstdout: {}\nstderr: {}",
+            self.code(),
+            self.signal(),
+            self.out.trim_end(),
+            self.err.trim_end()
+        )
+    }
+}
+
+/// A lock a test takes off. Only a build with debug assertions lets it.
+#[derive(Debug, Clone, Copy)]
+enum Lock {
+    Mounts,
+    Landlock,
+    Seccomp,
+}
+
+impl Lock {
+    fn name(self) -> &'static str {
+        match self {
+            Lock::Mounts => "mounts",
+            Lock::Landlock => "landlock",
+            Lock::Seccomp => "seccomp",
+        }
+    }
+}
+
+const MOUNTS: Lock = Lock::Mounts;
+const LANDLOCK: Lock = Lock::Landlock;
+const SECCOMP: Lock = Lock::Seccomp;
+const EVERY_LOCK: [Lock; 3] = [MOUNTS, LANDLOCK, SECCOMP];
+
+/// A launcher about to be started.
+struct Launch(Command);
+
+impl Launch {
+    /// Take locks off, as only a build with debug assertions can.
+    fn unlocking(mut self, locks: &[Lock]) -> Self {
+        let names: Vec<&str> = locks.iter().map(|lock| lock.name()).collect();
+        self.0.env(UNLOCK, names.join(","));
+        self
+    }
+
+    fn with_env(mut self, key: &str, value: &str) -> Self {
+        self.0.env(key, value);
+        self
+    }
+
+    fn output(mut self) -> Ran {
+        let output = self.0.output().expect("the launcher starts");
+        Ran {
+            status: output.status,
+            out: String::from_utf8_lossy(&output.stdout).into_owned(),
+            err: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// Start it with pipes for the standard streams.
+    fn piped(mut self) -> Child {
+        self.0
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the launcher starts")
+    }
+}
+
+/// Arguments as text.
+fn list(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).to_string()).collect()
+}
+
+/// One argument list after another.
+fn chain(parts: &[Vec<String>]) -> Vec<String> {
+    parts.iter().flatten().cloned().collect()
+}
+
+/// What a cell needs to run this program: the program at `BIN`, and the
+/// system's own directories wherever they are real directories rather than
+/// links into `/usr`.
+fn system() -> Vec<String> {
+    let mut grants = list(&["--ro", &format!("{EXE}={BIN}")]);
+    for dir in ["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin"] {
+        let real = std::fs::symlink_metadata(dir).is_ok_and(|info| info.is_dir());
+        if real {
+            grants.extend(list(&["--ro", dir]));
+        }
+    }
+    grants
+}
+
+/// What the root of a cell with the system holds: `/proc`, `/dev`, the
+/// program, the system's directories, and a link for each of those that the
+/// host keeps as a link into `/usr`.
+fn expected_root() -> Vec<String> {
+    let mut names = list(&["dev", "proc", "rsandbox"]);
+    for dir in ["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin"] {
+        let real = std::fs::symlink_metadata(dir).is_ok_and(|info| info.is_dir());
+        let link = std::fs::read_link(dir).is_ok_and(|target| target.is_relative());
+        if real || link {
+            names.push(dir.trim_start_matches('/').to_string());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// A text for a path.
+fn at(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Start the launcher with these arguments, and wait for the end.
+fn started(args: &[String]) -> Ran {
+    let mut command = Command::new(EXE);
+    command.args(args);
+    from_command(command).output()
+}
+
+/// A launcher built by hand. The variable that takes a lock off is never
+/// passed on from the outside: only a test sets it, and on purpose.
+fn from_command(mut command: Command) -> Launch {
+    command.env_remove(UNLOCK);
+    Launch(command)
+}
+
+/// `rsandbox` without `run`, for anything else.
+fn plain(args: &[&str]) -> Ran {
+    started(&list(args))
+}
+
+/// `rsandbox run` with the given grants and command, about to be started.
+fn run(args: &[String]) -> Launch {
+    let mut command = Command::new(EXE);
+    command.arg("run").args(args).env_remove(UNLOCK);
+    Launch(command)
+}
+
+/// A cell with the system and `extra` grants, about to run one check.
+fn checking(extra: &[&str], name: &str, args: &[&str]) -> Launch {
+    run(&chain(&[
+        system(),
+        list(extra),
+        list(&["--", BIN, "__check", name]),
+        list(args),
+    ]))
+}
+
+/// The same, run to the end.
+fn cell(extra: &[&str], name: &str, args: &[&str]) -> Ran {
+    checking(extra, name, args).output()
+}
+
+/// Stop a process by signal, through the program itself: this suite may not
+/// write `unsafe`, and needs no C library for one call.
+fn stop(process: u32, name: &str) {
+    let ran = plain(&["__signal", &process.to_string(), name]);
+    assert_eq!(
+        ran.code(),
+        0,
+        "could not signal {process}: {}",
+        ran.describe()
+    );
+}
+
+/// A fresh directory of this user on the host, for grants that are written to.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rsandbox-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a directory of this user");
+    dir
+}
+
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Wait for `condition`, looking ten times a second; false when it never held.
+fn wait_until(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !condition() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// Wait for a started launcher to end; kill it rather than wait forever.
+fn finish(mut child: Child) -> ExitStatus {
+    if !wait_until(40, || child.try_wait().ok().flatten().is_some()) {
+        let _ = child.kill();
+        panic!("the launcher did not end");
+    }
+    child.wait().expect("the launcher ended")
+}
+
+/// The processes on the host whose command line holds `needle`, by the bytes
+/// `/proc` shows, with a NUL between arguments.
+fn hosts_running(needle: &[u8]) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(line) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if line.windows(needle.len()).any(|window| window == needle) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// The bytes of `/proc` command lines that tell a cell's four processes from
+/// every other: they all carry the check and its arguments.
+fn needle(parts: &[&str]) -> Vec<u8> {
+    let mut needle = Vec::new();
+    for part in parts {
+        needle.push(0);
+        needle.extend_from_slice(part.as_bytes());
+    }
+    needle.push(0);
+    needle
+}
+
+/// Wait until a cell is up: the launcher, the stage, init and the command.
+fn cell_up(parts: &[&str]) -> bool {
+    wait_until(10, || hosts_running(&needle(parts)).len() >= 4)
+}
+
+/// How a process ended, as a shell reports it: the code, or 128 plus a signal.
+fn ended_with(status: &ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+/// Whether this build can take a lock off, as only one with debug assertions can.
+fn can_unlock() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    eprintln!("skipped: only a build with debug assertions can take a lock off");
+    false
+}
+
+/// Why this host cannot run cells, if it cannot.
+fn unavailable() -> Option<&'static str> {
+    static VERDICT: OnceLock<Option<String>> = OnceLock::new();
+    let verdict = VERDICT.get_or_init(|| {
+        let ran = cell(&[], "exit", &["0"]);
+        match ran.code() {
+            0 => None,
+            125 if ran.err.contains("does not let the user create namespaces") => {
+                Some("this system does not let the user create user namespaces".to_string())
+            }
+            _ => panic!(
+                "a cell with no grants but the system could not be run: {}",
+                ran.describe()
+            ),
+        }
+    });
+    if let Some(reason) = verdict {
+        if std::env::var_os("RSANDBOX_REQUIRE_CELLS").is_some() {
+            panic!("cells were required, but {reason}");
+        }
+        eprintln!("skipped: {reason}");
+        return Some("no cells on this host");
+    }
+    None
+}
+
+/// Whether the kernel has Landlock, from the doctor's own report.
+fn landlock() -> bool {
+    static VERDICT: OnceLock<bool> = OnceLock::new();
+    *VERDICT.get_or_init(|| {
+        plain(&["doctor", "--json"])
+            .out
+            .contains("\"name\":\"Landlock\",\"status\":\"ok\"")
+    })
+}
+
+/// Whether the kernel closes the sockets of a read-only grant by itself.
+fn sockets_closed() -> bool {
+    static VERDICT: OnceLock<bool> = OnceLock::new();
+    *VERDICT.get_or_init(|| {
+        plain(&["doctor", "--json"])
+            .out
+            .contains("\"name\":\"read-only sockets\",\"status\":\"ok\"")
+    })
+}
+
+/// This user's ID, as the kernel counts it.
+fn user() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").expect("own status");
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .expect("Uid line");
+    line.split_whitespace()
+        .nth(1)
+        .expect("real uid")
+        .to_string()
+}
+
+/// `None` when every path is on this host, else why the test returns.
+fn missing(paths: &[&str]) -> Option<&'static str> {
+    for path in paths {
+        if !Path::new(path).exists() {
+            eprintln!("skipped: {path} is not on this host");
+            return Some("not on this host");
+        }
+    }
+    None
+}
+
+// ---- what a cell holds --------------------------------------------------------------------
+
+#[test]
+fn a_cell_sees_only_what_was_granted() {
+    if unavailable().is_some() {
+        return;
+    }
+    for absent in [
+        "/etc/passwd",
+        "/etc",
+        "/root",
+        "/home",
+        "/var",
+        "/opt",
+        "/srv",
+        "/sys",
+    ] {
+        let ran = cell(&[], "gone", &[absent]);
+        assert!(
+            ran.passed(),
+            "{absent} should not exist: {}",
+            ran.describe()
+        );
+    }
+    // By name: the root holds what the cell is made of, and nothing else.
+    let ran = cell(&[], "root", &[]);
+    assert_eq!(
+        ran.out.trim_end(),
+        format!("ok root: {}", expected_root().join(" ")),
+        "{}",
+        ran.describe()
+    );
+    let ran = cell(&[], "read", &["/proc/version"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--ro", "/etc/passwd"], "read", &["/etc/passwd"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--ro", "/etc/passwd"], "gone", &["/etc/shadow"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_grant_may_be_placed_somewhere_else() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("placed");
+    std::fs::write(dir.join("note.txt"), "a note\n").unwrap();
+    let grant = format!("{}=/data/note.txt", dir.join("note.txt").display());
+    let ran = cell(&["--ro", &grant], "read", &["/data/note.txt"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // The directory it is in was not granted, so the file's old name is not there.
+    let ran = cell(&["--ro", &grant], "gone", &[&at(&dir)]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_read_only_grant_refuses_writes_and_keeps_the_host_as_it_was() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("readonly");
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    let file = at(&dir.join("file.txt"));
+    let ran = cell(&["--ro", &at(&dir)], "nowrite", &[&file]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--ro", &at(&dir)], "write", &[&file, "changed"]);
+    assert_eq!(
+        ran.code(),
+        1,
+        "a write through a read-only grant: {}",
+        ran.describe()
+    );
+    assert_eq!(text(&dir.join("file.txt")), "as it was\n");
+}
+
+#[test]
+fn a_writable_grant_takes_writes_that_reach_the_host() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("writable");
+    let file = at(&dir.join("new.txt"));
+    let ran = cell(&["--rw", &at(&dir)], "write", &[&file, "hello"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(text(&dir.join("new.txt")), "hello");
+    // Nothing else of the host became writable.
+    let ran = cell(&["--rw", &at(&dir)], "gone", &["/etc/passwd"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_read_only_grant_inside_a_writable_one_stays_read_only() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("nested");
+    std::fs::create_dir_all(dir.join("inner")).unwrap();
+    std::fs::write(dir.join("inner/kept.txt"), "kept\n").unwrap();
+    let grants = ["--rw", &at(&dir), "--ro", &at(&dir.join("inner"))];
+    // Grants mount where they are on the host, the parent before the child.
+    let ran = cell(&grants, "nowrite", &[&at(&dir.join("inner/kept.txt"))]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let made = at(&dir.join("made.txt"));
+    let ran = cell(&grants, "write", &[&made, "made"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(text(&dir.join("made.txt")), "made");
+}
+
+#[test]
+fn a_tmpfs_of_the_cell_takes_writes_and_keeps_them_to_itself() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(
+        &["--tmpfs", "/scratch"],
+        "write",
+        &["/scratch/note", "mine"],
+    );
+    assert!(ran.passed(), "{}", ran.describe());
+    // The next cell gets an empty one.
+    let ran = cell(&["--tmpfs", "/scratch"], "gone", &["/scratch/note"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_tmpfs_may_hold_a_grant_whatever_order_they_are_given_in() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("in-tmpfs");
+    let work = format!("{}=/place/work", dir.display());
+    // A cell with grants that are text, for a grant whose path is not constant.
+    let check = |grants: &[String], name: &str, args: &[&str]| {
+        run(&chain(&[
+            system(),
+            grants.to_vec(),
+            list(&["--", BIN, "__check", name]),
+            list(args),
+        ]))
+        .output()
+    };
+    for grants in [
+        list(&["--tmpfs", "/place", "--rw", &work]),
+        list(&["--rw", &work, "--tmpfs", "/place"]),
+    ] {
+        let wrote = check(
+            &grants,
+            "write",
+            &["/place/work/new.txt", "reaches the host"],
+        );
+        assert!(wrote.passed(), "{grants:?}: {}", wrote.describe());
+        let wrote = check(&grants, "write", &["/place/stays.txt", "in the cell"]);
+        assert!(wrote.passed(), "{grants:?}: {}", wrote.describe());
+    }
+    assert_eq!(text(&dir.join("new.txt")), "reaches the host");
+    // What went to the tmpfs stayed in its cell: the next one finds nothing.
+    let ran = check(
+        &list(&["--tmpfs", "/place", "--rw", &work]),
+        "gone",
+        &["/place/stays.txt"],
+    );
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_tmpfs_under_a_read_only_grant_hides_what_the_host_keeps_there() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("hidden");
+    std::fs::create_dir_all(dir.join("inner/kept")).unwrap();
+    std::fs::write(dir.join("inner/kept/secret.txt"), "a secret\n").unwrap();
+    let secret = at(&dir.join("inner/kept/secret.txt"));
+    // The tmpfs is named last, and comes after the grant it is under.
+    let grants = ["--ro", &at(&dir), "--tmpfs", &at(&dir.join("inner"))];
+    let ran = cell(&grants, "gone", &[&secret]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // The hiding is the mount's: it holds with any one lock taken off.
+    if can_unlock() {
+        for lock in EVERY_LOCK {
+            let ran = checking(&grants, "gone", &[&secret])
+                .unlocking(&[lock])
+                .output();
+            assert!(ran.passed(), "{lock:?} off: {}", ran.describe());
+        }
+    }
+    // The place is the cell's own to write to, for as long as the cell lasts.
+    let note = at(&dir.join("inner/note.txt"));
+    let ran = cell(&grants, "write", &[&note, "mine"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(text(&dir.join("inner/kept/secret.txt")), "a secret\n");
+    assert!(!dir.join("inner/note.txt").exists());
+}
+
+#[test]
+fn nothing_is_mounted_through_a_link_of_the_host() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Only where the host keeps `/bin` as a link into `/usr`, as merged systems
+    // do; a cell with the system in it has `/usr` granted.
+    let Some(target) = std::fs::read_link("/bin")
+        .ok()
+        .filter(|target| target.is_relative())
+    else {
+        eprintln!("skipped: /bin is no link on this host");
+        return;
+    };
+    if missing(&["/usr/bin/sh"]).is_some() {
+        return;
+    }
+    // The link is kept, and leads into the grant.
+    let ran = cell(&[], "link", &["/bin"]);
+    assert!(
+        ran.out.contains(&format!("leads to {}", target.display())),
+        "{}",
+        ran.describe()
+    );
+    // A tmpfs at the link's name is a directory of the cell's own, and
+    // `/usr` stays whole: the mount did not go where the link leads.
+    let grants = ["--tmpfs", "/bin"];
+    let ran = cell(&grants, "link", &["/bin"]);
+    assert!(ran.out.contains("is no link"), "{}", ran.describe());
+    let ran = cell(&grants, "read", &["/usr/bin/sh"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn without_device_files_dev_is_the_grants_to_fill() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("nodev");
+    let grants = [
+        "--nodev",
+        "--tmpfs",
+        "/dev",
+        "--rw",
+        &format!("{}=/dev/shm", dir.display()),
+    ];
+    let file = "/dev/shm/new.txt";
+    let ran = cell(&grants, "write", &[file, "reaches the host"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(text(&dir.join("new.txt")), "reaches the host");
+    // What was not granted is not there, the device files included.
+    let ran = cell(&grants, "gone", &["/dev/null"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_directory_granted_read_only_closes_the_sockets_in_it() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Sockets of this user on the host, each with something listening: the
+    // ones rSandBox knows by name, and one it does not.
+    let dir = scratch("sockets");
+    let mut listening = Vec::new();
+    for name in [
+        "bus",
+        "docker.sock",
+        "ssh-agent",
+        "podman/podman.sock",
+        "other.sock",
+    ] {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        listening.push(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    }
+    // A cell with the system, grants that are text, and one check.
+    let in_cell = |grants: &[String], name: &str, args: &[&str]| {
+        run(&chain(&[
+            system(),
+            grants.to_vec(),
+            list(&["--", BIN, "__check", name]),
+            list(args),
+        ]))
+        .output()
+    };
+    let whole = format!("{}=/runtime", dir.display());
+    let read_only = list(&["--ro", &whole]);
+    // Read-only: the known ones are closed, on any kernel.
+    for closed in ["bus", "docker.sock", "ssh-agent", "podman/podman.sock"] {
+        let ran = in_cell(&read_only, "notalk", &[&format!("/runtime/{closed}")]);
+        assert!(ran.passed(), "{closed}: {}", ran.describe());
+    }
+    // The cell's own socket, where it may write, is its to reach.
+    let ran = in_cell(
+        &list(&["--tmpfs", "/scratch"]),
+        "unixsock",
+        &["/scratch/talk"],
+    );
+    assert!(ran.passed(), "{}", ran.describe());
+    // Granted by itself beside the directory: that one is reached, and the
+    // others stay closed.
+    let itself = list(&[
+        "--ro",
+        &whole,
+        "--ro",
+        &format!("{}=/runtime/bus", dir.join("bus").display()),
+    ]);
+    let ran = in_cell(&itself, "talk", &["/runtime/bus"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = in_cell(&itself, "notalk", &["/runtime/docker.sock"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // For writing, nothing in the directory is closed.
+    let ran = in_cell(&list(&["--rw", &whole]), "talk", &["/runtime/bus"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // A socket rSandBox does not know: closed only where the kernel closes
+    // every socket of a read-only grant, which the doctor reports.
+    let check = if sockets_closed() { "notalk" } else { "talk" };
+    let ran = in_cell(&read_only, check, &["/runtime/other.sock"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    drop(listening);
+}
+
+#[test]
+fn a_link_of_the_host_cannot_lead_a_grant_out_of_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("link");
+    let elsewhere = scratch("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, dir.join("away")).unwrap();
+    let grant = format!("{EXE}={}/away/here", dir.display());
+    let ran = run(&list(&[
+        "--ro",
+        &at(&dir),
+        "--ro",
+        &grant,
+        "--",
+        "/bin/true",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    assert!(
+        ran.err.contains("a link is in the way"),
+        "the mistake must be named: {}",
+        ran.describe()
+    );
+    // Nothing was made where the link leads.
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+// ---- the locks, each on its own ------------------------------------------------------------
+
+#[test]
+fn mounts_alone_refuse_writes_to_a_read_only_grant() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !can_unlock() {
+        return;
+    }
+    let dir = scratch("mounts-alone");
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    let ran = checking(
+        &["--ro", &at(&dir)],
+        "nowrite",
+        &[&at(&dir.join("file.txt"))],
+    )
+    .unlocking(&[LANDLOCK, SECCOMP])
+    .output();
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("Read-only file system"),
+        "the refusal must come from the mount: {}",
+        ran.describe()
+    );
+    assert_eq!(text(&dir.join("file.txt")), "as it was\n");
+}
+
+#[test]
+fn landlock_alone_refuses_writes_to_a_read_only_grant() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !can_unlock() {
+        return;
+    }
+    if !landlock() {
+        eprintln!("skipped: this kernel has no Landlock");
+        return;
+    }
+    let dir = scratch("landlock-alone");
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    let ran = checking(
+        &["--ro", &at(&dir)],
+        "nowrite",
+        &[&at(&dir.join("file.txt"))],
+    )
+    .unlocking(&[MOUNTS, SECCOMP])
+    .output();
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("Permission denied"),
+        "the refusal must come from Landlock, not from a read-only mount: {}",
+        ran.describe()
+    );
+    assert_eq!(text(&dir.join("file.txt")), "as it was\n");
+}
+
+#[test]
+fn a_socket_file_and_a_named_pipe_are_made_only_where_the_cell_may_write() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !can_unlock() {
+        return;
+    }
+    if !landlock() {
+        eprintln!("skipped: this kernel has no Landlock");
+        return;
+    }
+    let dir = scratch("make-socket");
+    let read_only = ["--ro", &at(&dir)];
+    // Read-only: not made, with any one lock taken off. A right the ruleset
+    // does not name is restricted nowhere, so Landlock has to name these two.
+    for lock in EVERY_LOCK {
+        for (check, file) in [("nomksock", "new.sock"), ("nomkfifo", "new.fifo")] {
+            let path = dir.join(file);
+            let _ = std::fs::remove_file(&path);
+            let ran = checking(&read_only, check, &[&at(&path)])
+                .unlocking(&[lock])
+                .output();
+            assert!(ran.passed(), "{lock:?} off, {check}: {}", ran.describe());
+            assert!(
+                !path.exists(),
+                "{lock:?} off, {check}: it was made on the host"
+            );
+        }
+    }
+    // A cell with the system, one more grant, and one check.
+    let make = |extra: Vec<String>, path: &str, check: &str| {
+        run(&chain(&[
+            system(),
+            extra,
+            list(&["--", BIN, "__check", check]),
+            list(&[path]),
+        ]))
+        .output()
+    };
+    // Where the cell may write, they are made.
+    let writable = list(&["--rw", &at(&dir)]);
+    for (file, check) in [("made.sock", "mksock"), ("made.fifo", "mkfifo")] {
+        let path = at(&dir.join(file));
+        let ran = make(writable.clone(), &path, check);
+        assert!(ran.passed(), "{}", ran.describe());
+        let _ = std::fs::remove_file(&path);
+    }
+    let tmpfs = list(&["--tmpfs", "/scratch"]);
+    for (path, check) in [("/scratch/sock", "mksock"), ("/scratch/pipe", "mkfifo")] {
+        let ran = make(tmpfs.clone(), path, check);
+        assert!(ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn the_call_filter_alone_refuses_what_could_change_the_view() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !can_unlock() {
+        return;
+    }
+    let dir = scratch("seccomp-alone");
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    let file = at(&dir.join("file.txt"));
+    // Only the filter is on, and the write proves the other two are not.
+    let ran = checking(&["--ro", &at(&dir)], "write", &[&file, "changed"])
+        .unlocking(&[MOUNTS, LANDLOCK])
+        .output();
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(text(&dir.join("file.txt")), "changed");
+    // A new user namespace is what a process needs to get capabilities over
+    // mounts of its own: the filter refuses the call.
+    let ran = checking(&[], "nounshare", &[])
+        .unlocking(&[MOUNTS, LANDLOCK])
+        .output();
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("Operation not permitted"),
+        "the filter answers EPERM: {}",
+        ran.describe()
+    );
+    // And with every lock on, as every cell has it.
+    let ran = cell(&[], "nounshare", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // A number the kernel gives to no call is answered ENOSYS, as one above
+    // the table is: no call the filter has never heard of goes through.
+    let ran = cell(&[], "unspent", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // With no lock on, the same call goes through: the refusal was the filter's.
+    let ran = checking(&[], "userns", &[]).unlocking(&EVERY_LOCK).output();
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn landlock_refuses_what_the_mounts_would_allow() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !can_unlock() {
+        return;
+    }
+    if !landlock() {
+        eprintln!("skipped: this kernel has no Landlock");
+        return;
+    }
+    let ran = cell(&[], "landlock", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // Without Landlock the same write goes through.
+    let ran = checking(&[], "landlock", &[])
+        .unlocking(&[LANDLOCK])
+        .output();
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    let ran = checking(&[], "procwrite", &[])
+        .unlocking(&[LANDLOCK])
+        .output();
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn every_mount_under_a_read_only_grant_is_read_only() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !can_unlock() {
+        return;
+    }
+    let ran = cell(&[], "mounts-ro", &["/usr"]);
+    if ran.code() == 125 && ran.err.contains("needs Linux 5.12") {
+        eprintln!("skipped: {}", ran.err.trim());
+        return;
+    }
+    assert!(ran.passed(), "{}", ran.describe());
+    // With the read-only bit taken off the mounts, the kernel's own table says so.
+    let ran = checking(&[], "mounts-ro", &["/usr"])
+        .unlocking(&[MOUNTS])
+        .output();
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    assert!(ran.out.contains("writable: /usr"), "{}", ran.describe());
+}
+
+#[test]
+fn a_call_in_the_x32_table_does_not_get_past_the_filter() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "x32", &[]);
+    if cfg!(target_arch = "x86_64") {
+        // The filter kills the process before the kernel looks at the call.
+        assert_eq!(
+            ran.code(),
+            128 + SIGSYS,
+            "expected death by SIGSYS: {}",
+            ran.describe()
+        );
+        assert!(ran.out.is_empty(), "{}", ran.describe());
+    } else {
+        assert!(ran.passed(), "{}", ran.describe());
+    }
+}
+
+// ---- what else a cell is and is not ---------------------------------------------------------
+
+#[test]
+fn a_cell_has_no_network_but_its_own_loopback() {
+    if unavailable().is_some() {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port on the host");
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let ran = cell(&[], "net", &[&port]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("refused") || ran.out.contains("unreachable"),
+        "silence would prove nothing: {}",
+        ran.describe()
+    );
+    assert!(
+        matches!(listener.accept(), Err(ref error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the cell reached a port of the host"
+    );
+    let ran = cell(&[], "loopback", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_cell_sees_none_of_the_host_s_processes() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "pid", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&[], "procs", &[]);
+    assert_eq!(ran.out.trim_end(), "ok procs: 1 2", "{}", ran.describe());
+}
+
+#[test]
+fn cells_that_run_at_once_see_nothing_of_each_other() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Another cell, up and running the whole time.
+    let other = checking(&["--tmpfs", "/scratch"], "sleep", &["66"]).piped();
+    assert!(
+        cell_up(&["__check", "sleep", "66"]),
+        "the other cell never started"
+    );
+    // It has no process in this one.
+    let ran = cell(&[], "procs", &[]);
+    assert_eq!(ran.out.trim_end(), "ok procs: 1 2", "{}", ran.describe());
+    // A directory of the same name is another cell's own.
+    let written = cell(&["--tmpfs", "/scratch"], "write", &["/scratch/mine", "x"]);
+    assert!(written.passed(), "{}", written.describe());
+    let seen = cell(&["--tmpfs", "/scratch"], "gone", &["/scratch/mine"]);
+    assert!(
+        seen.passed(),
+        "a file of another cell's directory is there: {}",
+        seen.describe()
+    );
+    stop(other.id(), "TERM");
+    let status = finish(other);
+    // The launcher ends the way the command did: by the signal it was passed on.
+    assert_eq!(
+        ended_with(&status),
+        143,
+        "the other cell did not end as asked"
+    );
+}
+
+#[test]
+fn the_command_runs_as_the_user_and_in_a_session_of_its_own() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "uid", &[&user()]);
+    assert!(ran.passed(), "{}", ran.describe());
+    for check in ["sid", "fds", "mask"] {
+        let ran = cell(&[], check, &[]);
+        assert!(ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn what_a_caller_hands_on_changes_nothing_in_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Signals held back, and the mark of a process that may not dump core:
+    // the command gets neither, and dumps core as any program may.
+    for check in ["mask", "dumpable"] {
+        let mut args = list(&["__inherited", EXE, "run"]);
+        args.extend(system());
+        args.extend(list(&["--", BIN, "__check", check]));
+        let ran = started(&args);
+        assert!(ran.passed(), "{check}: {}", ran.describe());
+    }
+    // And the launcher still hears its children and a request to stop.
+    let mut command = Command::new(EXE);
+    command
+        .arg("__inherited")
+        .arg(EXE)
+        .arg("run")
+        .args(system())
+        .args(["--", BIN, "__check", "sleep", "64"]);
+    let child = from_command(command).piped();
+    assert!(
+        cell_up(&["__check", "sleep", "64"]),
+        "the cell never started"
+    );
+    stop(child.id(), "TERM");
+    let status = finish(child);
+    assert_eq!(
+        ended_with(&status),
+        143,
+        "the launcher did not end as the command did"
+    );
+}
+
+#[test]
+fn the_cell_s_own_process_is_out_of_reach() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "hidden", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn the_cell_has_the_device_files_programs_need_and_no_others() {
+    if unavailable().is_some() {
+        return;
+    }
+    for check in ["dev", "pty"] {
+        let ran = cell(&[], check, &[]);
+        assert!(ran.passed(), "{}", ran.describe());
+    }
+    let ran = cell(&["--nodev"], "nodev", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    for absent in ["/dev/sda", "/dev/kvm", "/dev/tty", "/dev/mem"] {
+        let ran = cell(&[], "gone", &[absent]);
+        assert!(ran.passed(), "{absent}: {}", ran.describe());
+    }
+}
+
+#[test]
+fn a_device_file_works_when_it_is_the_grant_and_is_inert_inside_a_directory() {
+    if unavailable().is_some() {
+        return;
+    }
+    // A cell with grants that are text.
+    let in_cell = |grants: &[&str], name: &str, args: &[&str]| {
+        run(&chain(&[
+            system(),
+            list(grants),
+            list(&["--", BIN, "__check", name]),
+            list(args),
+        ]))
+        .output()
+    };
+    // Granted by itself, it works, for writing too.
+    let wrote = in_cell(
+        &["--rw", "/dev/null=/dev/mine"],
+        "write",
+        &["/dev/mine", "x"],
+    );
+    assert!(wrote.passed(), "{}", wrote.describe());
+    // Granted read-only, it is: opened for reading, not for writing. Only
+    // the second lock can hold a device read-only, so this needs Landlock.
+    if landlock() {
+        let read_only = ["--nodev", "--ro", "/dev/null=/dev/mine"];
+        let read = in_cell(&read_only, "read", &["/dev/mine"]);
+        assert!(read.passed(), "{}", read.describe());
+        let wrote = in_cell(&read_only, "nowrite", &["/dev/mine"]);
+        assert!(wrote.passed(), "{}", wrote.describe());
+    }
+    // Granted as part of a directory, a device file is inert: the grant did
+    // not name it. Without device files of its own, the cell may have the
+    // host's `/dev` whole, and still may use none of it.
+    let whole = ["--nodev", "--ro", "/dev"];
+    for check in ["noread", "nowrite"] {
+        let ran = in_cell(&whole, check, &["/dev/null"]);
+        assert!(ran.passed(), "{check}: {}", ran.describe());
+    }
+    // A device cannot be granted read-only where that would not hold: the
+    // cell already has it for writing, or it is granted so somewhere else.
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["--ro", "/dev/null=/dev/mine"],
+            "already has for writing",
+        ),
+        (
+            vec![
+                "--nodev",
+                "--rw",
+                "/dev/urandom=/dev/first",
+                "--ro",
+                "/dev/urandom=/dev/mine",
+            ],
+            "writable under every name",
+        ),
+    ];
+    for (grants, complaint) in cases {
+        let ran = in_cell(&grants, "exit", &["0"]);
+        assert_eq!(ran.code(), 125, "{grants:?}: {}", ran.describe());
+        assert!(
+            ran.err.contains(complaint),
+            "{grants:?}: expected '{complaint}' in: {}",
+            ran.describe()
+        );
+    }
+}
+
+#[test]
+fn nothing_of_the_launcher_is_inherited_but_the_streams() {
+    if unavailable().is_some() {
+        return;
+    }
+    for absent in ["HOME", "PATH", "USER", "SHELL", "LD_LIBRARY_PATH"] {
+        let ran = cell(&[], "env", &[absent]);
+        assert!(ran.passed(), "{absent} must not be set: {}", ran.describe());
+    }
+    let ran = checking(&[], "env", &["SECRET_TOKEN"])
+        .with_env("SECRET_TOKEN", "it-would-leak")
+        .output();
+    assert!(ran.passed(), "{}", ran.describe());
+    let grants = ["--env", "HOME=/home/me", "--env", "PATH=/usr/bin"];
+    let ran = cell(&grants, "env", &["HOME=/home/me"]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--env", "HOME=/home/me"], "env", &["PATH"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn a_program_is_found_through_the_path_of_the_cell_only() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/usr/bin/id"]).is_some() {
+        return;
+    }
+    let ran = run(&chain(&[
+        system(),
+        list(&["--env", "PATH=/nonexistent:/usr/bin", "--", "id"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert!(ran.out.contains("uid="), "{}", ran.describe());
+    let ran = run(&chain(&[system(), list(&["--", "id"])]))
+        .with_env("PATH", "/usr/bin")
+        .output();
+    assert_eq!(
+        ran.code(),
+        127,
+        "the launcher's PATH must not be used: {}",
+        ran.describe()
+    );
+    assert!(ran.err.contains("PATH"), "{}", ran.describe());
+}
+
+#[test]
+fn the_standard_streams_pass_straight_through() {
+    if unavailable().is_some() {
+        return;
+    }
+    let mut child = checking(&[], "cat", &[]).piped();
+    child.stdin.take().unwrap().write_all(b"ping\n").unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let status = finish(child);
+    assert!(status.success(), "the command did not end well");
+    assert_eq!(out, "ping\n");
+}
+
+#[test]
+fn large_output_is_not_held_up() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/bin/sh", "/usr/bin/head", "/usr/bin/tr"]).is_some() {
+        return;
+    }
+    let ran = run(&list(&[
+        "--ro",
+        "/usr",
+        "--",
+        "/bin/sh",
+        "-c",
+        "head -c 3000000 /dev/zero | tr '\\0' x",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert_eq!(ran.out.len(), 3_000_000, "{}", ran.describe());
+    assert!(ran.out.bytes().all(|byte| byte == b'x'));
+}
+
+#[test]
+fn a_shell_pipeline_works_inside_a_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/bin/sh"]).is_some() {
+        return;
+    }
+    let ran = run(&list(&[
+        "--ro",
+        "/usr",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo hi | cat; exit 3",
+    ]))
+    .output();
+    assert_eq!(ran.out.trim_end(), "hi", "{}", ran.describe());
+    assert_eq!(ran.code(), 3, "{}", ran.describe());
+}
+
+#[test]
+fn the_working_directory_is_the_one_given() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("cwd");
+    let ran = cell(&["--ro", &at(&dir), "--cwd", &at(&dir)], "cwd", &[]);
+    assert_eq!(
+        ran.out.trim_end(),
+        format!("ok cwd: {}", dir.display()),
+        "{}",
+        ran.describe()
+    );
+    // One that is not inside the cell is a fault of the cell, not of the command.
+    let ran = cell(&["--cwd", "/no/such/dir"], "cwd", &[]);
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+}
+
+#[test]
+fn a_process_left_behind_does_not_stay_behind_as_a_zombie() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "orphans", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+// ---- how a cell ends ----------------------------------------------------------------------
+
+#[test]
+fn the_exit_code_is_the_command_s() {
+    if unavailable().is_some() {
+        return;
+    }
+    for code in [0, 1, 7, 42, 255] {
+        let ran = cell(&[], "exit", &[&code.to_string()]);
+        assert_eq!(ran.code(), code, "{}", ran.describe());
+    }
+}
+
+#[test]
+fn a_command_that_dies_by_signal_is_reported_as_such() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "sigterm", &[]);
+    assert_eq!(ran.code(), 128 + 15, "{}", ran.describe());
+}
+
+#[test]
+fn whatever_the_command_left_behind_ends_with_it() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/bin/sh"]).is_some() {
+        return;
+    }
+    let mark = needle(&["sleep", "62"]);
+    let started = Instant::now();
+    let ran = run(&list(&[
+        "--ro",
+        "/usr",
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 62 & echo done",
+    ]))
+    .output();
+    assert_eq!(ran.out.trim_end(), "done", "{}", ran.describe());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the launcher waited for a background process"
+    );
+    assert!(
+        wait_until(5, || hosts_running(&mark).is_empty()),
+        "a background process outlived its command"
+    );
+}
+
+/// Start a check that writes `ready` into `log` once it is up and waiting.
+fn waiting(name: &str, log: &Path) -> Child {
+    let child = checking(&["--rw", &at(log.parent().unwrap())], name, &[&at(log)]).piped();
+    assert!(
+        wait_until(10, || text(log) == "ready\n"),
+        "the command never started"
+    );
+    child
+}
+
+#[test]
+fn a_stop_request_reaches_the_command_first() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("trap");
+    let log = dir.join("log");
+    let child = waiting("trap", &log);
+    stop(child.id(), "TERM");
+    let status = finish(child);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the command was not let to end well"
+    );
+    assert_eq!(text(&log), "caught\n");
+}
+
+#[test]
+fn a_second_request_ends_the_command_at_once() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("second");
+    let log = dir.join("log");
+    let child = waiting("stubborn", &log);
+    stop(child.id(), "TERM");
+    std::thread::sleep(Duration::from_millis(300));
+    stop(child.id(), "TERM");
+    let status = finish(child);
+    assert_eq!(
+        status.signal(),
+        Some(SIGKILL),
+        "the command ignored two requests"
+    );
+}
+
+#[test]
+fn a_command_that_ignores_the_request_gets_a_grace_period() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("grace");
+    let log = dir.join("log");
+    let child = waiting("stubborn", &log);
+    let asked = Instant::now();
+    stop(child.id(), "TERM");
+    let status = finish(child);
+    let waited = asked.elapsed();
+    assert_eq!(status.signal(), Some(SIGKILL), "not made to end");
+    assert!(
+        waited >= Duration::from_secs(9),
+        "ended before the grace was over: {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(25),
+        "ended long after the grace: {waited:?}"
+    );
+}
+
+#[test]
+fn every_way_of_asking_to_stop_reaches_the_command() {
+    if unavailable().is_some() {
+        return;
+    }
+    for (name, number, seconds) in [("INT", 2, "71"), ("HUP", 1, "72"), ("QUIT", 3, "73")] {
+        let child = checking(&[], "sleep", &[seconds]).piped();
+        assert!(
+            cell_up(&["__check", "sleep", seconds]),
+            "{name}: the cell never started"
+        );
+        stop(child.id(), name);
+        let status = finish(child);
+        assert_eq!(
+            status.signal(),
+            Some(number),
+            "{name}: the launcher must end the way the command did"
+        );
+    }
+}
+
+#[test]
+fn an_alarm_from_elsewhere_ends_nothing() {
+    if unavailable().is_some() {
+        return;
+    }
+    let parts = ["__check", "sleep", "60"];
+    let mut child = checking(&[], "sleep", &["60"]).piped();
+    assert!(cell_up(&parts), "the cell never started");
+    stop(child.id(), "ALRM");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none() && hosts_running(&needle(&parts)).len() >= 4,
+        "an alarm from elsewhere ended the cell"
+    );
+    // The grace period is the only alarm that counts, and it still does.
+    stop(child.id(), "TERM");
+    let status = finish(child);
+    assert_eq!(
+        ended_with(&status),
+        143,
+        "the launcher did not end as the command did"
+    );
+}
+
+#[test]
+fn killing_the_launcher_ends_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    let mut child = checking(&[], "sleep", &["61"]).piped();
+    assert!(
+        cell_up(&["__check", "sleep", "61"]),
+        "the cell never started"
+    );
+    child.kill().expect("the launcher is signalled");
+    child.wait().expect("the launcher is gone");
+    assert!(
+        wait_until(5, || hosts_running(&needle(&["__check", "sleep", "61"]))
+            .is_empty()),
+        "the cell outlived its launcher"
+    );
+}
+
+#[test]
+fn killing_the_launcher_ends_a_cell_that_ignores_requests_at_once() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("killed");
+    let log = dir.join("log");
+    let mut child = waiting("stubborn", &log);
+    let marks = format!("{}\0", log.display());
+    child.kill().expect("the launcher is signalled");
+    child.wait().expect("the launcher is gone");
+    assert!(
+        wait_until(5, || hosts_running(marks.as_bytes()).is_empty()),
+        "the cell outlived its launcher: the grace period is for a request, not for this"
+    );
+}
+
+#[test]
+fn a_cell_can_be_told_how_many_processes_it_may_run() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Without a limit, every process can be started.
+    let ran = cell(&[], "pids", &["6"]);
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    assert!(
+        ran.out.contains("all 6 processes started"),
+        "{}",
+        ran.describe()
+    );
+    if let Some(reason) = old_kernel(&ran) {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    // The limit counts the command and all it starts: nothing that works for
+    // the cell is charged to it.
+    for (limit, started) in [(1, 0), (2, 1), (4, 3)] {
+        let ran = cell(&["--pids", &limit.to_string()], "pids", &["20"]);
+        if let Some(reason) = old_kernel(&ran) {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        assert!(
+            ran.passed() && ran.out.contains(&format!("only {started} of 20")),
+            "--pids {limit}: {}",
+            ran.describe()
+        );
+    }
+}
+
+/// Why `--pids` cannot work on this kernel, if it cannot.
+fn old_kernel(ran: &Ran) -> Option<String> {
+    (ran.code() == 125 && ran.err.contains("5.14")).then(|| ran.err.trim().to_string())
+}
+
+#[test]
+fn cells_leave_nothing_behind() {
+    if unavailable().is_some() {
+        return;
+    }
+    let args = chain(&[system(), list(&["--", BIN, "__check", "exit", "0"])]);
+    // Only what a cell could leave: the directory it builds its root over when
+    // no directory of the host will do, named after the launcher.
+    let left_behind = || {
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .strip_prefix("rsandbox-")
+                            .is_some_and(|rest| rest.parse::<u32>().is_ok())
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let before = left_behind();
+    for _ in 0..40 {
+        let ran = run(&args).output();
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+    }
+    assert_eq!(before, left_behind(), "a cell left a directory behind");
+    assert!(
+        hosts_running(&needle(&["__check", "exit", "0"])).is_empty(),
+        "a cell outlived its run"
+    );
+}
+
+// ---- mistakes are reported, not guessed through -------------------------------------------
+
+#[test]
+fn a_missing_command_is_reported_with_127() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = run(&list(&["--ro", "/usr", "--", "/no/such/program"])).output();
+    assert_eq!(ran.code(), 127, "{}", ran.describe());
+    assert!(ran.err.contains("No such file"), "{}", ran.describe());
+    assert!(ran.err.contains("granted paths"), "{}", ran.describe());
+}
+
+#[test]
+fn a_program_without_its_libraries_says_so() {
+    if unavailable().is_some() {
+        return;
+    }
+    // The program is in the cell, the loader it is linked against is not.
+    let ran = run(&list(&["--ro", EXE, "--", EXE, "__check", "exit", "0"])).output();
+    if ran.code() == 0 {
+        eprintln!("skipped: this program is linked statically");
+        return;
+    }
+    assert_eq!(ran.code(), 127, "{}", ran.describe());
+    assert!(
+        ran.err.contains("what it needs to start is not"),
+        "{}",
+        ran.describe()
+    );
+}
+
+#[test]
+fn a_cell_that_cannot_be_built_is_reported_with_125() {
+    if unavailable().is_some() {
+        return;
+    }
+    // A file that is on every host this suite runs on: the program itself.
+    let grant = |target: &str| format!("{EXE}={target}");
+    let cases: Vec<(Vec<String>, &str)> = vec![
+        (
+            list(&["--ro", "/no/such/path", "--", "/bin/true"]),
+            "cannot grant",
+        ),
+        (
+            list(&["--ro", "/", "--", "/bin/true"]),
+            "whole host filesystem",
+        ),
+        (
+            list(&["--ro", "/usr", "--ro", "/usr/bin=/usr", "--", "/bin/true"]),
+            "granted twice",
+        ),
+        (
+            list(&[
+                "--ro",
+                "/usr",
+                "--ro",
+                &grant("/usr/nothing-here"),
+                "--",
+                "/bin/true",
+            ]),
+            "there is no '/usr/nothing-here' on the host",
+        ),
+        (
+            list(&[
+                "--ro",
+                "/usr",
+                "--ro",
+                &grant("/usr/bin"),
+                "--",
+                "/bin/true",
+            ]),
+            "a directory or a link is where the file should go",
+        ),
+        (
+            list(&["--ro", &grant("/proc/version"), "--", "/bin/true"]),
+            "cell's own /proc",
+        ),
+        (
+            list(&["--ro", "/usr", "--tmpfs", "/proc", "--", "/bin/true"]),
+            "cell's own /proc",
+        ),
+        (
+            list(&["--ro", "/usr", "--ro", "/dev=/dev", "--", "/bin/true"]),
+            "cell's own",
+        ),
+        (
+            list(&["--ro", "/usr", "--tmpfs", "/usr", "--", "/bin/true"]),
+            "granted and also made a tmpfs",
+        ),
+        (
+            list(&["--tmpfs", "/same", "--tmpfs", "/same", "--", "/bin/true"]),
+            "made a tmpfs twice",
+        ),
+        (
+            list(&["--tmpfs", "/dev/null", "--", "/bin/true"]),
+            "is the cell's own while it has device files",
+        ),
+        (
+            // A grant over the cell's own shared memory would never be seen.
+            list(&["--rw", &grant("/dev/shm"), "--", "/bin/true"]),
+            "is the cell's own while it has device files",
+        ),
+    ];
+    for (args, complaint) in &cases {
+        let ran = run(args).output();
+        assert_eq!(ran.code(), 125, "{args:?}: {}", ran.describe());
+        assert!(
+            ran.err.contains(complaint),
+            "{args:?}: expected '{complaint}' in: {}",
+            ran.describe()
+        );
+    }
+}
+
+#[test]
+fn mistakes_in_the_options_are_reported_with_two() {
+    if unavailable().is_some() {
+        return;
+    }
+    let cases: Vec<&[&str]> = vec![
+        &[],
+        &["--ro", "/usr"],
+        &["--ro", "/usr", "--"],
+        &["--ro", "/usr", "--", ""],
+        &["--ro"],
+        &["--ro="],
+        &["--ro", ""],
+        &["--pids", "many", "--", "/bin/true"],
+        &["--pids", "-1", "--", "/bin/true"],
+        &["--tmpfs", "relative", "--", "/bin/true"],
+        &["--wat", "x", "--", "/bin/true"],
+    ];
+    for args in cases {
+        let ran = run(&list(args)).output();
+        assert_eq!(ran.code(), 2, "{args:?}: {}", ran.describe());
+        assert!(ran.err.contains("USAGE"), "{args:?}: {}", ran.describe());
+    }
+}

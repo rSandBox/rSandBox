@@ -1,2 +1,2 @@
-# Keep every text file LF in every checkout; this tree is built on Unix-likes (BSD, WSL).
+# Keep every text file LF in every checkout; this tree is built on Linux (and on WSL).
 * text=auto eol=lf
