@@ -54,8 +54,10 @@ The interesting failures are the ones that break the promise quietly:
   only if it is on the list, on kernels before Landlock ABI 9; a cell has no
   limit on processor time or memory. These are in the README under "Limits,
   stated plainly". Improving them is a pull request, not a vulnerability.
-- **A cell using up the host's resources.** There are no limits on time or
-  memory yet, as the README says.
+- **A cell using up the host's resources** when its caller gave it no
+  `--time`, no `--pids` and a writable grant with no quota behind it. There
+  are no limits on processor time or memory yet, as the README says; what a
+  caller can bound, the README says how.
 - **Findings that need an attacker who already controls the launcher's own
   process, its binary, or the account that starts it.**
 - **Docker, bubblewrap or another tool's behaviour** compared with rSandBox's.

@@ -128,6 +128,12 @@ pub const EROFS: i32 = libc::EROFS;
 pub const ELOOP: i32 = libc::ELOOP;
 /// `ENOTDIR`: a file is where a directory should be.
 pub const ENOTDIR: i32 = libc::ENOTDIR;
+/// `ENOSPC`: what the kernel answers when a user's quota of namespaces is used up.
+pub const ENOSPC: i32 = libc::ENOSPC;
+/// `EAGAIN`: what the kernel answers to `fork` when no more processes may run.
+pub const EAGAIN: i32 = libc::EAGAIN;
+/// `ENOMEM`: out of memory.
+pub const ENOMEM: i32 = libc::ENOMEM;
 /// `SIGTERM`: the signal that asks a process to end.
 pub const SIGTERM: libc::c_int = libc::SIGTERM;
 /// `SIGINT`: what Ctrl-C sends.
@@ -583,6 +589,20 @@ pub fn process_id() -> libc::pid_t {
     unsafe { libc::getpid() }
 }
 
+/// Nanoseconds of the kernel's monotonic clock. It is the same clock in every
+/// process of the machine, it never stands still and never goes back, and
+/// nothing sets it: so two processes of one cell can measure against it.
+pub fn monotonic_ns() -> io::Result<u64> {
+    // SAFETY: a zeroed `timespec` is a valid value for the kernel to overwrite.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `CLOCK_MONOTONIC` is a clock every Linux has, and `now` is a
+    // valid, writable struct.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } < 0 {
+        return Err(last_error());
+    }
+    Ok(now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64)
+}
+
 /// The process ID of the calling process's parent.
 pub fn parent_process_id() -> libc::pid_t {
     // SAFETY: getppid takes no arguments and cannot fail.
@@ -826,6 +846,32 @@ pub fn link_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
     Ok(info.st_mode & libc::S_IFMT == libc::S_IFLNK)
 }
 
+/// Whether anything at all is under `dir` by the name `name`. Asked through
+/// the descriptor, so it is the same from inside a cell, where no path of the
+/// host can be named, as from the host.
+pub fn there_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
+    // SAFETY: a zeroed `stat` is a valid value for the kernel to overwrite.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open descriptor, `name` a valid string and `info` a
+    // valid, writable struct.
+    if unsafe {
+        libc::fstatat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            &mut info,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } >= 0
+    {
+        return Ok(true);
+    }
+    let error = last_error();
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 /// End every possibility of a core dump from the calling process. The limit
 /// is not lowered for processes that were started already.
 pub fn no_core_dump() -> io::Result<()> {
@@ -876,6 +922,20 @@ pub fn close(descriptor: libc::c_int) -> io::Result<()> {
         return Err(last_error());
     }
     Ok(())
+}
+
+/// Take the descriptor `number` as this process's own, to write through it
+/// and close it. The caller's caller handed it on; it has to be open, and it
+/// is made sure of before anything is owned.
+pub fn own_descriptor(number: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `F_GETFD` reads the flags of a descriptor and writes nothing;
+    // it only says whether the descriptor is open.
+    if unsafe { libc::fcntl(number, libc::F_GETFD) } < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: the descriptor is open, as the call before has just shown; from
+    // here on it has exactly one owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
 }
 
 /// Put the calling process into a session and a process group of its own, so
@@ -1045,6 +1105,52 @@ pub fn set_max_processes(limit: u64) -> io::Result<()> {
         return Err(last_error());
     }
     Ok(())
+}
+
+/// A limit the kernel keeps on a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    /// How many processes this user may run at once.
+    Processes,
+    /// How many descriptors this process may have open at once.
+    OpenFiles,
+}
+
+/// The limit the kernel keeps on this process for `resource`: the soft one,
+/// which is enforced, and the hard one, which the process may not raise.
+/// `u64::MAX` means no limit.
+pub fn resource_limit(resource: Resource) -> io::Result<(u64, u64)> {
+    let kind = match resource {
+        Resource::Processes => libc::RLIMIT_NPROC,
+        Resource::OpenFiles => libc::RLIMIT_NOFILE,
+    };
+    // SAFETY: a zeroed `rlimit` is a valid value for the kernel to overwrite.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `kind` is a valid resource and `limit` a valid, writable struct.
+    if unsafe { libc::getrlimit(kind, &mut limit) } < 0 {
+        return Err(last_error());
+    }
+    Ok((unlimited(limit.rlim_cur), unlimited(limit.rlim_max)))
+}
+
+/// A limit as a plain number, with "no limit" spelled the same on every machine.
+#[cfg(target_pointer_width = "64")]
+fn unlimited(value: libc::rlim_t) -> u64 {
+    if value == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        value
+    }
+}
+
+/// The same where the kernel's integer for a limit is narrower than 64 bits.
+#[cfg(not(target_pointer_width = "64"))]
+fn unlimited(value: libc::rlim_t) -> u64 {
+    if value == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        u64::from(value)
+    }
 }
 
 /// Make the system call of this number, with no arguments. For a number the

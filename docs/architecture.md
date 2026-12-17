@@ -54,7 +54,8 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 
 * **The launcher** is the `rsandbox` process the caller started. It reads the
   options, resolves the host paths, forks the stage, passes stop requests on,
-  waits, and reports the end with its exit code.
+  keeps the time limit, waits, and reports the end with its exit code, and
+  with one line about the cell where `--result` asked for one.
 * **The stage** enters the namespaces, builds the root, attaches the grants,
   forks `init`, and waits for it. It is charged to the cell's user namespace
   for as long as the cell lives, and it never runs again after the fork.
@@ -152,6 +153,38 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
     the program.
 24. **Look the program up in the cell's PATH**, and exec it with the environment
     given and nothing more.
+
+### After the command
+
+25. **A line about the cell** is written, where `--result` asked for one: one
+    line of JSON, in one write, to a descriptor the caller opened
+    (`--result 3`) or appended to a file (`--result FILE`). It says how the
+    cell ended (`exit`, `signal`, `stopped`, `killed`, `time-limit` or
+    `failed`), the code or the signal, the time limit and how long the
+    building, the command and the whole cell took, and the grants as they
+    were enforced: every path with its place and its right, the tmpfs
+    directories, the process limit, the device files, the network, the
+    Landlock version and the locks that were closed. A cell that could not be
+    built has a line too, with the sentence that says why. The place the line
+    goes to is opened before anything is built, so that a line that cannot
+    be written is known before anything runs; nothing of it goes to the
+    command's streams.
+
+### What a test can do to any step
+
+In a debug build only, every step above asks first whether a test has
+something to say. `RSANDBOX_TEST_FAIL=<step>` stops the cell there;
+`RSANDBOX_TEST_HOLD=<step>` waits there until the file named in
+`RSANDBOX_TEST_HOLD_FILE` appears. The question comes before the step's work,
+never after: a cell stopped at "changing root" has not changed root.
+`rsandbox __points` lists the steps, and says which can be held: those up to
+the Landlock lock, the last where the cell still has the host in reach.
+
+The hold has to work from inside the changed root, where no path of the host
+can be named. The stage opens the directory of the file once, before anything
+changes, and asks through that descriptor, which the `init` inherits with its
+number. A release build has none of this: there the options are not read,
+and the code is not there.
 
 ## 5. The three enforcements
 
@@ -369,13 +402,24 @@ Sharing the network costs 0.1 to 0.2 ms at start-up (section 9).
   the command itself.
 * **The launcher is killed.** The stage dies with it, `init` dies with the
   stage, and the kernel ends the cell.
+* **The time limit runs out** (`--time SECONDS`). It is one alarm of the
+  launcher's, and it does what a request to stop does: the command is asked
+  to stop, and sent `SIGKILL` when it has not ended ten seconds later. The
+  launcher then exits `124`, as `timeout` does, and its line about the cell
+  says `time-limit`. The command can tell no difference between a limit and a
+  request from its caller, and a limit is not kept while a request is being
+  answered, so that neither is ever taken for the other.
 * **An alarm from anywhere else** ends nothing: only the alarm that a stop
   request armed counts.
 
 Exit codes: the command's own; `125` when the cell could not be built; `127`
 when the command could not start, saying whether the program is missing or
 there but without the loader or libraries it needs; `128 + n` when the command
-was killed by signal `n`; `2` for a mistake in the options.
+was killed by signal `n`; `124` when the time limit ended the cell; `2` for a
+mistake in the options.
+
+A reader that goes away ends the writing quietly: `rsandbox doctor | head`
+exits as any program of the shell does, by `SIGPIPE`, and prints no panic.
 
 ## 8. Limits
 
@@ -384,6 +428,27 @@ counting as one. It is `RLIMIT_NPROC`, which Linux 5.14 started to count per
 user namespace; on older kernels the limit would count every process of the
 user on the whole system, so `--pids` is refused there. The cell's `init` and
 the stage are charged to the same namespace, so the number is raised by two.
+
+`--time SECONDS` limits how long the cell may live (section 7).
+
+**How many cells a machine holds.** A cell costs four tasks (the launcher,
+the stage, `init` and the command) and one namespace of each kind. `rsandbox
+doctor` reads every limit the kernel publishes for them, the eight
+`user.max_*_namespaces`, `kernel.threads-max`, `kernel.pid_max`, the smallest
+`pids.max` of the cgroups this process is in, and `RLIMIT_NPROC`; it prints
+each with what one cell takes of it and how many cells it lets exist, the
+tightest first, and names the one that binds. `--json` has the same as
+`capacity`. The ceiling is what the limits let exist, not what is wise: no
+ceiling is computed from memory, because what a cell costs depends on its
+command. Where rSandBox runs in a user namespace another program made, the
+limits of the namespaces around it apply as well and cannot be read from
+inside; the report says so (`nested`). [scale.md](scale.md) has the numbers of
+one machine and what a fleet of agents needs of them.
+
+A cell that cannot be built because a limit is reached says which one, in a
+sentence: the namespace quota when `unshare` answers `ENOSPC`, the task limit
+when `fork` answers `EAGAIN`, with `rsandbox doctor` named as the place that
+says which limit binds.
 
 There are no limits on processor time or memory yet. The kernel's cgroup v2
 can give a user a delegated subtree (`Delegate=` on `user@.service`, or
@@ -428,6 +493,16 @@ measured.
 
 These are numbers from one machine, in a virtual machine, to be redone on bare
 metal.
+
+**Many cells at once**, release build, the same machine, on 2026-12-17: one
+process asked for cells back to back and every one ended well. 64 cells were
+all up 0.13 to 0.21 s after the first launcher started; 256 in 0.51 to
+0.77 s; 1,024 in 2.9 to 3.4 s, the median of them having waited 0.7 s to be
+built. That is 300 to 500 cells a second from four processors, with 8 to 13
+ms of processor time a cell and about 0.8 MiB of memory a cell that runs
+`sleep`. Inside bubblewrap, with every namespace taken, a cell was built in
+the same 2 ms. [scale.md](scale.md) has the method, the arithmetic of a fleet
+of agents, and what was not measured.
 
 ## 10. Threat model
 
@@ -560,6 +635,23 @@ source.
     resolves (`curl`: "Could not resolve host"). With `--ro /etc/resolv.conf`
     added it does: a grant's source is canonicalised, so the file is mounted
     where the link points, and the link resolves.
+19. **Every namespace quota defaults to half the task limit.** Read in the
+    source of 6.18 (`kernel/fork.c`, `fork_init`): `init_user_ns.ucount_max`
+    is set to `max_threads / 2` for every kind of namespace. Measured on the
+    same kernel with 7.9 GB: every `user.max_*_namespaces` is 31,727 and
+    `kernel.threads-max` is 63,455. A cell takes four tasks and one of each
+    namespace, so the tasks run out first.
+20. **A nested user namespace does not escape a quota.** Read in the source
+    (`kernel/ucount.c`, `inc_ucount`): a namespace is counted against every
+    user namespace above it, and `create_user_ns` answers `ENOSPC` when one
+    of them is at its ceiling; a new user namespace starts with the ceilings
+    of the one it was made in. `fork` answers `EAGAIN` when a task limit is
+    reached. These two answers are what a cell's refusal names (section 8).
+21. **A cgroup's `pids.max` counts every task below it**, so the ceiling on
+    tasks is the smallest `pids.max` from the root of the hierarchy down to
+    the process. Measured in WSL2: the scope of PID 1 allows 9,518 tasks,
+    15 per cent of `threads-max`, and that is what binds there: about 2,379
+    cells, where the kernel's own limits would allow 15,863.
 
 ## 12. Requirements
 
@@ -598,11 +690,11 @@ source.
 
 ## 13. How it is tested
 
-91 tests, run in debug and in release builds, on kernel 6.18 and through
+111 tests, run in debug and in release builds, on kernel 6.18 and through
 continuous integration on kernel 7.0:
 
-* **59 cell tests** start the real `rsandbox` and look at the cell from within,
-  through `rsandbox __check NAME`, a program of 58 checks that report what
+* **69 cell tests** start the real `rsandbox` and look at the cell from within,
+  through `rsandbox __check NAME`, a program of checks that report what
   they find: what the root holds, what can be read and written, what can be
   made, what is refused, the network of the cell's own and the host's by
   grant, the processes, the user, the signals, the devices, the sockets, what
@@ -611,14 +703,37 @@ continuous integration on kernel 7.0:
   cannot), to show that the other two hold on their own. A network grant is
   the exception that proves the rule: with either Landlock or the filter off,
   the network is not shared at all, and a test shows it.
-* **32 unit tests** cover the option reader, the mount order, the doctor's
-  report, the filter's generated program (interpreted instruction by
-  instruction, sockets and Fast Open included), the signal sets and the raw
-  calls.
-* The tests of the network by grant say why they return, and return, on a
-  kernel that cannot hold one.
+* **Every step of a cell is broken in turn**, and **the launcher is killed at
+  every step in turn** (section 4, "What a test can do to any step"): 24
+  steps to stop at, 17 to hold at and then kill the launcher during. In each
+  the command never runs, nothing stays on the host, and no directory is
+  left behind.
+* **A time limit ends a cell** with `124`, after the grace period where the
+  command ignores the request; **a line about the cell** is checked field by
+  field, for a cell that ran, one that could not be built, and one whose line
+  could not be written at all, which is known before anything runs.
+* **Nothing leaks**: after 40 cells and after 1,344, the directory of the
+  anchor is as it was, no mount is in the caller's table, and no process of
+  a cell is left.
+* **Many cells at once**: 64, 256 and 1,024 sleeping cells are started
+  together, each must end well, and the building time is reported
+  ([scale.md](scale.md)).
+* **The tests of a kernel's abilities are read as JSON**, not looked for as
+  text. Until 2026-12-17 they matched a compact spelling of the report
+  against one printed with spaces, so they always said the ability was
+  missing, and every test behind such a gate returned without testing: on
+  every kernel, in every run. The gates parse the report now, and a host that
+  cannot run cells is a failure in continuous integration, not a skip.
+* **42 unit tests** cover the option reader, the mount order, the ceilings of
+  `doctor`, the line about a cell, the doctor's report, the filter's generated
+  program (interpreted instruction by instruction, sockets and Fast Open
+  included), the signal sets and the raw calls.
+* **The option reader and the ceilings are fuzzed** ([rust.md](rust.md),
+  section 7): on every pull request, and every night with the address
+  sanitizer.
 * `rustfmt` and `clippy -D warnings` in both profiles; `forbid(unsafe_code)`
-  everywhere but the crate of raw calls, where every block carries its reason.
+  everywhere but the crate of raw calls, where every block carries its reason,
+  and the count of them is held.
 * Compile-checked for every Linux target the Rust toolchain publishes
   (section 14); the musl targets among them, where the C library differs.
 

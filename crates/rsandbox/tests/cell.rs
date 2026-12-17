@@ -128,6 +128,16 @@ impl Launch {
             .spawn()
             .expect("the launcher starts")
     }
+
+    /// Start it with nothing attached: for many launchers at once.
+    fn detached(mut self) -> Child {
+        self.0
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the launcher starts")
+    }
 }
 
 /// Arguments as text.
@@ -346,24 +356,55 @@ fn unavailable() -> Option<&'static str> {
     None
 }
 
-/// Whether the kernel has Landlock, from the doctor's own report.
-fn landlock() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    *VERDICT.get_or_init(|| {
-        plain(&["doctor", "--json"])
-            .out
-            .contains("\"name\":\"Landlock\",\"status\":\"ok\"")
+/// The doctor's report, read as JSON, once.
+fn doctor_report() -> &'static serde_json::Value {
+    static REPORT: OnceLock<serde_json::Value> = OnceLock::new();
+    REPORT.get_or_init(|| {
+        let ran = plain(&["doctor", "--json"]);
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        serde_json::from_str(&ran.out).unwrap_or_else(|error| {
+            panic!("the doctor's report is not JSON ({error}): {}", ran.out)
+        })
     })
 }
 
+/// The status the doctor gives a probe.
+fn probe_status(name: &str) -> Option<String> {
+    doctor_report()["probes"]
+        .as_array()?
+        .iter()
+        .find(|probe| probe["name"] == name)?
+        .get("status")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A capability of the kernel, as the doctor reports it. Where cells are
+/// required, as in continuous integration, a kernel without it fails the
+/// suite. A test that returns because the kernel "lacks" something is how
+/// eight tests of the network once passed without running, on kernels that
+/// had everything: the verdict was read from the report by a line that could
+/// not match it.
+fn capability(probe: &str) -> bool {
+    let present = probe_status(probe).as_deref() == Some("ok");
+    if !present && std::env::var_os("RSANDBOX_REQUIRE_CELLS").is_some() {
+        panic!(
+            "cells were required, and the doctor does not say ok to '{probe}': {}",
+            probe_status(probe).unwrap_or_else(|| "there is no such probe".to_string())
+        );
+    }
+    present
+}
+
+/// Whether the kernel has Landlock, from the doctor's own report.
+fn landlock() -> bool {
+    capability("Landlock")
+}
+
 /// Whether the kernel closes the sockets of a read-only grant by itself.
+/// Only kernels with Landlock ABI 9 do, so it is nowhere required.
 fn sockets_closed() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    *VERDICT.get_or_init(|| {
-        plain(&["doctor", "--json"])
-            .out
-            .contains("\"name\":\"read-only sockets\",\"status\":\"ok\"")
-    })
+    probe_status("read-only sockets").as_deref() == Some("ok")
 }
 
 /// This user's ID, as the kernel counts it.
@@ -994,12 +1035,7 @@ fn tcp_port() -> (TcpListener, String) {
 /// Whether this kernel can hold a shared network to grants, from the doctor's
 /// own report.
 fn network_by_grant() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    *VERDICT.get_or_init(|| {
-        plain(&["doctor", "--json"])
-            .out
-            .contains("\"name\":\"network by grant\",\"status\":\"ok\"")
-    })
+    capability("network by grant")
 }
 
 /// `None` where the network can be granted here, else why a test returns.
@@ -1844,39 +1880,517 @@ fn old_kernel(ran: &Ran) -> Option<String> {
     (ran.code() == 125 && ran.err.contains("5.14")).then(|| ran.err.trim().to_string())
 }
 
+/// What a cell could leave behind: the directory it builds its root over
+/// when no directory of the host will do, named after the launcher.
+fn left_behind() -> usize {
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix("rsandbox-")
+                        .is_some_and(|rest| rest.parse::<u32>().is_ok())
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The mounts of the caller's own namespace. A cell makes every mount of its
+/// in a namespace of its own, and none may show up in this table.
+fn mounts() -> String {
+    std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+}
+
 #[test]
 fn cells_leave_nothing_behind() {
     if unavailable().is_some() {
         return;
     }
     let args = chain(&[system(), list(&["--", BIN, "__check", "exit", "0"])]);
-    // Only what a cell could leave: the directory it builds its root over when
-    // no directory of the host will do, named after the launcher.
-    let left_behind = || {
-        std::fs::read_dir(std::env::temp_dir())
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .strip_prefix("rsandbox-")
-                            .is_some_and(|rest| rest.parse::<u32>().is_ok())
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    };
     let before = left_behind();
+    let table = mounts();
     for _ in 0..40 {
         let ran = run(&args).output();
         assert_eq!(ran.code(), 0, "{}", ran.describe());
     }
     assert_eq!(before, left_behind(), "a cell left a directory behind");
+    assert_eq!(
+        table,
+        mounts(),
+        "a cell left a mount in the caller's namespace"
+    );
     assert!(
         hosts_running(&needle(&["__check", "exit", "0"])).is_empty(),
         "a cell outlived its run"
+    );
+}
+
+// ---- a limit on time, a line about the cell, and the capacity -------------------------------
+
+/// The JSON line the launcher wrote to its stderr, which must be the whole of it.
+fn line_of(ran: &Ran) -> serde_json::Value {
+    let text = ran.err.trim_end();
+    assert!(
+        text.starts_with('{'),
+        "no line about the cell on stderr: {}",
+        ran.describe()
+    );
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("not JSON ({error}): {text}"))
+}
+
+/// The doctor's report, read as JSON.
+fn report() -> &'static serde_json::Value {
+    doctor_report()
+}
+
+#[test]
+fn the_time_limit_ends_a_cell_with_124() {
+    if unavailable().is_some() {
+        return;
+    }
+    let started = Instant::now();
+    let ran = run(&chain(&[
+        system(),
+        list(&["--time", "1", "--", BIN, "__check", "sleep", "30"]),
+    ]))
+    .output();
+    let waited = started.elapsed();
+    assert_eq!(ran.code(), 124, "{}", ran.describe());
+    assert!(
+        waited < Duration::from_secs(8),
+        "ended long after the limit: {waited:?}"
+    );
+    // A limit that is not reached changes nothing.
+    let ran = run(&chain(&[
+        system(),
+        list(&["--time", "3600", "--", BIN, "__check", "exit", "7"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 7, "{}", ran.describe());
+}
+
+#[test]
+fn the_time_limit_gives_the_grace_period_to_a_command_that_ignores_the_request() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("limit-grace");
+    let log = dir.join("log");
+    let started = Instant::now();
+    let child = run(&chain(&[
+        system(),
+        list(&["--time", "1", "--rw", &at(&dir)]),
+        list(&["--", BIN, "__check", "stubborn", &at(&log)]),
+    ]))
+    .piped();
+    let status = finish(child);
+    let waited = started.elapsed();
+    assert_eq!(
+        status.code(),
+        Some(124),
+        "not the limit's exit code: {status:?}"
+    );
+    assert!(
+        waited >= Duration::from_secs(10) && waited < Duration::from_secs(25),
+        "the grace period was not given: {waited:?}"
+    );
+}
+
+#[test]
+fn a_line_is_written_about_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    // On a descriptor the caller handed on. Here it is stderr, which nothing
+    // else writes: the line must be the whole of it.
+    let ran = run(&chain(&[
+        system(),
+        list(&[
+            "--result", "2", "--time", "60", "--", BIN, "__check", "exit", "3",
+        ]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 3, "{}", ran.describe());
+    let line = line_of(&ran);
+    assert_eq!(line["tool"], "rsandbox run");
+    assert_eq!(line["ended"], "exit");
+    assert_eq!(line["code"], 3);
+    assert_eq!(line["time_limit"], 60);
+    assert!(line["error"].is_null(), "{line}");
+    let times: Vec<u64> = ["build_ms", "command_ms", "total_ms"]
+        .iter()
+        .map(|field| {
+            line[field]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{field} is not a number: {line}"))
+        })
+        .collect();
+    assert!(
+        times[2] >= times[0] + times[1],
+        "the whole is shorter than its parts: {line}"
+    );
+    let grants = line["grants"].as_array().expect("the grants");
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant["at"] == BIN && grant["writable"] == false),
+        "the program's grant, by its place in the cell: {line}"
+    );
+    assert_eq!(line["network"], serde_json::Value::Null, "{line}");
+    assert_eq!(line["max_processes"], 0, "{line}");
+    let locks = line["locks"].as_array().expect("the locks");
+    assert_eq!(locks.len(), if landlock() { 3 } else { 2 }, "{line}");
+    // It holds no content: no argument of the command, and no output of it.
+    for word in ["__check", "ok exit", "granted paths"] {
+        assert!(
+            !ran.err.contains(word),
+            "the stderr holds '{word}': {}",
+            ran.describe()
+        );
+    }
+}
+
+#[test]
+fn a_line_goes_to_a_file_and_tells_a_failure_too() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("lines");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let one = |extra: &[String], command: &[&str]| {
+        run(&chain(&[
+            system(),
+            extra.to_vec(),
+            list(&["--result", &path, "--", BIN, "__check"]),
+            list(command),
+        ]))
+        .output()
+    };
+    let ran = one(&[], &["exit", "0"]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let ran = one(&list(&["--time", "1"]), &["sleep", "30"]);
+    assert_eq!(ran.code(), 124, "{}", ran.describe());
+    // A cell that cannot be built: the grant does not exist.
+    let ran = run(&list(&[
+        "--ro",
+        "/no/such/path",
+        "--result",
+        &path,
+        "--",
+        "/bin/true",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let held = text(&file);
+    let lines: Vec<&str> = held.lines().collect();
+    assert_eq!(lines.len(), 3, "{held}");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let third: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(first["ended"], "exit");
+    assert_eq!(second["ended"], "time-limit", "{second}");
+    assert_eq!(second["code"], serde_json::Value::Null, "{second}");
+    assert_eq!(third["ended"], "failed", "{third}");
+    assert!(
+        third["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot grant")),
+        "{third}"
+    );
+    assert!(
+        held.ends_with("}\n"),
+        "each line ends where it should: {held:?}"
+    );
+}
+
+#[test]
+fn a_line_that_cannot_be_written_is_known_before_anything_runs() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("nowrite");
+    let marker = dir.join("ran");
+    // A descriptor nobody opened.
+    let ran = run(&chain(&[
+        system(),
+        list(&["--result", "99", "--rw", &at(&dir)]),
+        list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    assert!(
+        ran.err.contains("cannot write the line about the cell"),
+        "{}",
+        ran.describe()
+    );
+    assert!(!marker.exists(), "the command ran");
+}
+
+#[test]
+fn doctor_says_how_many_cells_this_machine_holds() {
+    let table = plain(&["doctor"]);
+    assert_eq!(table.code(), 0, "{}", table.describe());
+    assert!(
+        table.out.contains("CAPACITY: cells at once"),
+        "{}",
+        table.out
+    );
+    assert!(
+        table.out.contains("The limit that binds:")
+            || table.out.contains("No limit read keeps cells"),
+        "{}",
+        table.out
+    );
+    let capacity = &report()["capacity"];
+    let limits = capacity["limits"].as_array().expect("the limits");
+    assert!(limits.len() >= 12, "{limits:?}");
+    for name in [
+        "kernel.threads-max",
+        "kernel.pid_max",
+        "user.max_user_namespaces",
+        "RLIMIT_NPROC",
+    ] {
+        assert!(
+            limits.iter().any(|limit| limit["name"] == name),
+            "no {name} in {limits:?}"
+        );
+    }
+    for limit in limits {
+        match limit["unit"].as_str().expect("a unit") {
+            "tasks" => assert_eq!(limit["per_cell"], 4, "{limit}"),
+            "namespaces" => assert_eq!(limit["per_cell"], 1, "{limit}"),
+            other => panic!("no such unit: {other}"),
+        }
+        if let (Some(value), Some(cells)) = (limit["value"].as_u64(), limit["cells"].as_u64()) {
+            assert_eq!(
+                cells,
+                value / limit["per_cell"].as_u64().unwrap(),
+                "{limit}"
+            );
+        }
+    }
+    if let (Some(binding), Some(cells)) = (capacity["binding"].as_str(), capacity["cells"].as_u64())
+    {
+        assert!(limits.iter().any(|limit| limit["name"] == binding));
+        assert!(
+            limits
+                .iter()
+                .filter_map(|limit| limit["cells"].as_u64())
+                .all(|other| other >= cells),
+            "another limit lets fewer cells exist than {binding}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_that_goes_away_ends_the_doctor_quietly() {
+    let mut child = Command::new(EXE)
+        .arg("doctor")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the doctor starts");
+    // Gone before a word is written.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("the doctor ends");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+/// The steps a test can break a cell at, by name, and whether a test can
+/// hold the cell there.
+fn points() -> Vec<(String, bool)> {
+    let ran = plain(&["__points"]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    ran.out
+        .lines()
+        .filter_map(|line| {
+            let (name, hold) = line.split_once(' ')?;
+            Some((name.to_string(), hold.trim() == "true"))
+        })
+        .collect()
+}
+
+#[test]
+fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: only a build with debug assertions can break a cell at a step");
+        return;
+    }
+    let dir = scratch("broken");
+    let marker = dir.join("ran");
+    let before = left_behind();
+    let points = points();
+    assert!(points.len() >= 24, "{points:?}");
+    for (point, _) in &points {
+        let _ = std::fs::remove_file(&marker);
+        let ran = run(&chain(&[
+            system(),
+            list(&["--rw", &at(&dir)]),
+            list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
+        ]))
+        .with_env("RSANDBOX_TEST_FAIL", point)
+        .output();
+        assert_eq!(ran.code(), 125, "{point}: {}", ran.describe());
+        assert!(
+            ran.err
+                .contains(&format!("stopped on purpose at '{point}'")),
+            "{point}: {}",
+            ran.describe()
+        );
+        assert!(!marker.exists(), "{point}: the command ran");
+        assert!(
+            wait_until(5, || hosts_running(&needle(&["__check", "write"]))
+                .is_empty()),
+            "{point}: a process of the cell stayed"
+        );
+    }
+    assert_eq!(
+        before,
+        left_behind(),
+        "a broken cell left a directory behind"
+    );
+}
+
+#[test]
+fn killing_the_launcher_at_any_step_ends_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: only a build with debug assertions can hold a cell at a step");
+        return;
+    }
+    let dir = scratch("held");
+    let marker = dir.join("ran");
+    let before = left_behind();
+    let points = points();
+    // Every step up to the Landlock lock can be held at: seventeen here.
+    assert!(
+        points.iter().filter(|(_, hold)| *hold).count() >= 17,
+        "{points:?}"
+    );
+    for (point, can_hold) in &points {
+        if !can_hold {
+            continue;
+        }
+        let hold = dir.join("hold");
+        let _ = std::fs::remove_dir_all(&hold);
+        std::fs::create_dir(&hold).unwrap();
+        let go = hold.join("go");
+        let _ = std::fs::remove_file(&marker);
+        let mut child = run(&chain(&[
+            system(),
+            list(&["--rw", &at(&dir)]),
+            list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
+        ]))
+        .with_env("RSANDBOX_TEST_HOLD", point)
+        .with_env("RSANDBOX_TEST_HOLD_FILE", &at(&go))
+        .piped();
+        // Held: half a second on the launcher is still there, and nothing ran.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{point}: the cell went on without its go"
+        );
+        assert!(!marker.exists(), "{point}: the command ran while held");
+        child.kill().expect("the launcher is signalled");
+        child.wait().expect("the launcher is gone");
+        // Let it go: whatever is held runs on, and must find no launcher.
+        std::fs::write(&go, b"go").unwrap();
+        assert!(
+            wait_until(10, || hosts_running(&needle(&["__check", "write"]))
+                .is_empty()),
+            "{point}: the cell outlived its launcher"
+        );
+        assert!(
+            !marker.exists(),
+            "{point}: the command ran after the launcher was killed"
+        );
+    }
+    assert_eq!(
+        before,
+        left_behind(),
+        "a killed cell left a directory behind"
+    );
+}
+
+#[test]
+fn many_cells_run_at_once() {
+    if unavailable().is_some() {
+        return;
+    }
+    // No more than this user is allowed at once, and not even all of those:
+    // the other tests of this suite run at the same time.
+    let allowed = report()["capacity"]["cells"].as_u64();
+    let dir = scratch("many");
+    let before = left_behind();
+    let table = mounts();
+    for count in [64u64, 256, 1024] {
+        if allowed.is_some_and(|allowed| count > allowed * 3 / 4) {
+            eprintln!("skipped {count}: this user can hold about {allowed:?} cells at once");
+            continue;
+        }
+        let started = Instant::now();
+        let mut children = Vec::new();
+        for index in 0..count {
+            let line = dir.join(format!("{count}-{index}.json"));
+            children.push(
+                run(&chain(&[
+                    system(),
+                    list(&["--result", &at(&line), "--", BIN, "__check", "sleep", "1"]),
+                ]))
+                .detached(),
+            );
+        }
+        let spawned = started.elapsed();
+        for child in &mut children {
+            let status = child.wait().expect("the launcher ends");
+            assert!(
+                status.success(),
+                "a cell of {count} did not end well: {status:?}"
+            );
+        }
+        let mut builds = Vec::new();
+        for index in 0..count {
+            let line: serde_json::Value =
+                serde_json::from_str(&text(&dir.join(format!("{count}-{index}.json")))).unwrap();
+            assert_eq!(line["ended"], "exit", "{line}");
+            assert_eq!(line["code"], 0, "{line}");
+            builds.push(line["build_ms"].as_u64().unwrap());
+        }
+        builds.sort_unstable();
+        let percentile = |share: usize| builds[builds.len() * share / 100];
+        eprintln!(
+            "{count} cells at once: all {count} started in {spawned:?}, all ended in {:?}; \
+             building took p50 {} ms, p99 {} ms",
+            started.elapsed(),
+            percentile(50),
+            percentile(99)
+        );
+        assert!(
+            wait_until(5, || hosts_running(&needle(&["__check", "sleep", "1"]))
+                .is_empty()),
+            "a cell of {count} outlived its run"
+        );
+    }
+    assert_eq!(
+        before,
+        left_behind(),
+        "a cell of the many left a directory behind"
+    );
+    assert_eq!(
+        table,
+        mounts(),
+        "a cell of the many left a mount in the caller's namespace"
     );
 }
 
@@ -2020,6 +2534,10 @@ fn mistakes_in_the_options_are_reported_with_two() {
         &["--listen", "--", "/bin/true"],
         &["--listen", "0", "--", "/bin/true"],
         &["--udp", "53", "--", "/bin/true"],
+        &["--time", "0", "--", "/bin/true"],
+        &["--time", "soon", "--", "/bin/true"],
+        &["--result", "1", "--", "/bin/true"],
+        &["--result", "relative.jsonl", "--", "/bin/true"],
     ];
     for args in cases {
         let ran = run(&list(args)).output();

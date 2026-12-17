@@ -23,11 +23,22 @@ $ cargo test --release
 $ cargo fmt --all --check
 $ cargo clippy --locked --all-targets -- -D warnings
 $ cargo clippy --locked --release --all-targets -- -D warnings
+$ cargo test --locked --manifest-path fuzz/Cargo.toml   # the fuzz crate builds the program by path
+$ python3 -I tools/unsafe-count.py                      # the count of `unsafe` blocks is held
 ```
 
 Those are the commands CI runs, so a green run on your machine means a green
 one there. To be sure the suite passes one test at a time as well as all at
-once, as CI also checks: `cargo test -- --test-threads=1`.
+once, as CI also checks: `cargo test -- --test-threads=1`. With
+`RSANDBOX_REQUIRE_CELLS=1` in the environment, as in CI, a host that cannot
+run cells fails the run instead of the tests returning.
+
+To fuzz by hand, the nightly toolchain and cargo-fuzz are needed, and only
+for that ([rust.md](docs/rust.md), section 7):
+
+```console
+$ cd fuzz && cargo +nightly fuzz run parse -- -max_total_time=600
+```
 
 On Windows, run all of this in WSL2; that is how the first cells were built.
 
@@ -109,6 +120,19 @@ another system, or a graphical interface, is not a change to rSandBox.
 * **A test should fail if the change is reverted.** Several bugs here were
   found by tests that passed without exercising anything. Check yours by
   reverting.
+* **A test that returns early is a test that passed without testing.** The
+  tests of the network by grant asked the doctor's report whether the kernel
+  could hold a network grant, by looking for one spelling of the text while
+  another was printed; the answer was always no, and for two releases they
+  returned without running, on every kernel. Read the report as JSON
+  (`doctor_report()` in `tests/cell.rs`), make the reason for returning a
+  sentence that is printed, and run with `RSANDBOX_REQUIRE_CELLS=1` so that
+  what cannot run fails.
+* **To break a cell at one step, or kill its launcher there**: in a debug
+  build, `RSANDBOX_TEST_FAIL=<step>` stops the cell before that step, and
+  `RSANDBOX_TEST_HOLD=<step>` with `RSANDBOX_TEST_HOLD_FILE=PATH` holds it
+  there until the file exists. `rsandbox __points` lists the steps. The
+  matrices in `tests/cell.rs` cover every step; a new step belongs in them.
 * **To look at a cell from within**, add a check to `rsandbox __check` in
   `crates/rsandbox/src/check.rs` and call it from a test in
   `crates/rsandbox/tests/cell.rs`. A check prints what it saw and fails when a
@@ -127,6 +151,14 @@ another system, or a graphical interface, is not a change to rSandBox.
 * **If your change could cost time**, measure it. A cell starts in about
   three milliseconds and the documents say so with numbers; a change that
   makes that slower needs a reason, and a new number.
+* **If your change reads what a caller gives**, the options or the text of a
+  file, fuzz it: a target in `fuzz/fuzz_targets/` that feeds it bytes and
+  asserts what must hold of the result. A new module of the program is added
+  to `fuzz/src/lib.rs` in the same commit; a test fails there if it is not.
+* **If your change adds an `unsafe` block**, `tools/unsafe-count.py` fails
+  until the number in [docs/rust.md](docs/rust.md) moves with it. That is on
+  purpose: the number is where the boundary is, and the reason belongs next
+  to it.
 
 ## What is welcome
 

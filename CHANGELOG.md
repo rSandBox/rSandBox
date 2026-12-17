@@ -6,6 +6,55 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## Unreleased
+
+In the source, not yet in a release. The version is settled when the work is.
+
+**A limit on time.** `--time SECONDS` is the longest a cell may live. At the
+end of it the command is asked to stop, and made to after ten seconds; the
+exit is `124`, as it is for `timeout`.
+
+**A line about the cell.** `--result FD` or `--result FILE` asks for one line
+of JSON when the cell ends: how it ended, how long the building and the
+command took, and the grants as they were enforced. A cell that could not be
+built has a line too, with the sentence that says why.
+
+**How many cells a machine holds.** `rsandbox doctor` reads every limit the
+kernel publishes for what a cell costs, four tasks and one namespace of each
+kind, and says which one binds and how many cells it lets exist. `--json`
+has the same as `capacity`. A cell refused by a limit says which one.
+
+**Fixed.** `rsandbox doctor | head` panicked: Rust starts programs with a
+broken pipe reported as an error, where a program of the shell ends by it.
+The launcher ends as a program of the shell does now.
+
+**Corrected.** The tests of the network by grant, and those behind the gate
+of Landlock, returned without running in 0.1.0 and 0.1.1, on every kernel:
+their gate looked for one spelling of the doctor's report while another was
+printed, so it always said the ability was missing, and a skipped test
+counted as passed. The gate reads the report as JSON now, a host that cannot
+run cells fails the run, and the tests ran on kernel 6.18. What they say on
+kernel 7.0 is said by the first run of continuous integration after this
+change.
+
+**The suite tries to break it.** Every step of a cell is stopped at in turn,
+and the launcher is killed at every step in turn; 64, 256 and 1,024 cells
+run at once and each must end well; nothing is left behind on the host. 111
+tests, from 91.
+
+**Fuzzing, and a ratchet.** The option reader and the ceilings of `doctor`
+are fuzzed on every pull request and every night (`fuzz/`). The count of
+`unsafe` blocks in the crate of raw calls is held by `tools/unsafe-count.py`,
+which found on its first run that the count in the documents was one short.
+
+**Measured.** [docs/scale.md](docs/scale.md) is new: how many cells a machine
+holds, how fast many start together, and what a fleet of agents needs of
+them.
+
+**Mapped.** [docs/nist-alignment.md](docs/nist-alignment.md) maps the
+development of rSandBox to the practices of NIST SP 800-218 (the Secure
+Software Development Framework), read from the publication itself.
+
 ## 0.1.1
 
 17 December 2026. The same program as 0.1.0, in one more place: on crates.io.

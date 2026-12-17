@@ -34,6 +34,9 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The release build has other code paths: nothing that takes a lock off.
       - run: cargo clippy --locked --release --all-targets -- -D warnings
+      # The count of `unsafe` blocks is held: one more is a decision about
+      # where the boundary is, made with the number in docs/rust.md.
+      - run: python3 -I tools/unsafe-count.py
 
   cells:
     name: Cells on this kernel
@@ -53,6 +56,9 @@ jobs:
       - run: cargo test --locked --release
       # The tests must pass when run one after another as well as at once.
       - run: cargo test --locked -- --test-threads=1
+      # The fuzz crate builds the program's readers a second time, by path.
+      # A module of the program that it does not have fails here.
+      - run: cargo test --locked --manifest-path fuzz/Cargo.toml
 
   doctor:
     name: What the runner allows

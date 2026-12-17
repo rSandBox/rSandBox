@@ -5,8 +5,19 @@ and none adds a graphical interface: neither is planned.
 
 Status on 17 December 2026: phase 0 is done, and so is the first part of
 phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0,
-and released as version 0.1.0. Nothing else is built. Each phase says what
-would show that it is finished.
+and released as version 0.1.0. In the source, tested here on 6.18 and not
+released: the wall-clock limit of phase 5, the first two lines of a cell
+record (`--result`, one JSON line about how a cell ended), the capacity of a
+machine in `rsandbox doctor` ([scale.md](scale.md)), and the hardening of the
+suite that section "By port" below tells of. Each phase says what would show
+that it is finished.
+
+The plan from here, agreed with the owner on 17 December 2026, is one release
+at the end of five steps, and nothing pushed before all five are done: (1)
+what the source holds now; (2) phase 1, a cell that can be read; (3) every
+agent platform, through a stdio server of rSandBox's own and two hooks;
+(4) the host's tools, as tested recipes and profiles; (5) the network by
+name, through a gate in the launcher.
 
 ## Phase 0: the cell (done)
 
@@ -64,8 +75,21 @@ Finished when: a cell with no network grant cannot open one connection, with
 the suite showing it; a cell with a network grant reaches exactly the ports
 granted, and nothing else, by `connect` and by every other call that could
 start a connection; and a cell that shares the network cannot listen, send a
-  datagram or make a socket of another kind without a grant. It is: ten tests
-of the suite say so, on kernels 6.18 and 7.0.
+datagram or make a socket of another kind without a grant. It is: ten tests
+of the suite say so.
+
+**A correction of 2026-12-17.** Those ten tests were there in 0.1.0 and
+0.1.1, but they were not running. Each begins by asking whether the kernel
+has what it takes, and the question was put as a search for one spelling of
+the doctor's report while another was printed; so the answer was always no,
+and every one of them returned with "skipped" and counted as passed, on both
+kernels, in every run of continuous integration. The way around Landlock
+that the filter closes (Fast Open) had been found by hand, and the filter had
+been measured by hand on both kernels, but the suite had not shown it. The
+question is put to the report read as JSON now; a host that cannot run cells
+at all fails the run instead of skipping; and the ten ran on 6.18 the same
+day. What the suite says of the network on 7.0 is therefore: nothing yet. It
+will say it with the first run of continuous integration after this change.
 
 ### By address, by name, and on the record (to do)
 
@@ -114,7 +138,19 @@ purpose.
 * Processor time and memory, through a delegated cgroup v2 subtree where the
   user has one, and refused with a sentence where there is none.
 * A wall-clock limit for a cell, in the grammar of stopping: a request first,
-  then the end.
+  then the end. **Done, in the source:** `--time SECONDS`, exit `124`.
+
+## What the suite tries to break (done, in the source)
+
+* Every step of a cell is stopped at in turn, and the launcher is killed at
+  every step in turn: the command never runs, nothing stays.
+* 64, 256 and 1,024 cells at once, each ending well, nothing left behind;
+  the building times are in [scale.md](scale.md).
+* The option reader and the ceilings of `doctor` are fuzzed, on every pull
+  request and every night ([rust.md](rust.md)).
+* The count of `unsafe` blocks is held by a tool in continuous integration.
+* Two defects were found by this and fixed: the gates above, and a launcher
+  that panicked on a reader going away (`rsandbox doctor | head`).
 
 ## Phase 6: joining the author's tools
 

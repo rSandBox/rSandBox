@@ -3,6 +3,8 @@
 
 //! The shape of a doctor report.
 
+use crate::capacity::Capacity;
+
 /// How one probe came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,6 +79,9 @@ pub struct Report {
     pub system: System,
     /// Each probe, in display order.
     pub probes: Vec<Probe>,
+    /// How many cells this machine can hold at once, from the limits the
+    /// kernel publishes.
+    pub capacity: Capacity,
 }
 
 impl Report {

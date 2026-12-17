@@ -12,13 +12,16 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("rSandBox is for Linux, and has no code for any other system");
 
+mod capacity;
 mod cell;
 mod check;
 mod doctor;
+mod notice;
 mod platform;
 mod probe;
 mod report;
 
+use rsandbox_sys::linux as sys;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -27,7 +30,8 @@ rsandbox: native, agent-first cells on Linux.
 
 USAGE:
     rsandbox doctor [--json]     report what this Linux kernel allows a
-                                 confined process to do
+                                 confined process to do, and how many cells
+                                 this machine can hold at once
     rsandbox run [GRANTS...] -- COMMAND
                                  run COMMAND inside a cell that holds only the grants
     rsandbox --help
@@ -52,6 +56,16 @@ GRANTS:
     --listen PORTS               TCP ports the cell may listen on, in the host's network
     --udp                        UDP datagrams, to and from any port. What the system
                                  resolver needs to resolve a name
+
+LIMITS AND REPORTS:
+    --time SECONDS               the longest the cell may live. At the end of it
+                                 COMMAND is asked to stop, and made to after the
+                                 grace period; the exit is then 124
+    --result FD | FILE           one line, as JSON, about the cell when it ends: how
+                                 it ended, how long the building and the command
+                                 took, and the grants as enforced. FD is a
+                                 descriptor the caller opened, from 2 up; FILE is
+                                 appended to, one write per line
 
 WHAT A CELL IS:
     It starts from an empty root and holds only what was granted. The kernel
@@ -86,14 +100,19 @@ WHAT A CELL IS:
 
     It ends when COMMAND ends, and it ends with its launcher. A request to
     stop the launcher reaches COMMAND first; ten seconds, or a second
-    request, end it for good.
+    request, end it for good. With --time, the limit does the same at its end.
 
     Exit codes: 125 when the cell could not be built, 127 when the command
-    could not start, 128 plus the signal when the command was killed, 2 for
-    a mistake in the options.
+    could not start, 128 plus the signal when the command was killed, 124
+    when the time limit ended it, 2 for a mistake in the options.
 ";
 
 fn main() -> ExitCode {
+    // As every program of the shell: a reader that went away ends the
+    // writing, and this one, without a word. Rust starts programs otherwise,
+    // and a write to a closed pipe would end in a panic, as `doctor | head`
+    // once showed.
+    let _ = sys::signal::set_default(sys::SIGPIPE);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let text = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     match text(0) {
@@ -110,6 +129,13 @@ fn main() -> ExitCode {
         Some("__probe") => probe::child(text(1), text(2)),
         // Internal: checks the test-suite runs inside a cell.
         Some("__check") => check::run(&args[1..]),
+        // Internal: the steps a test can break a cell at, one name per line.
+        Some("__points") => {
+            for point in cell::Point::ALL {
+                println!("{} {}", point.name(), point.can_hold());
+            }
+            ExitCode::SUCCESS
+        }
         // Internal: the test-suite stops a launcher by signal.
         Some("__signal") => signal(text(1), text(2)),
         // Internal: the test-suite starts a launcher the way an unlucky
@@ -175,7 +201,13 @@ fn run(args: &[OsString]) -> ExitCode {
     match cell::run(&spec, &command) {
         Ok(end) => cell::exit(end),
         Err(error) => {
-            eprintln!("rsandbox: cannot build the cell: {error}");
+            let said = error.to_string();
+            if said.starts_with("cannot write the line about the cell") {
+                // The cell is not to blame: the line about it is.
+                eprintln!("rsandbox: {said}");
+            } else {
+                eprintln!("rsandbox: cannot build the cell: {said}");
+            }
             ExitCode::from(125)
         }
     }

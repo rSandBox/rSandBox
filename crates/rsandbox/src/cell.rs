@@ -35,6 +35,7 @@
 //! passed on to the command, which gets a grace period before it is made to.
 #![forbid(unsafe_code)]
 
+use crate::notice::{Line, Notice};
 use rsandbox_sys::linux as sys;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -45,6 +46,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+// For waiting at a held step, which only a debug build can.
+#[cfg(debug_assertions)]
+use std::time::{Duration, Instant};
 
 /// One host path attached to a cell.
 #[derive(Debug, Clone)]
@@ -76,6 +80,11 @@ pub struct Spec {
     /// The network of the host, shared. `None` leaves the cell a network
     /// namespace of its own, with nothing to reach but its loopback.
     pub network: Option<Network>,
+    /// The longest the cell may live, in seconds. `None` leaves it to the
+    /// command.
+    pub time_limit: Option<u32>,
+    /// Where one line about the cell is written when it ends.
+    pub notice: Option<Notice>,
 }
 
 /// The network of the host, as a cell is allowed to use it.
@@ -103,6 +112,9 @@ pub enum End {
     /// ends by the same signal, so that whatever started it sees what it
     /// would have seen had it started the command itself.
     BySignal(i32),
+    /// The time limit ran out, and the command was asked to stop for it. How
+    /// it then ended is not reported: the limit is what ended the cell.
+    TimedOut,
 }
 
 /// Which lock a test takes off, to show that the others hold on their own.
@@ -204,9 +216,226 @@ const SOCKETS: [&str; 19] = [
 const BUILD_FAILED: i32 = 125;
 /// The exit code for a command that could not be started.
 const NOT_FOUND: i32 = 127;
+/// The exit code for a cell that ran out of its time, as `timeout` does.
+const TIMED_OUT: u8 = 124;
 
 /// How long a command that was asked to stop gets before it is made to.
 const GRACE_SECONDS: u32 = 10;
+
+/// A step of a cell's construction, from the namespaces to the command.
+///
+/// Only a build with debug assertions can be made to fail at one, or to wait
+/// at one, and only through what a test sets; a release build does not read
+/// it. Internal: the test-suite uses it to break a cell at every step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Point {
+    Namespaces,
+    MapIds,
+    LinkToLauncher,
+    MountsPrivate,
+    OpenGrants,
+    Loopback,
+    EmptyRoot,
+    RoomForHostRoot,
+    RoomForProc,
+    ChangeRoot,
+    Attach,
+    MountProc,
+    LetGoOfHostRoot,
+    RemoveHostRoot,
+    OwnSession,
+    Hide,
+    Landlock,
+    Seccomp,
+    CommandDirectory,
+    ProcessLimit,
+    CloseInherited,
+    Dumpable,
+    Signals,
+    Find,
+}
+
+impl Point {
+    /// Every step, in the order a cell is built in.
+    pub const ALL: [Point; 24] = [
+        Point::Namespaces,
+        Point::MapIds,
+        Point::LinkToLauncher,
+        Point::MountsPrivate,
+        Point::OpenGrants,
+        Point::Loopback,
+        Point::EmptyRoot,
+        Point::RoomForHostRoot,
+        Point::RoomForProc,
+        Point::ChangeRoot,
+        Point::Attach,
+        Point::MountProc,
+        Point::LetGoOfHostRoot,
+        Point::RemoveHostRoot,
+        Point::OwnSession,
+        Point::Hide,
+        Point::Landlock,
+        Point::Seccomp,
+        Point::CommandDirectory,
+        Point::ProcessLimit,
+        Point::CloseInherited,
+        Point::Dumpable,
+        Point::Signals,
+        Point::Find,
+    ];
+
+    /// The name a test names a step by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Point::Namespaces => "namespaces",
+            Point::MapIds => "map-ids",
+            Point::LinkToLauncher => "link-to-launcher",
+            Point::MountsPrivate => "mounts-private",
+            Point::OpenGrants => "open-grants",
+            Point::Loopback => "loopback",
+            Point::EmptyRoot => "empty-root",
+            Point::RoomForHostRoot => "room-for-host-root",
+            Point::RoomForProc => "room-for-proc",
+            Point::ChangeRoot => "change-root",
+            Point::Attach => "attach",
+            Point::MountProc => "mount-proc",
+            Point::LetGoOfHostRoot => "let-go-of-host-root",
+            Point::RemoveHostRoot => "remove-host-root",
+            Point::OwnSession => "own-session",
+            Point::Hide => "hide",
+            Point::Landlock => "landlock",
+            Point::Seccomp => "seccomp",
+            Point::CommandDirectory => "command-directory",
+            Point::ProcessLimit => "process-limit",
+            Point::CloseInherited => "close-inherited",
+            Point::Dumpable => "dumpable",
+            Point::Signals => "signals",
+            Point::Find => "find",
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|point| point.name() == name)
+    }
+
+    /// Whether a test can hold the cell at this step until it lets it go: the
+    /// steps where the host's filesystem can still be asked, by a descriptor
+    /// the stage opened before anything changed. From the call filter on, a
+    /// cell asks nothing of the host, and is not held.
+    pub fn can_hold(self) -> bool {
+        self <= Point::Landlock
+    }
+}
+
+/// The two variables a test sets, read once per process. Only a build with
+/// debug assertions has them.
+#[cfg(debug_assertions)]
+struct TestAsks {
+    /// The step to fail at.
+    fail: Option<Point>,
+    /// The step to wait at, and the file whose appearance lets it go.
+    hold: Option<(Point, PathBuf)>,
+}
+
+#[cfg(debug_assertions)]
+fn test_asks() -> io::Result<&'static TestAsks> {
+    static ASKED: std::sync::OnceLock<io::Result<TestAsks>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let point = |variable: &str| -> io::Result<Option<Point>> {
+                let Some(name) = std::env::var(variable).ok() else {
+                    return Ok(None);
+                };
+                Ok(Some(Point::named(&name).ok_or_else(|| {
+                    io::Error::other(format!("{variable} names no step: {name}"))
+                })?))
+            };
+            let hold = match (
+                point("RSANDBOX_TEST_HOLD")?,
+                std::env::var_os("RSANDBOX_TEST_HOLD_FILE"),
+            ) {
+                (Some(point), Some(file)) => {
+                    if !point.can_hold() {
+                        return Err(io::Error::other(format!(
+                            "RSANDBOX_TEST_HOLD names a step where a cell cannot be held: {}",
+                            point.name()
+                        )));
+                    }
+                    Some((point, PathBuf::from(file)))
+                }
+                _ => None,
+            };
+            Ok(TestAsks {
+                fail: point("RSANDBOX_TEST_FAIL")?,
+                hold,
+            })
+        })
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// Nothing at all in a release build: a test can neither stop nor hold a step.
+#[cfg(not(debug_assertions))]
+fn test_point(_at: Point) -> io::Result<()> {
+    Ok(())
+}
+
+/// What a test asked of this step, if anything: nothing unless a test set the
+/// variables. Called before the step is made, never after.
+#[cfg(debug_assertions)]
+fn test_point(at: Point) -> io::Result<()> {
+    let asks = test_asks()?;
+    if let Some((held, file)) = &asks.hold {
+        // Asked for at the first step of all, whichever one is held: only
+        // there can the directory still be opened by its name on the host.
+        let directory = held_directory(file)?;
+        if *held == at {
+            wait_for_go(*held, file, directory)?;
+        }
+    }
+    if asks.fail == Some(at) {
+        return Err(io::Error::other(format!(
+            "stopped on purpose at '{}' by RSANDBOX_TEST_FAIL",
+            at.name()
+        )));
+    }
+    Ok(())
+}
+
+/// The directory of the file a test lets a held cell go by, opened once in
+/// the stage process before anything changed. The `init` inherits both the
+/// descriptor and this place, with the number: from inside the cell no path
+/// of the host can be named any more, but the descriptor still reaches it.
+#[cfg(debug_assertions)]
+fn held_directory(file: &Path) -> io::Result<&'static OwnedFd> {
+    static OPENED: std::sync::OnceLock<io::Result<OwnedFd>> = std::sync::OnceLock::new();
+    OPENED
+        .get_or_init(|| {
+            std::fs::File::open(file.parent().unwrap_or(Path::new("/"))).map(Into::into)
+        })
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// Wait at the step `at` until the file of that name is there, in the
+/// directory the descriptor reaches. A minute at the most.
+#[cfg(debug_assertions)]
+fn wait_for_go(at: Point, file: &Path, directory: &OwnedFd) -> io::Result<()> {
+    let name = c(Path::new(file.file_name().unwrap_or_default()))?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !sys::there_at(directory, &name)? {
+        if Instant::now() > deadline {
+            return Err(io::Error::other(format!(
+                "waited a minute at '{}' for '{}', and it never came",
+                at.name(),
+                file.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
 
 /// Read the options of `rsandbox run` and the command after `--`.
 pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
@@ -218,6 +447,8 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
         dev: true,
         max_processes: 0,
         network: None,
+        time_limit: None,
+        notice: None,
     };
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -315,6 +546,33 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
                 spec.max_processes = text
                     .parse()
                     .map_err(|_| format!("--pids takes a number, not '{text}'"))?;
+            }
+            Some("--time") => {
+                let value = value(&mut index)?;
+                let text = text(&value)?;
+                spec.time_limit = Some(
+                    text.parse()
+                        .ok()
+                        .filter(|seconds| *seconds > 0)
+                        .ok_or_else(|| {
+                            format!("--time takes a number of seconds from 1, not '{text}'")
+                        })?,
+                );
+            }
+            Some("--result") => {
+                let value = value(&mut index)?;
+                spec.notice = Some(match value.to_string_lossy().parse::<i32>() {
+                    // A descriptor below 2 is the command's own output.
+                    Ok(number) if number >= crate::notice::FIRST_DESCRIPTOR => {
+                        Notice::Descriptor(number)
+                    }
+                    Ok(_) => {
+                        return Err("--result takes a descriptor from 2 up, or the absolute \
+                                    path of a file"
+                            .to_string());
+                    }
+                    Err(_) => Notice::File(absolute(&value, "--result")?),
+                });
             }
             Some("--nodev") => spec.dev = false,
             _ => return Err(format!("unknown option '{}'", option.to_string_lossy())),
@@ -417,22 +675,76 @@ pub fn stop(process: Option<&str>, name: Option<&str>) -> Result<(), String> {
 }
 
 /// Run `command` inside a cell built from `spec`.
+///
+/// A line about the cell is written at the end when `spec` asks for one: when
+/// the cell ran, and also when it could not be built. The line's destination
+/// is opened first, so that a line that cannot be written is known before
+/// anything runs.
 pub fn run(spec: &Spec, command: &[OsString]) -> io::Result<End> {
-    let mut plan = Plan::resolve(spec)?;
-    if let Some(dir) = &plan.owned_anchor {
-        std::fs::create_dir(dir)?;
+    let began = now();
+    let destination = crate::notice::open(spec.notice.as_ref()).map_err(unwritten)?;
+    let mut line = Line::asked(
+        spec.time_limit,
+        spec.tmpfs
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect(),
+        spec.max_processes,
+        spec.dev,
+        spec.network.as_ref().map(|network| crate::notice::Network {
+            connect: network.connect.clone(),
+            any_port: network.any_port,
+            listen: network.listen.clone(),
+            udp: network.udp,
+        }),
+        sys::landlock::abi(),
+    );
+    let outcome = Plan::resolve(spec).and_then(|mut plan| {
+        line.granted(
+            plan.grants.iter().map(|grant| {
+                (
+                    grant.source.display().to_string(),
+                    (grant.target != grant.source).then(|| grant.target.display().to_string()),
+                    grant.writable,
+                )
+            }),
+            plan.locks(),
+        );
+        if let Some(dir) = &plan.owned_anchor {
+            std::fs::create_dir(dir)?;
+        }
+        let end = launch(&mut plan, command, &mut line, began);
+        if let Some(dir) = &plan.owned_anchor {
+            drop(std::fs::remove_dir(dir));
+        }
+        end
+    });
+    if let Err(error) = &outcome {
+        line.failed(&error.to_string(), began, now());
     }
-    let end = launch(&mut plan, command);
-    if let Some(dir) = &plan.owned_anchor {
-        drop(std::fs::remove_dir(dir));
+    if let Some(destination) = destination {
+        destination.write(&line).map_err(unwritten)?;
     }
-    end
+    outcome
 }
 
-/// The exit that reports `end` as it happened: by the code, or by the signal.
+/// Why the line about the cell was not written.
+fn unwritten(error: io::Error) -> io::Error {
+    io::Error::other(format!("cannot write the line about the cell: {error}"))
+}
+
+/// The kernel's monotonic clock, in nanoseconds. It cannot fail to be read on
+/// Linux; if it were, no time is claimed.
+fn now() -> u64 {
+    sys::monotonic_ns().unwrap_or(0)
+}
+
+/// The exit that reports `end` as it happened: by the code, by the signal, or
+/// as the time limit's own code.
 pub fn exit(end: End) -> ExitCode {
     let signal = match end {
         End::Code(code) => return ExitCode::from(code),
+        End::TimedOut => return ExitCode::from(TIMED_OUT),
         End::BySignal(signal) => signal,
     };
     if sys::signal::set_default(signal).is_ok() {
@@ -444,29 +756,121 @@ pub fn exit(end: End) -> ExitCode {
     ExitCode::from((128 + signal) as u8)
 }
 
-/// The launcher: start the chain, pass stop requests on, report the end.
-fn launch(plan: &mut Plan, command: &[OsString]) -> io::Result<End> {
+/// The launcher: start the chain, pass stop requests on, keep the time limit,
+/// report the end.
+fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) -> io::Result<End> {
     let caught = sys::signal::catch(&sys::SUPERVISOR_SIGNALS)?;
     // Whatever started the launcher may hold those signals back. A held-back
     // signal never reaches its handler, and the launcher would wait for good.
     sys::signal::unblock(&sys::SUPERVISOR_SIGNALS)?;
     let launcher = sys::process_id();
-    let stage = match sys::fork()? {
+    // The cell's `init` says on this pipe, in one number of the kernel's
+    // clock, when the command starts.
+    let (clock_read, clock_write) = sys::pipe()?;
+    let stage = match sys::fork().map_err(said_fork)? {
+        sys::Fork::Child => stage(plan, command, launcher, clock_write),
         sys::Fork::Parent(stage) => stage,
-        sys::Fork::Child => stage(plan, command, launcher),
     };
-    let end = supervise(
+    // Only the chain holds the other end from now on: the pipe ends with it.
+    drop(clock_write);
+    if let Some(seconds) = plan.time_limit {
+        sys::signal::alarm_after(seconds);
+    }
+    // The first alarm, when a limit was asked for, is the limit running out.
+    let waiting = Cell::new(plan.time_limit.is_some());
+    let timed_out = Cell::new(false);
+    let watched = supervise(
         |signal| {
             let _ = sys::signal::send_to(stage, signal);
-            false
+            // After a request comes the grace period, at the end of which the
+            // request is made final, here as in the cell.
+            let graceful = signal != sys::SIGKILL;
+            if graceful {
+                sys::signal::alarm_after(GRACE_SECONDS);
+            }
+            graceful
         },
         || sys::ended(stage),
-    );
+        || {
+            if waiting.replace(false) {
+                timed_out.set(true);
+                true
+            } else {
+                false
+            }
+        },
+    )?;
+    // Whatever alarm is still pending has nothing left to end here.
+    sys::signal::alarm_after(0);
+    let ended = now();
+    let command_at = read_clock(clock_read);
     sys::signal::restore(&caught);
-    Ok(match end? {
-        sys::Exit::Signal(signal) => End::BySignal(signal),
-        sys::Exit::Code(code) => End::Code(code as u8),
-    })
+    let command_at = command_at?;
+    line.timed(began, command_at, ended);
+    if timed_out.get() {
+        line.ended_in("time-limit", None, None);
+        return Ok(End::TimedOut);
+    }
+    match watched.end {
+        sys::Exit::Signal(signal) => {
+            line.ended_in(
+                if watched.made_final {
+                    "killed"
+                } else if watched.asked {
+                    "stopped"
+                } else {
+                    "signal"
+                },
+                None,
+                Some(signal),
+            );
+            Ok(End::BySignal(signal))
+        }
+        sys::Exit::Code(code) => {
+            line.ended_in(
+                if watched.made_final {
+                    "killed"
+                } else if watched.asked {
+                    "stopped"
+                } else {
+                    "exit"
+                },
+                Some(code),
+                None,
+            );
+            Ok(End::Code(code as u8))
+        }
+    }
+}
+
+/// The moment the command started, as the cell's `init` wrote it. `None`
+/// when nothing came: the command never started, or the clock was not read.
+fn read_clock(clock: OwnedFd) -> io::Result<Option<u64>> {
+    let mut clock = std::fs::File::from(clock);
+    let mut bytes = [0u8; 8];
+    let mut held = 0;
+    loop {
+        let read = clock.read(&mut bytes[held..])?;
+        if read == 0 {
+            return Ok(None);
+        }
+        held += read;
+        if held == bytes.len() {
+            return Ok(Some(u64::from_le_bytes(bytes)));
+        }
+    }
+}
+
+/// What became of a wait.
+#[derive(Debug)]
+struct Watched {
+    /// How the child ended.
+    end: sys::Exit,
+    /// Whether a request to stop was passed on.
+    asked: bool,
+    /// Whether the request was made final: by a second one, or by the end of
+    /// the grace period.
+    made_final: bool,
 }
 
 /// Wait for the child and pass on what comes. A first request to stop is
@@ -477,35 +881,67 @@ fn launch(plan: &mut Plan, command: &[OsString]) -> io::Result<End> {
 /// `ended` looks at the child without waiting, and `forward` takes what is to
 /// be passed on and says whether a grace period runs from now on. Only the
 /// alarm that ends such a period counts: an alarm from anywhere else is no
-/// request to stop.
+/// request to stop, unless `limit_rang` says it is the limit running out.
+/// That is asked only when no grace period runs, so that a caller's request
+/// is never taken for the limit, and the limit never outlives a request.
 fn supervise(
     mut forward: impl FnMut(i32) -> bool,
     mut ended: impl FnMut() -> io::Result<Option<sys::Exit>>,
-) -> io::Result<sys::Exit> {
+    mut limit_rang: impl FnMut() -> bool,
+) -> io::Result<Watched> {
     let mut asked = false;
+    let mut made_final = false;
     let mut armed = false;
     loop {
         sys::signal::wait()?;
         let received = sys::signal::take_all();
-        let expired = armed && received & sys::signal::bit(sys::SIGALRM) != 0;
-        let request = sys::STOP_SIGNALS
+        let alarm = received & sys::signal::bit(sys::SIGALRM) != 0;
+        let expired = armed && alarm;
+        let mut request = sys::STOP_SIGNALS
             .iter()
             .find(|signal| received & sys::signal::bit(**signal) != 0)
             .copied();
+        // A request to stop from rSandBox itself: the limit ran out.
+        if request.is_none() && !armed && alarm && limit_rang() {
+            request = Some(sys::SIGTERM);
+        }
         let final_request = expired || (request.is_some() && asked);
         if let Some(signal) = request.map_or(expired.then_some(sys::SIGKILL), Some) {
             // The grace period is over, or nothing waits for one any more.
             armed = forward(if final_request { sys::SIGKILL } else { signal });
+            made_final |= final_request;
             asked = true;
         }
         if let Some(end) = ended()? {
-            return Ok(end);
+            return Ok(Watched {
+                end,
+                asked,
+                made_final,
+            });
         }
     }
 }
 
+/// Why a process could not be started, when a limit is the reason: said in a
+/// sentence, as the kernel's own word is not.
+fn said_fork(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(sys::EAGAIN) {
+        io::Error::other(format!(
+            "{error}. The kernel lets this user run no more processes at once, and a cell \
+             needs four: start fewer cells at once, or have an administrator raise the limit. \
+             rsandbox doctor says which limit binds"
+        ))
+    } else if error.raw_os_error() == Some(sys::ENOMEM) {
+        io::Error::other(format!("{error}. The machine is out of memory"))
+    } else {
+        error
+    }
+}
+
 /// Forked from the launcher: build the root, then look after the cell's `init`.
-fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process) -> ! {
+/// `clock` is the launcher's other end of the pipe the `init` writes the
+/// command's start on.
+fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, clock: OwnedFd) -> ! {
     // First thing: on the launcher's pipe, this process would drain the bytes
     // that wake the launcher, and the launcher those that wake this process.
     if let Err(error) = sys::signal::renew() {
@@ -523,9 +959,12 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process) -> ! {
         Err(error) => fail(BUILD_FAILED, &format!("cannot start the cell: {error}")),
     };
     let init = match sys::fork() {
-        Ok(sys::Fork::Child) => init(plan, command, alive_read, alive_write, report_write),
+        Ok(sys::Fork::Child) => init(plan, command, alive_read, alive_write, report_write, clock),
         Ok(sys::Fork::Parent(init)) => init,
-        Err(error) => fail(BUILD_FAILED, &format!("cannot start the cell: {error}")),
+        Err(error) => fail(
+            BUILD_FAILED,
+            &format!("cannot start the cell: {}", said_fork(error)),
+        ),
     };
     // Only `init` may report, so its pipe ends with it. The other pipe is held
     // open right here for as long as this process lives: that is what tells
@@ -539,8 +978,10 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process) -> ! {
             false
         },
         || sys::ended(init),
+        // No limit is kept here: the launcher keeps it.
+        || false,
     ) {
-        Ok(end) => end,
+        Ok(watched) => watched.end,
         Err(error) => fail(BUILD_FAILED, &format!("cannot wait for the cell: {error}")),
     };
     drop(alive_write);
@@ -572,6 +1013,7 @@ fn init(
     alive: OwnedFd,
     alive_write: OwnedFd,
     report: OwnedFd,
+    clock: OwnedFd,
 ) -> ! {
     if let Err(error) = sys::signal::renew() {
         fail(BUILD_FAILED, &format!("cannot start the cell: {error}"));
@@ -583,10 +1025,18 @@ fn init(
         fail(BUILD_FAILED, &format!("cannot start the cell: {error}"));
     }
     drop(alive);
+    // The command starts now, as the launcher measures the building by it.
+    // Said before the fork, and the descriptor closed with it: the command
+    // inherits nothing of it.
+    let started = now();
+    let _ = std::fs::File::from(clock).write_all(&started.to_le_bytes());
     let payload = match sys::fork() {
         Ok(sys::Fork::Child) => payload(plan, command),
         Ok(sys::Fork::Parent(payload)) => payload,
-        Err(error) => fail(BUILD_FAILED, &format!("cannot start the command: {error}")),
+        Err(error) => fail(
+            BUILD_FAILED,
+            &format!("cannot start the command: {}", said_fork(error)),
+        ),
     };
     let mut report = std::fs::File::from(report);
     let stop = Cell::new(None::<i32>);
@@ -615,8 +1065,10 @@ fn init(
                 }
             }
         },
+        // No limit is kept here: the launcher keeps it.
+        || false,
     ) {
-        Ok(end) => end,
+        Ok(watched) => watched.end,
         Err(error) => fail(
             BUILD_FAILED,
             &format!("cannot wait for the command: {error}"),
@@ -633,13 +1085,18 @@ fn prepare(plan: &Plan, alive: &OwnedFd) -> io::Result<()> {
     if sys::process_id() != 1 {
         return Err(io::Error::other("the cell got no PID namespace of its own"));
     }
-    step("mounting /proc", mount_procfs())?;
+    step(Point::MountProc, "mounting /proc", mount_procfs)?;
     // Only now: the kernel lets a process without privileges mount a procfs
     // only where a whole one is in view, and the host's was that one.
-    step("letting go of the host's root", sys::unmount(c"/.host"))?;
     step(
+        Point::LetGoOfHostRoot,
+        "letting go of the host's root",
+        || sys::unmount(c"/.host"),
+    )?;
+    step(
+        Point::RemoveHostRoot,
         "removing the place of the host's root",
-        std::fs::remove_dir(OLD_ROOT),
+        || std::fs::remove_dir(OLD_ROOT),
     )?;
     sys::die_on_parent_death()?;
     // The parent-death signal cannot cover the moment before it was asked
@@ -650,11 +1107,19 @@ fn prepare(plan: &Plan, alive: &OwnedFd) -> io::Result<()> {
             "the launcher ended before the cell started",
         ));
     }
-    step("starting the cell's own session", sys::start_own_session())?;
+    step(
+        Point::OwnSession,
+        "starting the cell's own session",
+        sys::start_own_session,
+    )?;
     // Nothing in the cell may look at this process through `/proc`: neither
     // its files, nor its program, nor its memory. A process of the same user
     // could otherwise open its descriptors as files of its own.
-    step("hiding this process from the cell", sys::set_undumpable())?;
+    step(
+        Point::Hide,
+        "hiding this process from the cell",
+        sys::set_undumpable,
+    )?;
     lock(plan)
 }
 
@@ -743,20 +1208,24 @@ fn lock(plan: &Plan) -> io::Result<()> {
                  rsandbox doctor says what the kernel allows"
             );
         }
-        step("closing the Landlock lock", landlock(plan))?;
+        step(Point::Landlock, "closing the Landlock lock", || {
+            landlock(plan)
+        })?;
     }
     if !plan.unlocked.off(Lock::Seccomp) {
-        let network = match &plan.network {
-            None => sys::seccomp::Network::Own,
-            Some(network) => sys::seccomp::Network::Shared {
-                udp: network.udp,
-                listen: !network.listen.is_empty(),
-            },
-        };
-        let program = sys::seccomp::cell_program(network).ok_or_else(|| {
-            io::Error::other("rSandBox has no system-call table for this machine")
+        step(Point::Seccomp, "closing the seccomp lock", || {
+            let network = match &plan.network {
+                None => sys::seccomp::Network::Own,
+                Some(network) => sys::seccomp::Network::Shared {
+                    udp: network.udp,
+                    listen: !network.listen.is_empty(),
+                },
+            };
+            let program = sys::seccomp::cell_program(network).ok_or_else(|| {
+                io::Error::other("rSandBox has no system-call table for this machine")
+            })?;
+            sys::seccomp::install(&program)
         })?;
-        step("closing the seccomp lock", sys::seccomp::install(&program))?;
     }
     Ok(())
 }
@@ -870,7 +1339,9 @@ fn landlock(plan: &Plan) -> io::Result<()> {
 /// Forked from `init`: become the command. Never returns.
 fn payload(plan: &Plan, command: &[OsString]) -> ! {
     let (program, arguments) = (&command[0], &command[1..]);
-    if let Err(error) = std::env::set_current_dir(&plan.cwd) {
+    let directory =
+        test_point(Point::CommandDirectory).and_then(|()| std::env::set_current_dir(&plan.cwd));
+    if let Err(error) = directory {
         fail(
             BUILD_FAILED,
             &format!(
@@ -879,13 +1350,19 @@ fn payload(plan: &Plan, command: &[OsString]) -> ! {
             ),
         );
     }
-    let ready = limit_processes(plan)
+    let ready = test_point(Point::ProcessLimit)
+        .and_then(|()| limit_processes(plan))
+        .and_then(|()| test_point(Point::CloseInherited))
+        // Close everything but the standard streams: nothing of the launcher's
+        // crosses into the cell.
         .and_then(|()| close_inherited())
         // What a shell hands a program: every signal let through, and a pipe
         // that is broken ending the write instead of the program.
         // An ordinary program again, not one hidden from its own kind: a crash
         // dumps core, and what it starts may look at it.
+        .and_then(|()| test_point(Point::Dumpable))
         .and_then(|()| sys::set_dumpable())
+        .and_then(|()| test_point(Point::Signals))
         .and_then(|()| sys::signal::unblock_all())
         .and_then(|()| sys::signal::set_default(sys::SIGPIPE));
     if let Err(error) = ready {
@@ -893,6 +1370,9 @@ fn payload(plan: &Plan, command: &[OsString]) -> ! {
             BUILD_FAILED,
             &format!("cannot prepare the command: {error}"),
         );
+    }
+    if let Err(error) = test_point(Point::Find) {
+        fail(BUILD_FAILED, &error.to_string());
     }
     let program = match find(program, &plan.env) {
         Ok(program) => program,
@@ -1036,7 +1516,30 @@ fn enter_namespaces(network: bool) -> io::Result<()> {
     if refused.raw_os_error() == Some(sys::EPERM) {
         return Err(io::Error::other(said_namespaces(&refused)));
     }
+    if refused.raw_os_error() == Some(sys::ENOSPC) {
+        return Err(io::Error::other(said_quota(&refused)));
+    }
     Err(refused)
+}
+
+/// What to do when this user has as many namespaces at once as the kernel
+/// allows. It is read where it happens, in the kernel's own table.
+fn said_quota(error: &io::Error) -> String {
+    let limit = crate::platform::util::read_line("/proc/sys/user/max_user_namespaces")
+        .and_then(|line| line.parse::<u64>().ok());
+    let what_to_do = "start fewer cells at once, or have an administrator raise the limits under \
+                      /proc/sys/user; rsandbox doctor says which one binds";
+    match limit {
+        Some(limit) => format!(
+            "{error}. This user has as many namespaces at once as the kernel allows, and every \
+             cell is one of each kind: user.max_user_namespaces is {limit}, so about {limit} \
+             cells can be alive at once for this user. {what_to_do}"
+        ),
+        None => format!(
+            "{error}. This user has as many namespaces at once as the kernel allows, and every \
+             cell is one of each kind. {what_to_do}"
+        ),
+    }
 }
 
 /// Give the cell's root the launcher's own user and group, and nobody else.
@@ -1073,60 +1576,80 @@ fn die_with(parent: sys::Process) -> io::Result<()> {
 /// be dropped. They apply only to what the cell can see, which is the grants.
 fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
     let (uid, gid) = (sys::real_uid(), sys::real_gid());
-    enter_namespaces(plan.network.is_some())?;
-    step(
-        "mapping the launcher's user",
+    step(Point::Namespaces, "entering the namespaces", || {
+        enter_namespaces(plan.network.is_some())
+    })?;
+    step(Point::MapIds, "mapping the launcher's user", || {
         map_ids(uid, gid).map_err(|error| {
             if matches!(error.raw_os_error(), Some(sys::EPERM) | Some(sys::EACCES)) {
                 io::Error::other(said_namespaces(&error))
             } else {
                 error
             }
-        }),
+        })
+    })?;
+    step(
+        Point::LinkToLauncher,
+        "arming the link to the launcher",
+        || die_with(launcher),
     )?;
-    step("arming the link to the launcher", die_with(launcher))?;
     // From here on, every mount stays inside this namespace.
-    step("making mounts private", sys::make_mounts_private())?;
+    step(
+        Point::MountsPrivate,
+        "making mounts private",
+        sys::make_mounts_private,
+    )?;
     // From now on every path the cell is given is held, and nothing that
     // comes into its place makes any difference.
-    step("opening the grants", plan.pin())?;
+    step(Point::OpenGrants, "opening the grants", || plan.pin())?;
     // A network of the cell's own has a loopback, and it is down until told.
     if plan.network.is_none() {
-        step("bringing up the cell's loopback", sys::loopback_up())?;
+        step(
+            Point::Loopback,
+            "bringing up the cell's loopback",
+            sys::loopback_up,
+        )?;
     }
 
     let anchor = c(&plan.anchor)?;
-    step(
-        "creating the empty root",
+    step(Point::EmptyRoot, "creating the empty root", || {
         sys::mount(
             Some(c"tmpfs"),
             &anchor,
             Some(c"tmpfs"),
             sys::MS_NOSUID | sys::MS_NODEV,
             Some(c"mode=0755,size=16m"),
-        ),
-    )?;
+        )
+    })?;
     // The old root waits at OLD_ROOT until the cell's /proc is mounted; /proc
     // is an empty directory until then.
     let parked = inside(&plan.anchor, Path::new(OLD_ROOT));
     step(
+        Point::RoomForHostRoot,
         "making room for the host's root",
-        std::fs::create_dir(&parked),
+        || std::fs::create_dir(&parked),
     )?;
-    step(
-        "making room for /proc",
-        std::fs::create_dir(inside(&plan.anchor, Path::new(PROC))),
-    )?;
-    step("changing root", sys::pivot_root(&anchor, &c(&parked)?))?;
-    step("entering the cell", std::env::set_current_dir("/"))?;
+    step(Point::RoomForProc, "making room for /proc", || {
+        std::fs::create_dir(inside(&plan.anchor, Path::new(PROC)))
+    })?;
+    step(Point::ChangeRoot, "changing root", || {
+        sys::pivot_root(&anchor, &c(&parked)?)
+    })?;
+    if let Err(error) = std::env::set_current_dir("/") {
+        return Err(io::Error::other(format!("entering the cell: {error}")));
+    }
     // From within the cell: wherever a grant is attached, no path on the way
     // to it can lead out of it.
-    attach(plan)
+    step(Point::Attach, "attaching the grants", || attach(plan))
 }
 
-/// Name the step a failure happened in.
-fn step<T>(what: &str, result: io::Result<T>) -> io::Result<T> {
-    result.map_err(|error| io::Error::other(format!("{what}: {error}")))
+/// Make one step of a cell's construction. A test is asked first, so that it
+/// stops the cell before the step or holds it there, and the step's own
+/// failure says which step it was.
+fn step<T>(at: Point, what: &str, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    test_point(at)
+        .and_then(|()| make())
+        .map_err(|error| io::Error::other(format!("{what}: {error}")))
 }
 
 /// Fill the empty root with the grants. The host's root waits at `OLD_ROOT`
@@ -1564,6 +2087,8 @@ struct Plan {
     unlocked: Unlocks,
     /// The network of the host, shared; `None` for one of the cell's own.
     network: Option<Network>,
+    /// The longest the cell may live, in seconds.
+    time_limit: Option<u32>,
 }
 
 /// A grant whose host path is known.
@@ -1804,7 +2329,24 @@ impl Plan {
             max_processes: spec.max_processes,
             unlocked,
             network,
+            time_limit: spec.time_limit,
         })
+    }
+
+    /// The locks that were closed, by name. A kernel without Landlock closes
+    /// one fewer, and says so when the cell starts.
+    fn locks(&self) -> Vec<&'static str> {
+        let mut locks = Vec::with_capacity(3);
+        if !self.unlocked.off(Lock::Mounts) {
+            locks.push("mounts");
+        }
+        if !self.unlocked.off(Lock::Landlock) && sys::landlock::abi().is_some() {
+            locks.push("landlock");
+        }
+        if !self.unlocked.off(Lock::Seccomp) {
+            locks.push("seccomp");
+        }
+        locks
     }
 
     /// The grants and the tmpfs directories, in mount order: parents before
@@ -2231,6 +2773,29 @@ mod tests {
     }
 
     #[test]
+    fn the_limit_and_the_line_are_read() {
+        let (spec, _) = parse(&words(&["--time", "30", "--result", "3", "--", "true"])).unwrap();
+        assert_eq!(spec.time_limit, Some(30));
+        assert!(matches!(spec.notice, Some(Notice::Descriptor(3))));
+        let (spec, _) = parse(&words(&[
+            "--result=/var/tmp/cells.jsonl",
+            "--time=1",
+            "--",
+            "true",
+        ]))
+        .unwrap();
+        assert_eq!(spec.time_limit, Some(1));
+        assert!(matches!(
+            spec.notice,
+            Some(Notice::File(path)) if path == Path::new("/var/tmp/cells.jsonl")
+        ));
+        // Nothing asked for: no limit, no line.
+        let (spec, _) = parse(&words(&["--ro", "/usr", "--", "true"])).unwrap();
+        assert_eq!(spec.time_limit, None);
+        assert!(spec.notice.is_none());
+    }
+
+    #[test]
     fn mistakes_are_named() {
         for (args, complaint) in [
             (vec![], "no command given"),
@@ -2257,6 +2822,10 @@ mod tests {
             (vec!["--listen", "0"], "ports from 1 to 65535"),
             (vec!["--udp", "53"], "--udp takes no ports"),
             (vec!["--net="], "needs a value after ="),
+            (vec!["--time", "0", "--", "true"], "seconds from 1"),
+            (vec!["--time", "soon", "--", "true"], "seconds from 1"),
+            (vec!["--result", "1", "--", "true"], "from 2 up"),
+            (vec!["--result", "x.jsonl", "--", "true"], "absolute path"),
         ] {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let error = parse(&args).err().unwrap_or_default();
@@ -2386,6 +2955,7 @@ mod tests {
                 max_processes: 0,
                 unlocked: Unlocks::default(),
                 network: None,
+                time_limit: None,
             };
             for target in given {
                 if let Some(dir) = target.strip_prefix("tmp:") {

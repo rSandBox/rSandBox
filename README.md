@@ -13,10 +13,14 @@ Status: a working prototype, released on 17 December 2026 (version 0.1.1):
 a crate on crates.io, and one static binary for x86-64 Linux. `rsandbox run`
 builds and runs cells, with the host's network by grant; `rsandbox doctor`
 reports what a kernel allows.
+The source holds more than that release does (a limit on time, a line about
+each cell, and the capacity of a machine, all written up below);
+[CHANGELOG.md](CHANGELOG.md) says what is unreleased.
 Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's runners,
 both x86-64. The governance, identity and logging layers for agents are
 designed ([docs/agents.md](docs/agents.md)) and not built.
 [docs/roadmap.md](docs/roadmap.md) says what is next;
+[docs/scale.md](docs/scale.md) says how many cells a machine holds;
 [CHANGELOG.md](CHANGELOG.md) says what each release holds.
 
 ## Why
@@ -96,15 +100,24 @@ channel: `git clone https://github.com/rsh1k/rSandBox`, then
 
 ```console
 $ rsandbox doctor            # what this kernel allows
+$ mkdir -p work && cd work
 $ rsandbox run \
     --ro /usr --ro /etc --ro /bin \
     --tmpfs /tmp --rw "$PWD=/work" --cwd /work \
     --env PATH=/usr/bin:/bin --env HOME=/tmp \
-    -- make
+    -- sh -c 'echo "I am $(id -un), in $(pwd), and my home is empty:"; ls -A "$HOME"; \
+              test -e /home -o -e /root && echo "the host is here" || echo "nothing of the host is here"'
+I am alice, in /work, and my home is empty:
+nothing of the host is here
 ```
 
 `rsandbox run` takes the grants, then `--`, then the command. It ends when the
-command ends and returns the command's exit code.
+command ends and returns the command's exit code. This cell holds four
+grants and one tmpfs: `/usr`, `/etc` and `/bin` to read, the directory rSandBox
+was started in as `/work` to write, and an empty `/tmp`. The command runs as
+the same user on the same kernel, and finds nothing else: no home directory
+of the host, no other file, no other process. What it writes to `/work` is
+still there when the cell has ended; everything else it made is gone.
 
 The host's network is a grant too. This cell fetches one page, and could
 reach nothing but port 443:
@@ -139,6 +152,49 @@ paths under it, as Docker does by default, has to be started with
 `--security-opt systempaths=unconfined`, or the kernel lets no cell have a
 `/proc` of its own. `rsandbox doctor` says so too.
 
+## A limit on time, and a line about the cell
+
+An agent harness that calls rSandBox thousands of times an hour needs two
+things of every call: that it ends, and that it is told what happened.
+
+**`--time SECONDS`** is the longest the cell may live. At the end of it the
+command is asked to stop, and made to after ten seconds; the exit is then
+`124`, as it is for `timeout`:
+
+```console
+$ rsandbox run --ro /usr --ro /etc --ro /bin --tmpfs /tmp --env PATH=/usr/bin:/bin \
+    --time 1 -- sleep 30
+$ echo "exit $?"
+exit 124
+```
+
+**`--result FD`** or **`--result FILE`** asks for one line of JSON about the
+cell when it ends: how it ended, how long the building and the command took,
+and the grants as they were enforced. A descriptor from 2 up gets the line in
+one write; a file is appended to, one line per cell, which makes a ledger of
+everything that ran. Nothing of it goes to the command's own output, and a
+cell that could not be built has a line too, with the sentence that says why.
+
+```console
+$ rsandbox run --ro /usr --ro /etc --ro /bin --tmpfs /tmp --env PATH=/usr/bin:/bin \
+    --time 1 --result 3 -- sleep 30 3>&1 >/dev/null \
+    | python3 -c 'import json, sys; line = json.loads(sys.stdin.readline()); print(line["ended"], line["time_limit"], line["total_ms"])'
+time-limit 1 1002
+```
+
+Here descriptor 3 was given, and the shell's `3>&1` carries it into the pipe.
+The line has these fields:
+
+| Field | Meaning |
+|---|---|
+| `ended` | `exit`, `signal`, `stopped` (a request from the caller), `killed`, `time-limit`, or `failed` (the cell could not be built) |
+| `code`, `signal` | the command's exit code, or the signal that ended it |
+| `error` | the sentence, when the cell could not be built |
+| `time_limit` | the limit in seconds, where one was given |
+| `build_ms`, `command_ms`, `total_ms` | how long the cell took to build, the command took, and the whole call took |
+| `grants` | every path as enforced: where it is on the host, where it is in the cell, and whether it may be written |
+| `tmpfs`, `max_processes`, `devices`, `network`, `locks`, `landlock_abi` | the rest of the cell as it was built |
+
 ## What a cell is
 
 * **An empty root with grants in it.** The command sees its grants, a `/proc`
@@ -156,7 +212,10 @@ paths under it, as Docker does by default, has to be started with
 * **Found by its own PATH.** A program is looked up in the cell's PATH, never in
   the launcher's.
 * **Ended by ending.** It ends when its command ends and when its launcher
-  ends, taking everything the command started with it.
+  ends, taking everything the command started with it. With `--time` it ends
+  when the limit runs out.
+* **Reported.** Where `--result` asked for it, one line of JSON says how it
+  ended and what it held.
 
 ## Grants
 
@@ -172,6 +231,8 @@ paths under it, as Docker does by default, has to be started with
 | `--net [PORTS]` | TCP connections to the host's network: any port, or only those named, as `80,443,8000-8999` |
 | `--listen PORTS` | TCP ports the cell may listen on, in the host's network |
 | `--udp` | UDP datagrams, to and from any port; what resolving a name needs |
+| `--time SECONDS` | the longest the cell may live; the exit is `124` when the limit ended it |
+| `--result FD`, `--result FILE` | one line of JSON about the cell when it ends, on a descriptor from 2 up or appended to a file |
 
 Rules, so that a grant means one thing:
 
@@ -258,7 +319,8 @@ The cell has no address of its own; its traffic is the host's.
 
 A request to stop the launcher (`TERM`, `INT`, `HUP`, `QUIT`) reaches the
 command first. A second request, or ten seconds without an answer, ends the
-command for good. Killing the launcher ends the cell at once.
+command for good. Killing the launcher ends the cell at once. The time limit
+(`--time`) does what a request does, and only ever once.
 
 ### Exit codes
 
@@ -268,11 +330,48 @@ command for good. Killing the launcher ends the cell at once.
 | `125` | the cell could not be built; the reason is on stderr |
 | `127` | the command could not start; the reason is on stderr |
 | `128 + n` | the command was killed by signal `n`; the launcher dies by the same signal |
+| `124` | the time limit ended the cell |
 | `2` | a mistake in the options; the usage is on stderr |
 
 A cell that cannot be built says why in a sentence, for example `'/usr' is
 granted and also made a tmpfs: one of the two`, or `there is no '/usr/nothing'
-on the host, and it cannot be made inside a read-only grant`.
+on the host, and it cannot be made inside a read-only grant`. When a limit of
+the machine is the reason, the sentence names the limit and says that
+`rsandbox doctor` says which one binds.
+
+## How many cells a machine holds
+
+A cell costs four processes and one namespace of each kind, and the kernel
+publishes a limit for each. `rsandbox doctor` reads them and does the
+arithmetic:
+
+```console
+$ rsandbox doctor | tail -17
+CAPACITY: cells at once for this user, from the limits the kernel publishes
+LIMIT                               VALUE       PER CELL        CELLS
+cgroup pids.max                      9518        4 tasks         2379
+RLIMIT_NPROC                        31727        4 tasks         7931
+kernel.threads-max                  63455        4 tasks        15863
+user.max_user_namespaces            31727    1 namespace        31727
+user.max_mnt_namespaces             31727    1 namespace        31727
+user.max_pid_namespaces             31727    1 namespace        31727
+user.max_ipc_namespaces             31727    1 namespace        31727
+user.max_uts_namespaces             31727    1 namespace        31727
+user.max_cgroup_namespaces          31727    1 namespace        31727
+user.max_time_namespaces            31727    1 namespace        31727
+user.max_net_namespaces             31727    1 namespace        31727
+kernel.pid_max                    4194304        4 tasks      1048576
+
+The limit that binds: cgroup pids.max, about 2379 cells at once.
+Memory the kernel can give: 7405 MiB. No ceiling is computed from it: what a cell costs depends on its command.
+```
+
+That is one machine, a 7.9 GB virtual machine: about 2,400 cells at once by
+its limits. A million agents do not need a million cells at once, because
+they think between tool calls: at one call every 30 seconds, two seconds
+each, a million agents keep about 67,000 cells alive across the fleet.
+[docs/scale.md](docs/scale.md) has the arithmetic, what building many cells
+at once costs, and what one cell costs in memory.
 
 ## For agents
 
@@ -280,10 +379,14 @@ A cell's command line is a complete statement of what the command can touch.
 That makes it three things at once: the policy, the blast radius, and the
 record of what was allowed. rSandBox is built to be called by an agent
 harness, thousands of times an hour: no prompts, no terminal needed, about
-three milliseconds, an exit code and one sentence to act on. A cell with no
+three milliseconds, an exit code, one line about the cell where asked for
+(`--result`), and one sentence to act on. Every call ends: with its command,
+with its launcher, or with `--time`. A cell with no
 network grant cannot let anything out and cannot be talked to; with `--net
 PORTS` its reach is that list of ports, held by the kernel whatever the
-command does.
+command does. [docs/scale.md](docs/scale.md) says how many calls a machine
+takes at once, and how a scheduler should read the answer from
+`rsandbox doctor`.
 
 [docs/agents.md](docs/agents.md) sets out the governance, security and logging
 design on top of that: grants as authority, a cell record for a ledger,
@@ -336,7 +439,13 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 * **Two kernels have run the tests:** 6.18 in WSL2, and 7.0 on GitHub's
   runners (through continuous integration); both x86-64, both in virtual
   machines. Other kernels and machines have been compiled for, not run.
-* **No limits yet** on processor time and memory, only on processes (`--pids`).
+* **The tests of the network by grant ran on one kernel.** In 0.1.0 and
+  0.1.1 they returned without running, on both, because a gate that asks
+  whether the kernel has what it takes always answered no. The gate is fixed,
+  they ran on 6.18, and they run on 7.0 with the next push
+  ([docs/roadmap.md](docs/roadmap.md) says what happened).
+* **No limits yet** on processor time and memory, only on processes (`--pids`)
+  and on wall-clock time (`--time`).
 
 ## Contributing
 
@@ -358,14 +467,16 @@ packaging.
 ```
 crates/rsandbox        the launcher: cells, doctor, checks      no unsafe
 crates/rsandbox-sys    one raw Linux call per function           the only unsafe
+fuzz/                  the readers of the program, fuzzed         no unsafe
 tools/syscalls.py      generates the tables from kernel headers
 tools/release.sh       builds, tests on the binary, and packs a release
 tools/licences.py      writes the notices of third-party code
-docs/                  architecture, agents, roadmap, research, NIST, Rust
+tools/unsafe-count.py  counts the `unsafe` blocks and holds the count
+docs/                  architecture, agents, roadmap, research, NIST, Rust, scale
 CHANGELOG.md           what each release holds
 ```
 
-About 8,900 lines of hand-written Rust, 2,000 of them the test-suite, a
+About 11,200 lines of hand-written Rust, 2,500 of them the test-suite, a
 540-line generator, and one generated table of 1,400 lines. Three direct
 dependencies: `libc`, `serde` and `serde_json`. The static binary each
 release ships is about 0.9 MB. [NOTICE](NOTICE) covers licences.

@@ -24,6 +24,7 @@ pub fn report() -> Report {
         version: env!("CARGO_PKG_VERSION").to_string(),
         system,
         probes: probes(),
+        capacity: crate::capacity::read(),
     }
 }
 

@@ -9,3 +9,8 @@ __pycache__/
 *.swp
 .DS_Store
 Thumbs.db
+
+# The fuzz crate is a workspace of its own
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
