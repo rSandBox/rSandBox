@@ -9,12 +9,14 @@ Licence: AGPL-3.0-or-later.
 **rSandBox is for Linux. It has no features for Windows or macOS.** It has no
 graphical interface either: a command line, and a JSON report.
 
-Status: a working prototype (17 December 2026). `rsandbox run` builds and runs
-cells, with the host's network by grant; `rsandbox doctor` reports what a kernel
-allows. Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's
-runners, both x86-64. The governance, identity and logging layers for agents
-are designed ([docs/agents.md](docs/agents.md)) and not built.
-[docs/roadmap.md](docs/roadmap.md) says what is next.
+Status: a working prototype, released on 17 December 2026 as version 0.1.0:
+one static binary for x86-64 Linux. `rsandbox run` builds and runs cells, with
+the host's network by grant; `rsandbox doctor` reports what a kernel allows.
+Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's runners,
+both x86-64. The governance, identity and logging layers for agents are
+designed ([docs/agents.md](docs/agents.md)) and not built.
+[docs/roadmap.md](docs/roadmap.md) says what is next;
+[CHANGELOG.md](CHANGELOG.md) says what each release holds.
 
 ## Why
 
@@ -47,12 +49,40 @@ Python starting and importing `json`, `http` and `ssl` 26.9 → 30.1 ms
 [docs/architecture.md](docs/architecture.md) has
 the method.
 
+## Getting it
+
+Each release is one static binary for x86-64 Linux, built from the tag by
+the release workflow. The tarball holds the binary with the README, the
+licence, NOTICE, and the notices of the third-party code in the binary.
+
+```console
+$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v0.1.0/rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz
+$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v0.1.0/SHA256SUMS
+$ sha256sum -c SHA256SUMS
+rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz: OK
+$ tar -xzf rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz
+$ mkdir -p ~/.local/bin
+$ install -m 755 rsandbox-0.1.0-x86_64-unknown-linux-musl/rsandbox ~/.local/bin/rsandbox
+$ rsandbox --version
+rsandbox 0.1.0
+```
+
+GitHub attests that the tarball was built from the tag by this repository's
+workflow; anyone can check that with
+`gh attestation verify rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox`.
+
+The examples below call `rsandbox` from the PATH. Where yours is elsewhere,
+write its path in its place.
+
+To build from the source instead, nothing is needed but Rust on the stable
+channel: `git clone https://github.com/rsh1k/rSandBox`, then
+`cargo build --release`; the binary is `target/release/rsandbox`.
+
 ## Quick start
 
 ```console
-$ cargo build --release
-$ target/release/rsandbox doctor            # what this kernel allows
-$ target/release/rsandbox run \
+$ rsandbox doctor            # what this kernel allows
+$ rsandbox run \
     --ro /usr --ro /etc --ro /bin \
     --tmpfs /tmp --rw "$PWD=/work" --cwd /work \
     --env PATH=/usr/bin:/bin --env HOME=/tmp \
@@ -66,12 +96,18 @@ The host's network is a grant too. This cell fetches one page, and could
 reach nothing but port 443:
 
 ```console
-$ target/release/rsandbox run --ro /usr --ro /etc --ro /bin \
+$ rsandbox run --ro /usr --ro /etc --ro /bin --ro /etc/resolv.conf \
     --tmpfs /tmp --env PATH=/usr/bin:/bin --env HOME=/tmp --net 443 --udp \
     -- curl --silent --show-error https://example.com -o /dev/null \
     && echo fetched
 fetched
 ```
+
+`--ro /etc/resolv.conf` is there because the name service is read from that
+file, and a grant of `/etc` does not reach outside `/etc`. Where the file is
+a link to one outside it, as it is under WSL, the cell has the link and not
+what it points to, and resolves no name (measured: `curl` said "Could not
+resolve host"). Where the file is not a link, the grant changes nothing.
 
 What it needs: Linux with unprivileged user namespaces, and nothing else. Root
 is not needed, and is not used: started by root, the cell's processes would be
@@ -83,7 +119,7 @@ abstract Unix sockets to a cell that shares the host's network.
 On Ubuntu 24.04 and later, a system setting lets
 only programs with an AppArmor profile create user namespaces;
 `rsandbox doctor` says when that is the problem, and
-[docs/architecture.md](docs/architecture.md#requirements) says what to do.
+[docs/architecture.md](docs/architecture.md#12-requirements) says what to do.
 Where rSandBox itself runs, `/proc` must be whole: a container that masks
 paths under it, as Docker does by default, has to be started with
 `--security-opt systempaths=unconfined`, or the kernel lets no cell have a
@@ -266,6 +302,10 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
   the kernel has no rule for UDP ports yet.
 * **No names over TCP alone.** A cell with `--net` and no `--udp` resolves no
   name. Add `--udp`, or use addresses.
+* **The resolver's file is a grant.** A cell resolves names through
+  `/etc/resolv.conf` as the host has it. Where that file is a link to one
+  outside `/etc` (under WSL it is), grant it by its name as well:
+  `--ro /etc/resolv.conf`. Without it no name resolves.
 * **Ports the system keeps are not given.** Below
   `net.ipv4.ip_unprivileged_port_start` (1024 on most systems) a cell cannot
   listen, as no process without privileges over the host's network can;
@@ -305,13 +345,16 @@ packaging.
 crates/rsandbox        the launcher: cells, doctor, checks      no unsafe
 crates/rsandbox-sys    one raw Linux call per function           the only unsafe
 tools/syscalls.py      generates the tables from kernel headers
+tools/release.sh       builds, tests on the binary, and packs a release
+tools/licences.py      writes the notices of third-party code
 docs/                  architecture, agents, roadmap, research, NIST, Rust
+CHANGELOG.md           what each release holds
 ```
 
 About 8,900 lines of hand-written Rust, 2,000 of them the test-suite, a
 540-line generator, and one generated table of 1,400 lines. Three direct
-dependencies: `libc`, `serde` and `serde_json`. The release binary is 1.0 MB.
-[NOTICE](NOTICE) covers licences.
+dependencies: `libc`, `serde` and `serde_json`. The static binary each
+release ships is about 0.9 MB. [NOTICE](NOTICE) covers licences.
 
 ## History
 

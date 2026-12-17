@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
+
+# What a release is: a tag vX.Y.Z on a commit of main that CI has passed, and
+# a static binary built from that tag here, never on a developer's machine.
+# Pushing the tag runs this and publishes. Started by hand (Actions, "Run
+# workflow"), the same run builds, tests, packs and attests, and publishes
+# nothing: that is the rehearsal. See CONTRIBUTING.md, "Releases".
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# A tag names one commit: a second run of it replaces the first.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write     # the release
+  id-token: write     # the attestation
+  attestations: write # the attestation
+
+jobs:
+  binary:
+    name: Static x86-64 binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: The version of the sources
+        run: |
+          version=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c '
+          import json, sys
+          metadata = json.load(sys.stdin)
+          print(next(package["version"] for package in metadata["packages"] if package["name"] == "rsandbox"))
+          ')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_ENV"
+      # A tag is published from: it has to name the version it was given.
+      - name: The tag names the version of the sources
+        if: github.event_name == 'push'
+        run: test "$GITHUB_REF_NAME" = "v$version"
+      # Ubuntu 24.04 lets unprivileged processes create user namespaces only
+      # for programs with an AppArmor profile. Here the restriction is lifted
+      # for the tests, as in ci.yml.
+      - name: Let unprivileged processes create user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        shell: bash
+      - name: Build, test on the binary that is packed, and pack
+        run: bash tools/release.sh x86_64-unknown-linux-musl dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tarball
+          path: dist/
+          retention-days: 14
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/rsandbox-*.tar.gz
+      - name: The notes of the release
+        run: |
+          awk -v heading="## $version" '$0 == heading { on = 1; next } /^## / && on { exit } on' CHANGELOG.md > section.md
+          test -s section.md || { echo "CHANGELOG.md has no section '## $version'"; exit 1; }
+          {
+            cat section.md
+            echo
+            echo "---"
+            echo
+            echo "Built from \`$GITHUB_REF_NAME\` by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) with \`$(rustc --version)\` on kernel $(uname -r). The binary is the one the whole suite ran on, in that run."
+            echo
+            echo "SHA256SUMS"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > notes.md
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/rsandbox-*.tar.gz dist/SHA256SUMS \
+              --verify-tag --title "rSandBox $version" --notes-file notes.md

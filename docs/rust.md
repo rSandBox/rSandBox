@@ -128,12 +128,16 @@ The check is in continuous integration now, over the whole list.
 
 ## 6. Toolchain
 
-* Stable Rust, edition 2024, `rust-version = "1.85"`; built with 1.97.1.
+* Stable Rust, edition 2024, `rust-version = "1.85"`; built and measured with
+  1.97.1.
 * `rustfmt`, and `clippy` with `-D warnings`, in both profiles.
 * `cargo-deny` (`deny.toml`): licences compatible with AGPL-3.0-or-later only,
   no wildcard dependencies, no unknown sources.
-* Release profile defaults; the binary is 0.9 MB, dynamically linked against
-  the C library. A static musl build compiles and is not shipped yet.
+* Release profile defaults. Built against glibc the binary is 0.9 MB,
+  dynamically linked; what each release ships is the static musl binary, its
+  symbols stripped by `tools/release.sh`, about 0.9 MB as well. The release
+  workflow builds it with the stable of that day, which the release notes
+  name.
 
 ## 7. What is not done yet
 

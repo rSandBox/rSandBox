@@ -22,8 +22,11 @@ what the Linux kernel provides; it contains no code from it and modifies none of
 Rust dependencies keep their own licences, typically MIT, Apache-2.0, BSD,
 ISC or MPL-2.0, all of which are compatible with AGPL-3.0. A dependency may
 be added only if its licence is AGPL-3.0-compatible; this is enforced by the
-cargo-deny policy in the workspace. Their licence texts are reproduced in the
-documentation accompanying binary distributions.
+cargo-deny policy in the workspace. Their licence texts, and those of the
+standard library, the unwind library, the built-in routines of the Rust
+toolchain and of musl, are reproduced whole in THIRD-PARTY-NOTICES.txt and
+RUST-STANDARD-LIBRARY-NOTICES.html, which come beside the binary in every
+binary distribution (tools/licences.py writes them).
 
 
 3. Contribution terms

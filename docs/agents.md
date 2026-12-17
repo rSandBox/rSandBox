@@ -274,14 +274,14 @@ All opened on 2026-12-16.
   [SP 800-53 Rev. 5](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf)
   (AC-3, AC-4, AC-6, AU-2, AU-3, AU-9, AU-10);
   [SP 800-207 Zero Trust](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf);
-  [the concept paper on agent identity and authorization](https://csrc.nist.gov/pubs/other/2026/02/05/accelerating-the-adoption-of-software-and-ai-agent/ipd);
+  [the concept paper on agent identity and authorization](https://www.nccoe.nist.gov/sites/default/files/2026-02/accelerating-the-adoption-of-software-and-ai-agent-identity-and-authorization-concept-paper.pdf);
   [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final), [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final).
   NIST's agent standards effort is now the "SI Agent Standards Initiative".
 * IETF: [RFC 9396 Rich Authorization Requests](https://www.rfc-editor.org/rfc/rfc9396.html);
   [RFC 9162 Certificate Transparency](https://datatracker.ietf.org/doc/html/rfc9162);
   [W3C Trace Context](https://www.w3.org/TR/trace-context/);
   [CloudEvents 1.0.2](https://raw.githubusercontent.com/cloudevents/spec/v1.0.2/cloudevents/spec.md).
-* Logging formats: [OCSF categories](https://schema.ocsf.org/categories) and
+* Logging formats: [OCSF categories](https://schema.ocsf.io/categories) and
   its `ai_operation` profile; [OpenTelemetry GenAI conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/);
   [SP 800-188 de-identification](https://csrc.nist.gov/pubs/sp/800/188/final).
 * Linux: the kernel's [audit code](https://raw.githubusercontent.com/torvalds/linux/master/kernel/audit.c)

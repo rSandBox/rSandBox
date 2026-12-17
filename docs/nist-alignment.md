@@ -56,7 +56,7 @@ Status "built" means implemented and covered by the test-suite
 | The record holds digests, not content | **MEASURE 2.10**: privacy risk is examined and documented; [SP 800-188](https://csrc.nist.gov/pubs/sp/800/188/final), de-identification as removing the association between data and subject; the [Privacy Framework](https://www.nist.gov/privacy-framework) | | as above |
 | A person owns what has residue | AI 600-1 **MS-4.2-004**: "Monitor and document instances where human operators or other systems override the GAI's decisions"; **MANAGE 1.3**: responses to high-priority risks are developed, planned and documented | | [agents.md §6](agents.md#6-policy) |
 | Reversibility is known before the command runs | **MANAGE 2.3**: procedures to respond to and recover from a previously unknown risk; **GOVERN 1.7**: processes for decommissioning and phasing out safely | | [agents.md §4](agents.md#4-reversibility-read-from-the-grants) |
-| A signed delegation says who asked for a cell | The NCCoE [concept paper](https://csrc.nist.gov/pubs/other/2026/02/05/accelerating-the-adoption-of-software-and-ai-agent-identity/ipd) on agent identity and authorization: identification, authorization, auditing, non-repudiation | | [agents.md §7](agents.md#7-identity-and-delegation) |
+| A signed delegation says who asked for a cell | The NCCoE [concept paper](https://www.nccoe.nist.gov/sites/default/files/2026-02/accelerating-the-adoption-of-software-and-ai-agent-identity-and-authorization-concept-paper.pdf) on agent identity and authorization: identification, authentication, authorization, auditing and non-repudiation | | [agents.md §7](agents.md#7-identity-and-delegation) |
 | The host is re-examined before a run, and cells are watched | **SI-4** SYSTEM MONITORING; **MANAGE 4.1**: post-deployment monitoring, with "appeal and override, decommissioning, incident response, recovery, and change management"; AI 600-1 MG-2.2-007, MG-4.3-002 | | [agents.md §8](agents.md#8-built-in-agents) |
 | The record's hashes and signatures | [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final) (SHA-256); [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final) (EdDSA); [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) (ML-DSA) and [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) (SLH-DSA), both of 2024-08-13, for signatures that must outlast a quantum computer | | as above |
 | Development with generative models in view | [SP 800-218A](https://csrc.nist.gov/pubs/sp/800/218/a/final), the SSDF community profile for generative AI | | [rust.md](rust.md) |
@@ -125,7 +125,7 @@ NCCoE concept paper on agent identity and authorization.
   [SI Agent Standards Initiative](https://www.nist.gov/news-events/news/2026/02/announcing-ai-agent-standards-initiative-interoperable-and-secure);
   [CAISSI](https://www.nist.gov/caisi);
   [the RFI on securing agent systems](https://www.nist.gov/news-events/news/2026/01/caisi-issues-request-information-about-securing-ai-agent-systems);
-  [the concept paper](https://csrc.nist.gov/pubs/other/2026/02/05/accelerating-the-adoption-of-software-and-ai-agent-identity/ipd).
+  [the concept paper](https://www.nccoe.nist.gov/sites/default/files/2026-02/accelerating-the-adoption-of-software-and-ai-agent-identity-and-authorization-concept-paper.pdf).
 * [SP 800-53 Rev. 5](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf);
   [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf);
   [SP 800-190](https://csrc.nist.gov/pubs/sp/800/190/final);

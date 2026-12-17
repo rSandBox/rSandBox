@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Python bytecode, if a tool is imported rather than run
+__pycache__/
+
 # Editor / OS noise
 *.swp
 .DS_Store

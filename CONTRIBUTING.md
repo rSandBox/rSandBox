@@ -9,7 +9,8 @@ here cares about.
 ## Setup
 
 You need Linux, Rust on the stable channel (see `rust-toolchain.toml`), and
-Python 3 if you want to regenerate the table of system calls. The cell tests
+Python 3 if you want to regenerate the table of system calls or pack a
+release. The cell tests
 need a kernel that lets an ordinary user create a user namespace; where the
 host does not, they say so and skip, and `rsandbox doctor` says why. The tests
 of the network by grant need Landlock ABI version 6 as well, and say why they
@@ -170,6 +171,39 @@ Open an issue with the template: the command line you ran, `rsandbox doctor`
 output, `uname -a`, what happened and what you expected. If a cell let a
 command do what its grants did not allow, that is a security issue and belongs
 in [SECURITY.md](SECURITY.md), not in a public issue.
+
+## Releases
+
+A release is a tag on a commit of `main` that CI has passed, and a binary
+built from that tag by the release workflow
+([`.github/workflows/release.yml`](.github/workflows/release.yml)), never on
+a developer's machine.
+
+1. Set the version in `Cargo.toml`: one line, which both crates take, and
+   `rsandbox --version` prints. Write the section of [CHANGELOG.md](CHANGELOG.md)
+   under the heading `## X.Y.Z`. The workflow takes the release notes from
+   under that heading, and refuses a tag that names another version.
+2. Tag the commit and push the tag:
+
+   ```console
+   $ git tag -a vX.Y.Z -m "rSandBox X.Y.Z"
+   $ git push origin vX.Y.Z
+   ```
+
+   The workflow builds the static x86-64 binary against musl, runs the whole
+   suite on the file it packs, packs it with the README, the licence and the
+   notices of third-party code (`tools/release.sh`, `tools/licences.py`),
+   attests it, and publishes it.
+3. Check the release page: the tarball and `SHA256SUMS` are there, the notes
+   read right, and the attestation verifies:
+
+   ```console
+   $ gh attestation verify rsandbox-X.Y.Z-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox
+   ```
+
+To rehearse without publishing, start the workflow by hand on `main`
+(Actions, "Run workflow"). The same run does everything but the last step,
+and leaves the tarball as an artifact of the run.
 
 ## Licence
 

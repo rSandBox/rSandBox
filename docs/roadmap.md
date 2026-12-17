@@ -4,8 +4,9 @@ rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
 Status on 17 December 2026: phase 0 is done, and so is the first part of
-phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0.
-Nothing else is built. Each phase says what would show that it is finished.
+phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0,
+and released as version 0.1.0. Nothing else is built. Each phase says what
+would show that it is finished.
 
 ## Phase 0: the cell (done)
 
@@ -130,19 +131,22 @@ their records say so.
 
 ## Phase 7: reach
 
-* Packages for the distributions, a static musl binary, and an AppArmor profile
-  for the systems that want one before they let a program create a user
-  namespace.
+* A static binary for x86-64 is what each release is
+  ([changelog](../CHANGELOG.md)). To do: packages for the distributions,
+  binaries for other machines, and an AppArmor profile for the systems that
+  want one before they let a program create a user namespace.
 * The kernel tables that Rust publishes no target for (MIPS, m68k, 32-bit
   RISC-V and SPARC, CSKY, Hexagon, big-endian ARM, AArch64 ILP32) compiled
   with `-Z build-std` in continuous integration, if that proves possible.
 * The suite run on other machines than x86-64, in emulation or on hardware.
 
-## Phase 8: a first release
+## Phase 8: releases
 
-When phases 1 to 3 are done, and the suite has run on machines that are not
-virtual: version 0.2. Until then everything here is a prototype, and the
-documents say so.
+Version 0.1.0 was released on 17 December 2026: a working prototype, one
+static binary for x86-64 Linux, built from the tag by the release workflow
+([changelog](../CHANGELOG.md)). Version 0.2 comes when phases 1 to 3 are
+done, and the suite has run on machines that are not virtual. Until then
+everything here is a prototype, and the documents say so.
 
 ## Not planned
 

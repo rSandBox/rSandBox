@@ -21,3 +21,10 @@ to notice one before breaking it.
 What a cell is allowed to do, and what a grant means. A change to either needs
 a test that takes each lock off in turn, a measurement if it could cost time,
 and the sentence in the documents that described the old behaviour.
+
+## Releases
+
+A maintainer cuts a release as [CONTRIBUTING.md](CONTRIBUTING.md#releases)
+says: from a commit of `main` that CI has passed, by pushing a tag. The
+binary is built from the tag by the release workflow, never by hand, and the
+notes of a release say what is not there.

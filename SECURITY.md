@@ -79,5 +79,18 @@ surprising:
 
 ## Supported versions
 
-Pre-1.0. Only the latest commit on `main` gets fixes; there are no releases
-yet. Fixes land on `main` and are announced in the advisory.
+There is one line of development: `main`. A fix is committed to `main` first
+and is in the next release cut from it. Nothing is backported to an older
+release, and there are no branches per release.
+
+| Version | A fix reaches it |
+|---|---|
+| `main` | when it is committed |
+| the latest release (now 0.1.0) | with the next release |
+
+Until that is cut, a fix is had by building `main`:
+
+```console
+$ git clone https://github.com/rsh1k/rSandBox
+$ cd rSandBox && cargo build --release
+```

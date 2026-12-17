@@ -551,9 +551,15 @@ source.
 17. **A procfs cannot hide `net` alone.** Measured on 6.18: `hide` is no
     option of procfs, and `subset=pid`, which takes `/proc/net` away, leaves
     six entries in the whole of `/proc`.
-18. **glibc's resolver needs its socket for datagrams, and needs no netlink
-    socket.** Measured in a cell: with TCP alone no name resolves, and with
-    `--udp` names resolve and pages fetch, with and without a netlink socket.
+18. **glibc's resolver needs its socket for datagrams, its file, and no
+    netlink socket.** Measured in a cell: with TCP alone no name resolves,
+    and with `--udp` names resolve and pages fetch, with and without a
+    netlink socket. The file it reads is a grant like any other: under WSL,
+    `/etc/resolv.conf` is a link to `/mnt/wsl/resolv.conf`, and a cell
+    granted `/etc` alone has the link and not what it points to, so no name
+    resolves (`curl`: "Could not resolve host"). With `--ro /etc/resolv.conf`
+    added it does: a grant's source is canonicalised, so the file is mounted
+    where the link points, and the link resolves.
 
 ## 12. Requirements
 
