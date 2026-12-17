@@ -205,6 +205,18 @@ To rehearse without publishing, start the workflow by hand on `main`
 (Actions, "Run workflow"). The same run does everything but the last step,
 and leaves the tarball as an artifact of the run.
 
+Both workflows name each action by the commit its version was at when it was
+written, never by a tag, which can be moved to other code. To update one,
+change the commit and the version beside it together, and let CI and a
+rehearsal say it works.
+
+Two runs of the workflow, on two runners and from one commit (the rehearsal
+and the release of 0.1.0), built byte-identical tarballs. The workflow fixes
+what it can: the stripping, and a tarball with no time, owner or order of the
+machine. The compiler is the stable of the day, which the release notes name;
+the same commit, built while the same stable is current, gives the same
+bytes.
+
 ## Licence
 
 rSandBox is AGPL-3.0-or-later. By contributing you agree that your

@@ -135,9 +135,10 @@ The check is in continuous integration now, over the whole list.
   no wildcard dependencies, no unknown sources.
 * Release profile defaults. Built against glibc the binary is 0.9 MB,
   dynamically linked; what each release ships is the static musl binary, its
-  symbols stripped by `tools/release.sh`, about 0.9 MB as well. The release
+  symbols stripped by `tools/release.sh`, 869,192 bytes. The release
   workflow builds it with the stable of that day, which the release notes
-  name.
+  name: 0.1.0 with 1.100.1. Two runs of the workflow, on two runners and
+  from the commit of 0.1.0, built byte-identical tarballs.
 
 ## 7. What is not done yet
 

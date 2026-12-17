@@ -6,6 +6,11 @@
 # Pushing the tag runs this and publishes. Started by hand (Actions, "Run
 # workflow"), the same run builds, tests, packs and attests, and publishes
 # nothing: that is the rehearsal. See CONTRIBUTING.md, "Releases".
+#
+# Each action is named by the commit its version was at when this was
+# written, never by a tag, which can be moved to other code: this workflow
+# publishes a binary in the repository's name. To update one, change the
+# commit and the version beside it together.
 name: Release
 
 on:
@@ -28,7 +33,7 @@ jobs:
     name: Static x86-64 binary
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - run: rustup target add x86_64-unknown-linux-musl
       - name: The version of the sources
@@ -52,12 +57,12 @@ jobs:
         shell: bash
       - name: Build, test on the binary that is packed, and pack
         run: bash tools/release.sh x86_64-unknown-linux-musl dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarball
           path: dist/
           retention-days: 14
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/rsandbox-*.tar.gz
       - name: The notes of the release
