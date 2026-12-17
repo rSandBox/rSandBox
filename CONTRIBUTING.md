@@ -105,7 +105,34 @@ other file carries `#![forbid(unsafe_code)]`; CI refuses an `unwrap` or an
 **It fails closed, and says why.** A cell that cannot be built is not built,
 and the error is one sentence a person or a model can act on. No silent
 fallback to a weaker cell; the one warning there is (a kernel without Landlock)
-is printed where the caller reads it.
+is printed where the caller reads it. A profile's rule that needs a person
+refuses the cell with exit code 3 the same way: the launcher never asks,
+because a harness has no one to ask.
+
+**What is given to a cell is never kept as text.** The arguments and the
+values of the environment go into the record as keyed digests and nowhere
+else, and the launcher writes over its own command line once it has read its
+options, before anything is forked, written or sent to journald. Anything
+new that prints, writes or sends something of the command line comes after
+that, or does not exist. `--send-journal` refuses the cell where the command
+line could not be hidden, and that is on purpose: journald keeps a sender's
+command line for good.
+
+**A record takes a line whole, under its lock, or not at all.** The digest of
+the line before is read under `flock` when the line is written, so that
+launchers that end together chain one after the other; the file is looked at
+before anything is built, so that a file that is no record is refused before
+anything runs; and nothing is ever appended after a line that is not one of
+rSandBox's. The place a line goes to is opened before the cell is built, and
+whatever goes wrong after that is written into the line: a caller that asked
+for a line must get one, whatever happened.
+
+**The posture is read from the grants, as the cell will see them.**
+`rsandbox plan` and a profile's rules read what `Plan::resolve` resolved, the
+same grants the cell is built from, and look at no link. A new kind of grant,
+or a new way for a cell to leave something behind, has to be read there too;
+otherwise `plan` says less than the cell can do, and a rule lets through what
+it should have asked a person about.
 
 **The table of system calls is generated.** Do not edit
 `crates/rsandbox-sys/src/linux/syscalls.rs` by hand; the header of
@@ -155,6 +182,7 @@ another system, or a graphical interface, is not a change to rSandBox.
   file, fuzz it: a target in `fuzz/fuzz_targets/` that feeds it bytes and
   asserts what must hold of the result. A new module of the program is added
   to `fuzz/src/lib.rs` in the same commit; a test fails there if it is not.
+  The seeds of a target go in `fuzz/corpus/<target>/`.
 * **If your change adds an `unsafe` block**, `tools/unsafe-count.py` fails
   until the number in [docs/rust.md](docs/rust.md) moves with it. That is on
   purpose: the number is where the boundary is, and the reason belongs next

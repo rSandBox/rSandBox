@@ -9,13 +9,16 @@
 //! content: not the command's output, not its arguments, not a value of its
 //! environment. The grants are named as they were enforced.
 //!
+//! The line is also what the record holds ([record](crate::record)), with
+//! what the record adds; so it can be read back as well as written.
+//!
 //! The destination is opened before the cell is built, so that a line that
 //! could not be written is known before anything runs. A file is opened for
 //! appending and written once, so the lines of many cells started at once
 //! never interleave.
 
 use rsandbox_sys::linux as sys;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -34,7 +37,7 @@ pub enum Notice {
 pub const FIRST_DESCRIPTOR: i32 = 2;
 
 /// One grant, as it was enforced.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Grant {
     /// The path on the host.
     pub path: String,
@@ -45,7 +48,7 @@ pub struct Grant {
 }
 
 /// The network of the host, as it was granted.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Network {
     /// The TCP ports the cell may connect to; every one when `any_port`.
     pub connect: Vec<u16>,
@@ -58,16 +61,18 @@ pub struct Network {
 }
 
 /// The line itself.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Line {
     /// The program that wrote it.
-    pub tool: &'static str,
+    pub tool: String,
     /// Its version.
-    pub version: &'static str,
+    pub version: String,
+    /// The cell's id: 256 bits of the kernel's randomness, in hexadecimal.
+    pub cell: String,
     /// How it ended: `exit`, `signal`, `stopped` (a request to stop was
     /// honoured within the grace period), `killed` (the request was made
     /// final), `time-limit`, or `failed` (the cell could not be built).
-    pub ended: &'static str,
+    pub ended: String,
     /// The command's exit code, when it ended by one.
     pub code: Option<i32>,
     /// The signal that ended the command, when one did.
@@ -95,13 +100,29 @@ pub struct Line {
     /// The Landlock ABI version of the kernel, when it has Landlock.
     pub landlock_abi: Option<u32>,
     /// The locks that were closed, by name.
-    pub locks: Vec<&'static str>,
+    pub locks: Vec<String>,
+    /// The digest of the cell's line in the record, when one was written:
+    /// what a witness keeps.
+    pub record: Option<String>,
+    /// How the line was sent to journald, when it was: `line`, the whole of
+    /// it; `shortened`, the cell and that digest, when the whole line was
+    /// longer than journald takes.
+    pub journal: Option<String>,
+    /// The profile the grants came from, by name, when one did.
+    pub profile: Option<String>,
+    /// Whether a person approved what the profile asks a person to approve.
+    pub approved: bool,
+    /// What the cell could have changed, as `rsandbox plan` names it, when a
+    /// profile's rules made that worth asking: `nothing-to-undo`,
+    /// `file-reversible` or `has-residue`.
+    pub posture: Option<String>,
 }
 
 impl Line {
     /// The line about a cell that is about to be built: what was asked for,
     /// and nothing that happened yet.
     pub fn asked(
+        cell: String,
         time_limit: Option<u32>,
         tmpfs: Vec<String>,
         max_processes: u64,
@@ -110,9 +131,10 @@ impl Line {
         landlock_abi: Option<u32>,
     ) -> Self {
         Self {
-            tool: "rsandbox run",
-            version: env!("CARGO_PKG_VERSION"),
-            ended: "failed",
+            tool: "rsandbox run".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            cell,
+            ended: "failed".to_string(),
             code: None,
             signal: None,
             error: None,
@@ -127,6 +149,11 @@ impl Line {
             network,
             landlock_abi,
             locks: Vec::new(),
+            record: None,
+            journal: None,
+            profile: None,
+            approved: false,
+            posture: None,
         }
     }
 
@@ -140,7 +167,7 @@ impl Line {
             .into_iter()
             .map(|(path, at, writable)| Grant { path, at, writable })
             .collect();
-        self.locks = locks;
+        self.locks = locks.into_iter().map(str::to_string).collect();
     }
 
     /// Note the times, in nanoseconds of the kernel's clock: when the
@@ -153,15 +180,15 @@ impl Line {
     }
 
     /// Note how it ended.
-    pub fn ended_in(&mut self, ended: &'static str, code: Option<i32>, signal: Option<i32>) {
-        self.ended = ended;
+    pub fn ended_in(&mut self, ended: &str, code: Option<i32>, signal: Option<i32>) {
+        self.ended = ended.to_string();
         self.code = code;
         self.signal = signal;
     }
 
     /// Note that the cell could not be built, and why.
     pub fn failed(&mut self, error: &str, began: u64, ended: u64) {
-        self.ended = "failed";
+        self.ended = "failed".to_string();
         self.error = Some(error.to_string());
         self.total_ms = milliseconds(ended.saturating_sub(began));
     }
@@ -196,13 +223,19 @@ pub fn open(notice: Option<&Notice>) -> io::Result<Option<Destination>> {
 impl Destination {
     /// Write the line, and close the destination.
     pub fn write(mut self, line: &Line) -> io::Result<()> {
-        let text = serde_json::to_string(line)
-            .map_err(|error| io::Error::other(format!("cannot put the line in JSON: {error}")))?;
-        let mut text = text.into_bytes();
-        text.push(b'\n');
-        // One write: the lines of many cells in one file never interleave.
-        self.0.write_all(&text)
+        self.0.write_all(&with_its_end(line)?)
     }
+}
+
+/// The line as JSON, ended by one newline: one line, and nothing in it that
+/// ends one.
+pub fn with_its_end(line: &Line) -> io::Result<Vec<u8>> {
+    let text = serde_json::to_string(line)
+        .map_err(|error| io::Error::other(format!("cannot put the line in JSON: {error}")))?;
+    let mut text = text.into_bytes();
+    debug_assert!(!text.contains(&b'\n'));
+    text.push(b'\n');
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -210,12 +243,12 @@ impl Destination {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_line_holds_nothing_but_facts() {
-        let line = Line {
-            tool: "rsandbox run",
-            version: "0",
-            ended: "exit",
+    fn a_line() -> Line {
+        Line {
+            tool: "rsandbox run".to_string(),
+            version: "0".to_string(),
+            cell: "0".repeat(64),
+            ended: "exit".to_string(),
             code: Some(0),
             signal: None,
             error: None,
@@ -238,8 +271,22 @@ mod tests {
                 udp: false,
             }),
             landlock_abi: Some(6),
-            locks: vec!["mounts", "landlock", "seccomp"],
-        };
+            locks: vec![
+                "mounts".to_string(),
+                "landlock".to_string(),
+                "seccomp".to_string(),
+            ],
+            record: Some("1".repeat(64)),
+            journal: Some("line".to_string()),
+            profile: Some("build".to_string()),
+            approved: true,
+            posture: Some("file-reversible".to_string()),
+        }
+    }
+
+    #[test]
+    fn the_line_holds_nothing_but_facts() {
+        let line = a_line();
         let json = serde_json::to_string(&line).unwrap();
         for held in [
             "\"ended\":\"exit\"",
@@ -258,29 +305,22 @@ mod tests {
     }
 
     #[test]
+    fn the_line_is_read_back_as_it_was_written() {
+        let line = a_line();
+        let written = String::from_utf8(with_its_end(&line).unwrap()).unwrap();
+        let read: Line = serde_json::from_str(written.trim_end()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&line).unwrap()
+        );
+    }
+
+    #[test]
     fn a_file_is_appended_to() {
         let path = std::env::temp_dir().join(format!("rsandbox-notice-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let notice = Notice::File(path.clone());
-        let line = Line {
-            tool: "rsandbox run",
-            version: "0",
-            ended: "exit",
-            code: Some(0),
-            signal: None,
-            error: None,
-            time_limit: None,
-            build_ms: None,
-            command_ms: None,
-            total_ms: 0,
-            grants: Vec::new(),
-            tmpfs: Vec::new(),
-            max_processes: 0,
-            devices: true,
-            network: None,
-            landlock_abi: None,
-            locks: Vec::new(),
-        };
+        let line = a_line();
         for _ in 0..2 {
             open(Some(&notice)).unwrap().unwrap().write(&line).unwrap();
         }

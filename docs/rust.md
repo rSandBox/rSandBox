@@ -27,10 +27,10 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 5,610, with 22 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 2,670 hand-written, with 20 unit tests, and 1,380 generated | 97 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 2,550, 69 tests | none |
-| `fuzz/` | 200, two targets | none |
+| `rsandbox` | 8,330, with 37 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 2,830 hand-written, with 21 unit tests, and 1,380 generated | 101 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 3,700, 80 tests | none |
+| `fuzz/` | 340, four targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps exactly one call, says in its documentation what the kernel
@@ -59,8 +59,26 @@ pub fn link_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
 ```
 
 Everything that decides what a cell is — the order of the mounts, which
-sockets are closed, when a stop request becomes final — is in `rsandbox`, where
-`unsafe` cannot be written.
+sockets are closed, when a stop request becomes final, what a record holds and
+what a profile's rules say — is in `rsandbox`, where `unsafe` cannot be
+written.
+
+**The four blocks the record needed, and why each call is made.** Three are
+calls the standard library does not make: `getrandom`, for the cell's id and
+for the key of the record; `sethostname`, which names the cell; and `flock`,
+which holds the record alone while a line is written. The fourth is the only
+function in the crate that is not one call: `hide_command_line`, which makes
+the process table and journald say no more of a cell than its title. The
+kernel keeps the place of a process's argument strings in its own stack and
+reports it to the process itself in `/proc/self/stat`. The function reads
+that span, and compares what stands there with what the kernel reports as the
+command line, `/proc/self/cmdline`, byte for byte; only when all of it is the
+same does it write the title over the first string and null bytes over the
+rest, and never a byte past the span. It is the one place a pointer is made
+from a number, and the comparison is what makes that sound. It is done once
+the options are read, before anything is forked, sent or written, so that
+nothing a launcher starts shows more. A unit test runs it in a child process
+and reads the child's command line back.
 
 **The lints that hold it.** Workspace-wide: `unsafe_code = "forbid"`,
 `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`,
@@ -74,7 +92,10 @@ sources, two on one line as two, and fails continuous integration when the
 number in the table above differs. One more block is a decision about where
 the boundary is, and is made in the same commit as the number and the reason.
 The ratchet found something on its first run: the table said 88 and the
-sources had 89, two blocks on one line having been counted once by hand.
+sources had 89, two blocks on one line having been counted once by hand. On
+2026-12-17, after the record was built, it found the table four short again;
+this is why the table says 101, and the paragraph above says what the four
+are for.
 
 ## 3. The playbook, as practised
 
@@ -97,11 +118,27 @@ sources had 89, two blocks on one line having been counted once by hand.
 6. **Locks are tested off.** A debug build can take one lock off through an
    environment variable; a release build cannot, and does not read the
    variable. Each test that needs a lock removed skips itself in release.
-7. **No dependency does a job the standard library can do.** Three direct
-   dependencies: `libc`, `serde`, `serde_json`. No asynchronous runtime: the
-   launcher blocks, as `wait` does.
+7. **No dependency does a job the standard library can do.** Four direct
+   dependencies: `libc`, `serde`, `serde_json` and `sha2`. The keyed digest
+   (HMAC) is the standard's construction, a few lines over `sha2`, checked
+   against the test vectors of RFC 4231 in a unit test. No JSON-RPC library,
+   no library for a profile format (a profile is JSON), and no asynchronous
+   runtime: the launcher blocks, as `wait` does.
 8. **Generated code is generated from the kernel.** The table of system calls
    is not written by hand (section 4).
+9. **Content is digested, never kept.** What is given to a cell (its
+   arguments, the values of its environment) is never written anywhere by
+   rSandBox: the record holds a keyed digest, the process table holds a title,
+   and journald is sent nothing until the command line is hidden.
+10. **A line is written whole, or not at all.** A record takes each line in
+    one `write`, under `flock`, after the digest of the last line has been
+    read; nothing is appended after a line that is not one of rSandBox's.
+    And a place to write to is opened before anything is built, so that a
+    line that cannot be written is known before anything runs.
+11. **Fail closed where a person is owed a decision.** A rule that needs a
+    person refuses the cell, with exit code 3, rather than asking a harness
+    that has no one to ask. `--approve` is a word the caller gives, and the
+    record says that it was given.
 
 ## 4. The generated table
 
@@ -142,9 +179,15 @@ The check is in continuous integration now, over the whole list.
 * `rustfmt`, and `clippy` with `-D warnings`, in both profiles.
 * `cargo-deny` (`deny.toml`): licences compatible with AGPL-3.0-or-later only,
   no wildcard dependencies, no unknown sources.
-* Release profile defaults. Built against glibc the binary is 0.9 MB,
-  dynamically linked; what each release ships is the static musl binary, its
-  symbols stripped by `tools/release.sh`, 869,192 bytes. The release
+* Release profile defaults. Built against glibc and stripped, the binary is
+  1,188,608 bytes, dynamically linked; what each release ships is the static
+  musl binary, its symbols stripped by `tools/release.sh`: 869,192 bytes for
+  0.1.0, 877,240 for 0.1.1, and 1,290,968 for the source as it stands on
+  2026-12-17, which reads JSON (profiles, records) and digests (SHA-256),
+  none of which 0.1.1 did. With thin LTO and one codegen unit the same source
+  builds 1,213,144 bytes; the profile was left at the toolchain's defaults,
+  and the six per cent were not taken, as nothing was measured of what LTO
+  does to the start of a cell. The release
   workflow builds it with the stable of that day, which the release notes
   name: 0.1.0 with 1.100.1. Two runs of the workflow, on two runners and
   from the commit of 0.1.0, built byte-identical tarballs.
@@ -172,6 +215,8 @@ when a module of the program is missing there.
 |---|---|---|
 | `parse` | the options of `rsandbox run`, as the arguments with a NUL between them | no input panics the launcher; what is read is a cell that makes sense: a command, the paths that have to be absolute, a limit of at least a second, port lists in order |
 | `capacity` | the limits of `rsandbox doctor`, eight bytes each | the tightest first, the one that binds is the first, none says it lets fewer cells through |
+| `verify` | a record: any bytes, and records seeded with a whole one, a broken line and a cut-off end | no input panics the reader; a record it finds whole has as many lines as the text holds, each naming a cell and following the one before; the digest it says is last is the SHA-256 of the bytes of the last line, and as a witness it is satisfied; a witness that names another digest is never satisfied |
+| `profile` | a profile: any bytes, and the three built-in ones, one with a mistake, one with a rule that denies and one that asks for a person | whatever is read as a profile has rules a profile may hold; judged over every posture and every kind of residue, its rules decide the same way every time: a cell is denied where a rule for it denies, asked for a person where one asks and nobody approved, and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
 
 On every pull request each target runs for half a minute, so that none can
 rot. Every night each runs for fifteen minutes with the address sanitizer
@@ -184,8 +229,22 @@ A first run by hand on 2026-12-17, with the address sanitizer and the
 nightly compiler of the day (1.102.0-nightly), on one machine: `parse` took
 312,082 inputs in four minutes and found nothing, and kept 769 inputs worth
 keeping as a corpus; `capacity` took 8,832,779 inputs in three minutes and
-found nothing. That a fuzzer finds nothing in minutes says little; the
-nightly run is where it is meant to add up.
+found nothing. After the record and the profiles were built, with a corpus to
+start from and ninety seconds a target, with the address sanitizer as
+cargo-fuzz runs it by default, the two new targets took 3,195,625 inputs
+(`profile`) and 2,649,540 (`verify`) and found nothing. Then `parse` found
+something in its first 76 seconds and `profile` in its first 25, and both
+were owed to that day's own changes. A result file that was not absolute
+failed a check written when it had to be absolute (the option takes a path
+from where the launcher stands now): the check was what was stale, and it
+says what the option says. A rule's reason ending in a space did not stand
+whole in the refusal, because the sentence trimmed it: the reason is trimmed
+where the profile is read, and said as it stands. Each input is a seed now.
+The run after, the same evening and the same way: `capacity` took 5,340,974
+inputs, `profile` 3,252,134, `verify` 2,262,234 and `parse` 37,727, and none
+found anything.
+That a fuzzer finds nothing in minutes says little; the nightly run is where
+it is meant to add up.
 
 Not fuzzed yet: the kernel's answers, which come from `/proc` and the calls
 themselves. The readers of those are small, and are unit-tested against the

@@ -41,6 +41,14 @@ The interesting failures are the ones that break the promise quietly:
 - A way for a release build to open one of the locks.
 - A way to make the launcher build a different cell from the one its command
   line describes, by changing the host while the cell is being built.
+- Another process of the same user reading what a cell was given: from the
+  command line of the launcher, or of anything it started, in the process
+  table or in the journal, after the launcher has read its options.
+- A record that `rsandbox verify` calls whole after a line of it was edited,
+  moved or cut out from inside; or a line of a record that holds an argument
+  or the value of an environment variable as text.
+- A profile's rule letting a cell run that it should have asked a person
+  about, or denied.
 
 ## What is not in scope
 
@@ -52,7 +60,12 @@ The interesting failures are the ones that break the promise quietly:
 - **Limits the documents state.** A named pipe in a read-only grant takes
   writes on a kernel without Landlock; a socket in a read-only grant is closed
   only if it is on the list, on kernels before Landlock ABI 9; a cell has no
-  limit on processor time or memory. These are in the README under "Limits,
+  limit on processor time or memory. A record is chained and not signed, so
+  whoever can write the file can change it; its newest lines can be gone
+  where no witness says where it should end; and a launcher that is killed
+  writes no line. The command line of the launcher is in the process table
+  for the few milliseconds before its options are read. `rsandbox plan` is a
+  look at names, not a search. These are in the README under "Limits,
   stated plainly". Improving them is a pull request, not a vulnerability.
 - **A cell using up the host's resources** when its caller gave it no
   `--time`, no `--pids` and a writable grant with no quota behind it. There
@@ -78,6 +91,15 @@ surprising:
   needs Landlock ABI 9 (Linux 7.1). It is written from the kernel's
   documentation and has not been run on such a kernel. If you have one, please
   run `cargo test` there and report what you see.
+- The hiding of the launcher's command line rests on what the kernel tells a
+  process about itself: where in its own memory its arguments are
+  ([architecture](docs/architecture.md), fact 22). It was run on kernel 6.18
+  only.
+- The copy of a record to journald rests on what was measured of one journald,
+  that of systemd 260: the longest datagram it keeps, when it reads the
+  sender's command line, and that it keeps that command line as plain text.
+  Another version may behave differently, and a difference would show as a
+  line missing its sender, or as arguments in the journal.
 
 ## Supported versions
 

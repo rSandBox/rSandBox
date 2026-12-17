@@ -759,6 +759,26 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             std::thread::sleep(Duration::from_secs(seconds));
             Ok(format!("slept {seconds} seconds"))
         }
+        // The cell's name is its id, and so is `RSANDBOX_CELL`: 256 bits of
+        // the kernel's randomness in hexadecimal, and nothing of the host's.
+        "id" => {
+            let cell = std::env::var("RSANDBOX_CELL").unwrap_or_default();
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+            let id = cell.len() == 64
+                && cell
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if id && hostname == cell {
+                Ok(cell)
+            } else {
+                Err(format!(
+                    "the hostname is '{hostname}' and RSANDBOX_CELL is '{cell}'"
+                ))
+            }
+        }
         "uid" => {
             let uid: u32 = one(name, rest)?
                 .parse()

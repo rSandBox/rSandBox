@@ -18,94 +18,20 @@ mod check;
 mod doctor;
 mod notice;
 mod platform;
+mod posture;
 mod probe;
+mod profiles;
+mod record;
 mod report;
+mod usage;
+mod verify;
 
 use rsandbox_sys::linux as sys;
 use std::ffi::OsString;
+use std::io::BufRead;
+use std::path::PathBuf;
 use std::process::ExitCode;
-
-const USAGE: &str = "\
-rsandbox: native, agent-first cells on Linux.
-
-USAGE:
-    rsandbox doctor [--json]     report what this Linux kernel allows a
-                                 confined process to do, and how many cells
-                                 this machine can hold at once
-    rsandbox run [GRANTS...] -- COMMAND
-                                 run COMMAND inside a cell that holds only the grants
-    rsandbox --help
-    rsandbox --version
-
-GRANTS:
-    --ro PATH | SRC=DEST         a file or directory the cell may only read
-    --rw PATH | SRC=DEST         one the cell may also change
-    --tmpfs DIR                  an empty memory-backed directory. It is mounted
-                                 with the grants, parents before children: one
-                                 may hold a grant, or hide what a read-only
-                                 grant keeps under it
-    --env KEY=VALUE              a variable of the environment; none are inherited
-    --cwd DIR                    where COMMAND starts; / by default
-    --pids N                     the most processes COMMAND and all it starts may
-                                 run at once; a thread counts. Left to the system
-                                 by default
-    --nodev                      no device files; otherwise null, zero, full, random,
-                                 urandom, the cell's own pseudo-terminals and /dev/shm
-    --net [PORTS]                the host's network: TCP to any port, or only to PORTS,
-                                 a list and ranges as 80,443,8000-8999
-    --listen PORTS               TCP ports the cell may listen on, in the host's network
-    --udp                        UDP datagrams, to and from any port. What the system
-                                 resolver needs to resolve a name
-
-LIMITS AND REPORTS:
-    --time SECONDS               the longest the cell may live. At the end of it
-                                 COMMAND is asked to stop, and made to after the
-                                 grace period; the exit is then 124
-    --result FD | FILE           one line, as JSON, about the cell when it ends: how
-                                 it ended, how long the building and the command
-                                 took, and the grants as enforced. FD is a
-                                 descriptor the caller opened, from 2 up; FILE is
-                                 appended to, one write per line
-
-WHAT A CELL IS:
-    It starts from an empty root and holds only what was granted. The kernel
-    confines it; rSandBox has no daemon, needs no privileges and runs no code
-    between the command and the kernel.
-
-    It has a network of its own, with nothing in it but a loopback, sees none
-    of the host's other processes, has no controlling terminal, and inherits
-    nothing but the standard streams. A program is found through the cell's
-    own PATH.
-
-    With the network granted, the cell shares the host's, and nothing goes
-    there that was not granted: only the TCP ports named may be reached, and
-    nothing may listen unless --listen says so, nor send a datagram unless
-    --udp does. No other kind of socket can be made: not netlink, not a packet
-    socket. The user's abstract Unix sockets stay closed, and no connection
-    is started without the call that ports are checked in. Needs Landlock ABI
-    version 6 (Linux 6.12).
-
-    Grants and tmpfs directories are mounted parents before children, whatever
-    the order they are given in. No two share a place, and none is placed on a
-    path that the host keeps as a link.
-
-    A device file works when it is granted by itself. Inside a granted
-    directory, device files are inert: the grant did not name them. One
-    granted read-only is held by Landlock alone, and is refused where that
-    cannot hold.
-
-    The same goes for sockets: what listens on one acts for this user, so a
-    directory granted read-only has its sockets closed. A socket the cell must
-    reach is granted by itself.
-
-    It ends when COMMAND ends, and it ends with its launcher. A request to
-    stop the launcher reaches COMMAND first; ten seconds, or a second
-    request, end it for good. With --time, the limit does the same at its end.
-
-    Exit codes: 125 when the cell could not be built, 127 when the command
-    could not start, 128 plus the signal when the command was killed, 124
-    when the time limit ended it, 2 for a mistake in the options.
-";
+use usage::USAGE;
 
 fn main() -> ExitCode {
     // As every program of the shell: a reader that went away ends the
@@ -142,6 +68,9 @@ fn main() -> ExitCode {
         // caller does.
         Some("__inherited") => inherited(&args[1..]),
         Some("run") => run(&args[1..]),
+        Some("plan") => posture::show(&args[1..]),
+        Some("verify") => verify::show(&args[1..]),
+        Some("digest") => digest(&args[1..]),
         Some(other) => {
             eprintln!("rsandbox: unknown command '{other}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -198,17 +127,85 @@ fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match cell::run(&spec, &command) {
+    match cell::run(spec, &command) {
         Ok(end) => cell::exit(end),
         Err(error) => {
             let said = error.to_string();
-            if said.starts_with("cannot write the line about the cell") {
-                // The cell is not to blame: the line about it is.
+            if said.starts_with(cell::REFUSED) {
+                // Nothing ran, and a person may change that: not a failure
+                // of the cell, so not 125.
                 eprintln!("rsandbox: {said}");
+                ExitCode::from(3)
+            } else if said.starts_with("cannot write the line about the cell")
+                || said.starts_with("cannot write the record of the cell")
+            {
+                // The cell is not to blame: the lines about it are.
+                eprintln!("rsandbox: {said}");
+                ExitCode::from(125)
             } else {
                 eprintln!("rsandbox: cannot build the cell: {said}");
+                ExitCode::from(125)
             }
-            ExitCode::from(125)
         }
     }
+}
+
+/// `rsandbox digest`: the keyed digests of values that are known, so that a
+/// record can be looked through for them without the record holding them.
+fn digest(args: &[OsString]) -> ExitCode {
+    let mut key_file: Option<PathBuf> = None;
+    let mut values: Vec<OsString> = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
+        let text = arg.to_string_lossy();
+        match text.strip_prefix("--key=") {
+            Some(file) => key_file = Some(PathBuf::from(file)),
+            None if text == "--key" => {
+                let Some(file) = args.get(index) else {
+                    eprintln!("rsandbox digest: --key needs a file\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                key_file = Some(PathBuf::from(file));
+                index += 1;
+            }
+            None if text.starts_with('-') && !text.is_empty() => {
+                eprintln!("rsandbox digest: unknown option '{text}'\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            None => values.push(arg.clone()),
+        }
+    }
+    let key = match record::Key::load(key_file.as_deref()) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("rsandbox digest: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    // The values may be what a record was kept from holding.
+    let _ = cell::hide_command_line(b"rsandbox digest");
+    let give = |value: &OsString| {
+        let value = value.as_encoded_bytes();
+        println!("{}\targument", key.digest(record::ARGUMENT, value));
+        println!("{}\tenvironment", key.digest(record::ENVIRONMENT, value));
+    };
+    if values.is_empty() {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) if !line.is_empty() => give(&OsString::from(line)),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("rsandbox digest: cannot read the standard input: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    } else {
+        for value in &values {
+            give(value);
+        }
+    }
+    ExitCode::SUCCESS
 }

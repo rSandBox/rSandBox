@@ -593,14 +593,145 @@ pub fn process_id() -> libc::pid_t {
 /// process of the machine, it never stands still and never goes back, and
 /// nothing sets it: so two processes of one cell can measure against it.
 pub fn monotonic_ns() -> io::Result<u64> {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Nanoseconds of the kernel's real clock: what a wall clock reads, and what
+/// a record is dated by. An administrator can set it, so it is no use for
+/// measuring how long anything took.
+pub fn realtime_ns() -> io::Result<u64> {
+    clock_ns(libc::CLOCK_REALTIME)
+}
+
+fn clock_ns(clock: libc::clockid_t) -> io::Result<u64> {
     // SAFETY: a zeroed `timespec` is a valid value for the kernel to overwrite.
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-    // SAFETY: `CLOCK_MONOTONIC` is a clock every Linux has, and `now` is a
-    // valid, writable struct.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } < 0 {
+    // SAFETY: the clock is one every Linux has, and `now` is a valid,
+    // writable struct.
+    if unsafe { libc::clock_gettime(clock, &mut now) } < 0 {
         return Err(last_error());
     }
     Ok(now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64)
+}
+
+/// Fill `buffer` with bytes the kernel draws from its own pool of
+/// randomness: all of them, or an error. Nothing else is mixed in, and
+/// nothing is read from a file that could be swapped for another.
+pub fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let rest = &mut buffer[filled..];
+        // SAFETY: `rest` is valid and writable for as many bytes as are
+        // named, the flags are none, and the kernel writes at most those
+        // bytes or answers -1.
+        let drawn = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if drawn < 0 {
+            let error = last_error();
+            // A signal came between asking and being answered: ask again.
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        filled += drawn as usize;
+    }
+    Ok(())
+}
+
+/// Give the calling process's UTS namespace this name, which is what
+/// `hostname` says in it from now on. Up to 64 bytes.
+pub fn set_hostname(name: &CStr) -> io::Result<()> {
+    // SAFETY: `name` is a valid string, and its length is passed with it.
+    if unsafe { libc::sethostname(name.as_ptr(), name.to_bytes().len()) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Hold the open file for this process alone, waiting for as long as another
+/// holds it. The hold ends when the descriptor is closed.
+pub fn lock_alone(file: &impl AsFd) -> io::Result<()> {
+    // SAFETY: the descriptor is open, as the borrow of it says, and `flock`
+    // takes nothing else.
+    if unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Make `/proc/<pid>/cmdline` say `title` and nothing else of this process,
+/// from now on: so do `ps`, and journald, which notes the command line of
+/// whoever sends it a line. Whatever this process starts by `fork` shows the
+/// same; what it starts by `exec` shows its own.
+///
+/// The kernel keeps two addresses for each process, `arg_start` and `arg_end`,
+/// between which lie the strings it was started with, in its own stack. It
+/// reports them to the process itself in `/proc/self/stat`. They are read here,
+/// and the bytes between them are compared with what the kernel reports as
+/// the command line: only when they are the same, byte for byte, is anything
+/// written. `title` takes the place of the first string, as much of it as
+/// fits, and the rest is filled with zero bytes. Nothing else is touched: the
+/// environment lies after `arg_end`.
+///
+/// This is the one function here that is not one call: it reads two files of
+/// procfs and writes memory of its own.
+pub fn hide_command_line(title: &[u8]) -> io::Result<()> {
+    let shown = std::fs::read("/proc/self/cmdline")
+        .map_err(|error| io::Error::other(format!("/proc/self/cmdline: {error}")))?;
+    let (start, end) = argument_span()?;
+    let Some(len) = end.checked_sub(start) else {
+        return Err(io::Error::other("/proc/self/stat names no command line"));
+    };
+    if len != shown.len() {
+        return Err(io::Error::other(
+            "the command line the kernel reports is not where it says it is",
+        ));
+    }
+    let place = start as *mut u8;
+    let kept = title.len().min(len);
+    // SAFETY: `place..place+len` is the span the kernel reports for this very
+    // process, which it does for nobody else, and `len` is the length of what
+    // it reports as this process's command line. The bytes are read and
+    // compared with that first; only when they are all the same is this the
+    // span of the strings in this process's own stack, which is valid for
+    // reads and writes for exactly `len` bytes. No reference of Rust reaches
+    // it: the arguments are copied out of it before `main` runs. `kept` is at
+    // most `len`, so both writes stay inside.
+    unsafe {
+        if std::slice::from_raw_parts(place, len) != shown {
+            return Err(io::Error::other(
+                "the command line the kernel reports is not where it says it is",
+            ));
+        }
+        std::ptr::copy_nonoverlapping(title.as_ptr(), place, kept);
+        std::ptr::write_bytes(place.add(kept), 0, len - kept);
+    }
+    Ok(())
+}
+
+/// Where the kernel says this process's command line lies: `arg_start` and
+/// `arg_end`, two of the fields after the name in `/proc/self/stat`.
+fn argument_span() -> io::Result<(usize, usize)> {
+    let stat = std::fs::read_to_string("/proc/self/stat")
+        .map_err(|error| io::Error::other(format!("/proc/self/stat: {error}")))?;
+    let after = stat
+        .rsplit_once(')')
+        .map(|(_, after)| after)
+        .ok_or_else(|| io::Error::other("/proc/self/stat has no name in it"))?;
+    // The state is the third field; `arg_start` is the forty-eighth and
+    // `arg_end` the forty-ninth.
+    let field = |place: usize| {
+        after
+            .split_whitespace()
+            .nth(place)
+            .and_then(|field| field.parse::<usize>().ok())
+    };
+    match (field(45), field(46)) {
+        (Some(start), Some(end)) => Ok((start, end)),
+        _ => Err(io::Error::other(
+            "/proc/self/stat does not say where the command line is",
+        )),
+    }
 }
 
 /// The process ID of the calling process's parent.
@@ -1263,5 +1394,38 @@ mod tests {
         // And the running kernel reports something sensible.
         let (major, minor) = kernel_version().expect("uname works");
         assert!(major >= 3 && minor < 1000);
+    }
+
+    /// A process can make its command line say one thing and nothing else.
+    /// It is the process's for good, so a process of its own does it.
+    #[test]
+    fn the_command_line_is_hidden() {
+        use super::hide_command_line;
+        const ASKED: &str = "RSANDBOX_TEST_HIDE_CHILD";
+        if std::env::var_os(ASKED).is_some() {
+            let before = std::fs::read("/proc/self/cmdline").unwrap();
+            assert!(before.len() > 12);
+            hide_command_line(b"rsandbox run").unwrap();
+            let after = std::fs::read("/proc/self/cmdline").unwrap();
+            assert_eq!(&after[..12], b"rsandbox run");
+            assert_eq!(after.len(), before.len());
+            assert!(after[12..].iter().all(|byte| *byte == 0));
+            // The environment lies after the command line, and is as it was.
+            assert_eq!(std::env::var(ASKED).unwrap(), "1");
+            // A title with more in it than there is room for is cut to fit.
+            let long = vec![b'x'; before.len() + 100];
+            hide_command_line(&long).unwrap();
+            let cut = std::fs::read("/proc/self/cmdline").unwrap();
+            // The kernel may add one end of a string where the title has none.
+            assert!(cut.starts_with(&long[..before.len()]));
+            assert!(cut[before.len()..].iter().all(|byte| *byte == 0));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_command_line_is_hidden", "--nocapture"])
+            .env(ASKED, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }

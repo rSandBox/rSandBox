@@ -3,11 +3,11 @@
 How a cell is built, what holds it, and what it does not defend against.
 rSandBox is for Linux; there is no code for any other system.
 
-Status: 17 December 2026. Everything in sections 3 to 8 and 12 is implemented
-and tested. Section 9 gives the measurements with their method; section 10
-states the threat model; section 11 lists the kernel facts the design relies
-on, each one measured here (kernel 6.18 in WSL2, or 7.0 on GitHub's runners)
-or read in the kernel's source.
+Status: 17 December 2026. Everything in sections 3 to 8, 12, 15 and 16 is
+implemented and tested. Section 9 gives the measurements with their method;
+section 10 states the threat model; section 11 lists the kernel facts the
+design relies on, each one measured here (kernel 6.18 in WSL2, or 7.0 on
+GitHub's runners) or read in the kernel's source.
 
 ## 1. The idea
 
@@ -53,9 +53,12 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 ```
 
 * **The launcher** is the `rsandbox` process the caller started. It reads the
-  options, resolves the host paths, forks the stage, passes stop requests on,
-  keeps the time limit, waits, and reports the end with its exit code, and
-  with one line about the cell where `--result` asked for one.
+  options and hides its own command line, makes the cell's id, resolves the
+  host paths, forks the stage, passes stop requests on, keeps the time limit,
+  waits, and reports the end with its exit code, with one line about the cell
+  where `--result` asked for one, and with a line in the record where
+  `--record` asked for one. Everything it reports is written from outside the
+  cell, which can neither read it nor change it.
 * **The stage** enters the namespaces, builds the root, attaches the grants,
   forks `init`, and waits for it. It is charged to the cell's user namespace
   for as long as the cell lives, and it never runs again after the fork.
@@ -71,7 +74,11 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 
 ### In the launcher
 
-1. **Read the options.** A mistake is reported with the usage and exit code 2.
+1. **Read the options, and hide the command line.** A mistake is reported
+   with the usage and exit code 2. Then the launcher writes over the strings
+   of its own arguments (section 15), so that neither the process table nor
+   a journal keeps what was given to the cell. It cannot be done before they
+   are read.
 2. **Resolve the host paths.** Each grant's source is canonicalised. The whole
    host filesystem cannot be granted; a place cannot be granted twice, be both
    a grant and a tmpfs, or be a tmpfs twice; nothing can be mounted over the
@@ -89,6 +96,13 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
    afterwards. Nothing on the host changes: the mount lives in the cell's own
    namespace and disappears with it.
 
+Where a line or a record is asked for, the launcher opens their places
+before step 2: the file of `--result`, the key of the record and its file
+(section 15), so that a line that cannot be written is known before anything
+runs. Where the profile has rules, it reads between steps 2 and 6 what the
+cell could change, and refuses the cell, with exit code `3`, where a rule
+says so (section 16).
+
 ### In the stage
 
 6. **Enter every namespace there is, in one call**: user, mount, PID, network,
@@ -98,77 +112,92 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
    the cell then shares the host's, and two locks hold it to its ports
    (section 6).
 7. **Map the launcher's user and group to themselves**, and nobody else.
-8. **Tie the cell to the launcher.** The stage asks to die when the launcher
+8. **Name the cell.** The cell's id, 64 hexadecimal digits from 256 bits of
+   the kernel's randomness, is set as the hostname of the cell's UTS
+   namespace, while nothing else is in it. It is the id of the cell in every
+   line about it, and `RSANDBOX_CELL` inside it.
+9. **Tie the cell to the launcher.** The stage asks to die when the launcher
    dies, and checks through a pipe that the launcher did not die a moment
    earlier.
-9. **Make every mount private**, so that nothing the stage mounts propagates.
-10. **Open the grants, name by name, following no link**, and hold on to them.
+10. **Make every mount private**, so that nothing the stage mounts propagates.
+11. **Open the grants, name by name, following no link**, and hold on to them.
     This has to come after the mount namespace was entered: a descriptor opened
     before belongs to the old namespace, and the kernel refuses to make a mount
     from it. The cell gets what the launcher resolved, whatever is put in a
     path's place from now on. The stage learns here what each grant is: a
     directory, a device file, a socket, or another file.
-11. **Bring up the cell's loopback**, where the cell has a network of its own.
-12. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
+12. **Bring up the cell's loopback**, where the cell has a network of its own.
+13. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
     `nodev`, and make two directories in it, `proc` and `.host`.
-13. **Change root.** `pivot_root` puts the empty root in place and parks the
+14. **Change root.** `pivot_root` puts the empty root in place and parks the
     host's root at `/.host`.
-14. **Attach the grants, in mount order**, from the descriptors the stage holds:
+15. **Attach the grants, in mount order**, from the descriptors the stage holds:
     a bind mount for each, recursive for a directory, so that mounts the host
     has under it come along and are locked with it. A read-only grant is made
     read-only with `mount_setattr`, all of its mounts at once (Linux 5.12; on
     older kernels the one mount, and a read-only grant with mounts under it is
     refused).
-15. **Close the sockets of a directory granted read-only** (section 6).
-16. **Mount the tmpfs directories**: 64 MB each, `nosuid`, `nodev`, mode 1777.
-17. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
+16. **Close the sockets of a directory granted read-only** (section 6).
+17. **Mount the tmpfs directories**: 64 MB each, `nosuid`, `nodev`, mode 1777.
+18. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
     from the host, a `devpts` of the cell's own, the links programs expect
     around them, and a `/dev/shm` of its own.
-18. **Let go of every descriptor the stage held.** Once the grants are attached
+19. **Let go of every descriptor the stage held.** Once the grants are attached
     they are of no use to anyone, and no process of the cell may hold one:
     through `/proc`, a process's descriptors are files of its own. The host's
-    root stays where it is parked until `init` has mounted `/proc` (step 19).
+    root stays where it is parked until `init` has mounted `/proc` (step 20).
 
 ### In `init`
 
-19. **Mount `/proc`** of the cell's PID namespace, `nosuid`, `nodev`, `noexec`,
+20. **Mount `/proc`** of the cell's PID namespace, `nosuid`, `nodev`, `noexec`,
     while the host's `/proc` is still in view and asked for as that one was
     mounted: read-only if it is, with its way of updating access times. The
     kernel insists on both (section 11, fact 10). Then let go of the host's
     root and remove the place it waited at. If the kernel still refuses, the
     message names what is mounted under the host's `/proc`.
-20. **Start a session of its own.** No controlling terminal, ever.
-21. **Hide itself.** `init` is marked as not dumpable, so that nothing in the
+21. **Start a session of its own.** No controlling terminal, ever.
+22. **Hide itself.** `init` is marked as not dumpable, so that nothing in the
     cell may look at it through `/proc`: not its descriptors, not its program,
     not its memory.
-22. **Close the locks**: no new privileges on exec, then Landlock, then the
+23. **Close the locks**: no new privileges on exec, then Landlock, then the
     seccomp filter.
 
 ### In the command
 
-23. **Change to the directory given**, close everything but the standard
+24. **Change to the directory given**, close everything but the standard
     streams, set the process limit, and be an ordinary process again: dumpable,
     so that a crash dumps core and what it starts may look at it; every signal
     let through, as a shell hands a program; a broken pipe ends the write, not
     the program.
-24. **Look the program up in the cell's PATH**, and exec it with the environment
+25. **Look the program up in the cell's PATH**, and exec it with the environment
     given and nothing more.
 
 ### After the command
 
-25. **A line about the cell** is written, where `--result` asked for one: one
+26. **The record takes its line**, where `--record` asked for one (section
+    15): the launcher holds the record alone, reads the digest of its last
+    line, and writes the cell's line in one write, with that digest in it.
+    Where `--send-journal` was given, a copy of the line goes to journald. A
+    launcher that is killed before this writes nothing.
+
+27. **A line about the cell** is written, where `--result` asked for one: one
     line of JSON, in one write, to a descriptor the caller opened
     (`--result 3`) or appended to a file (`--result FILE`). It says how the
     cell ended (`exit`, `signal`, `stopped`, `killed`, `time-limit` or
     `failed`), the code or the signal, the time limit and how long the
-    building, the command and the whole cell took, and the grants as they
-    were enforced: every path with its place and its right, the tmpfs
-    directories, the process limit, the device files, the network, the
-    Landlock version and the locks that were closed. A cell that could not be
-    built has a line too, with the sentence that says why. The place the line
-    goes to is opened before anything is built, so that a line that cannot
-    be written is known before anything runs; nothing of it goes to the
-    command's streams.
+    building, the command and the whole cell took, the cell's id, the
+    profile, whether a person approved the cell and what it could have
+    changed where a profile has rules, and the grants as they were enforced:
+    every path with its place and its right, the tmpfs directories, the
+    process limit, the device files, the network, the Landlock version and
+    the locks that were closed. Where there is a record, the line carries
+    the digest of the cell's line in it, and whether the whole line or a
+    shortened one went to journald. A cell that could not be built has a
+    line too, with the sentence that says why. The place the line goes to
+    is opened before anything is built, so that a line that cannot be
+    written is known before anything runs, and whatever goes wrong after
+    that is written into the line; nothing of it goes to the command's
+    streams.
 
 ### What a test can do to any step
 
@@ -401,7 +430,8 @@ Sharing the network costs 0.1 to 0.2 ms at start-up (section 9).
   so that whatever started the cell sees what it would have seen had it started
   the command itself.
 * **The launcher is killed.** The stage dies with it, `init` dies with the
-  stage, and the kernel ends the cell.
+  stage, and the kernel ends the cell. Nothing is written: neither the line
+  of `--result` nor the record (section 15).
 * **The time limit runs out** (`--time SECONDS`). It is one alarm of the
   launcher's, and it does what a request to stop does: the command is asked
   to stop, and sent `SIGKILL` when it has not ended ten seconds later. The
@@ -415,7 +445,9 @@ Sharing the network costs 0.1 to 0.2 ms at start-up (section 9).
 Exit codes: the command's own; `125` when the cell could not be built; `127`
 when the command could not start, saying whether the program is missing or
 there but without the loader or libraries it needs; `128 + n` when the command
-was killed by signal `n`; `124` when the time limit ended the cell; `2` for a
+was killed by signal `n`; `124` when the time limit ended the cell; `3` when
+the profile's rules need a person to approve the cell and none has, or deny
+it: nothing ran, and the sentence says which and why (section 16); `2` for a
 mistake in the options.
 
 A reader that goes away ends the writing quietly: `rsandbox doctor | head`
@@ -504,6 +536,17 @@ ms of processor time a cell and about 0.8 MiB of memory a cell that runs
 the same 2 ms. [scale.md](scale.md) has the method, the arithmetic of a fleet
 of agents, and what was not measured.
 
+**What a record, a plan and a profile cost**, release build, the same
+machine, on 2026-12-17: the whole launcher, the median of 400 runs with the
+cases interleaved, so that drift in the machine hits them all. A cell
+granted `/usr`, `/etc`, the binary itself and the directories of the C
+library took 3.7 to 4.1 ms; `--result FILE` added nothing measurable;
+`--record` 0.02 ms; `--record --send-journal` 5.2 ms, of which 5 ms is the
+stay for journald (section 15). A profile from a file added 0.10 ms, and
+0.27 ms with rules: reading the posture costs about 0.2 ms with `/usr` and
+`/etc` granted. The built-in `build` added 0.45 to 0.5 ms and `shell` 0.6 to
+0.85 ms, each over a cell granted `/usr` and `/etc` by hand.
+
 ## 10. Threat model
 
 **Held against:**
@@ -523,6 +566,13 @@ of agents, and what was not measured.
   gets nothing but the standard streams.
 * **A command that ignores a stop request**, or one that leaves processes
   behind.
+* **A process of the same user that would read what a cell was given.** Once
+  the launcher has read its options it writes over its own command line, so
+  the process table and journald hold a title and not the arguments
+  (section 15). For the few milliseconds before, they are there, as they are
+  for any process.
+* **A cell that would read or change what is said of it.** Its line and its
+  record are written by the launcher, from outside the cell.
 
 **Not held against:**
 
@@ -536,6 +586,12 @@ of agents, and what was not measured.
 * **What the kernel lets past a network grant.** With `--listen`, a socket
   that was never bound can listen on a port the kernel picks. The tables of a
   shared network are readable from the cell's `/proc/net`.
+* **Whoever can write the record.** The chain shows that a line was changed;
+  it does not prevent it, and the lines are not signed. Whoever keeps the
+  record keeps the digest of its last line somewhere else.
+* **What the caller keeps.** The history of the shell, the log a harness
+  keeps of its tool calls, and the environment the launcher itself was
+  started with.
 * **The standard streams.** They are passed as they are.
 * **The launcher's own resources.** A cell has no limit on processor time or
   memory yet.
@@ -652,6 +708,34 @@ source.
     the process. Measured in WSL2: the scope of PID 1 allows 9,518 tasks,
     15 per cent of `threads-max`, and that is what binds there: about 2,379
     cells, where the kernel's own limits would allow 15,863.
+22. **A process's arguments are strings in its own memory, and `/proc` says
+    where they are.** `/proc/<pid>/stat` prints the address where they start
+    and the address after the last one (`fs/proc/array.c`: `arg_start` and
+    `arg_end`), and the kernel means them to be written over:
+    `/proc/<pid>/cmdline` gives what lies between the two while the last of
+    them is a null byte, and takes the environment for part of the title
+    when it is not (`fs/proc/base.c`, `get_mm_cmdline`). The strings of the
+    environment come after `arg_end` and are not touched. Measured on 6.18:
+    a process that had written a title there was shown that title and empty
+    strings after it, by `/proc/<pid>/cmdline`, by `ps` and by journald's
+    `_CMDLINE`.
+23. **journald keeps no datagram longer than 4,096 bytes, and says nothing
+    when it drops one.** Measured on 6.18 with systemd 260.1: of two
+    datagrams sent one after the other, one of 4,094 bytes was kept and one
+    of 4,101 was not. A line goes to journald whole when it is no longer than
+    4,096 less `MESSAGE=` and the end of the datagram, and shortened
+    otherwise (section 15).
+24. **journald notes who sent a line from `/proc` when it gets round to the
+    datagram, not when it arrives.** Measured on the same: of twelve senders
+    that ended at once, four were noted with their command line and their
+    program; of twelve that stayed a millisecond, all were. The launcher
+    stays five milliseconds after it sends.
+25. **A hostname is 64 bytes at most.** Read in the source of 6.18:
+    `__NEW_UTS_LEN` is 64 (`include/uapi/linux/utsname.h`), and `sethostname`
+    answers `EINVAL` beyond it, and asks for `CAP_SYS_ADMIN` in the user
+    namespace that owns the UTS namespace (`kernel/sys.c`), which the stage
+    has in the one it has just made. A cell's id is 64 digits in
+    hexadecimal: it fits whole.
 
 ## 12. Requirements
 
@@ -687,13 +771,16 @@ source.
 * **No privileges are used**, and none are asked for. Started by root, the
   launcher maps root to root: the cell's processes are root on the files they
   are given.
+* **journald, for `--send-journal` only.** It is looked for before anything
+  is made, and where its socket is not there the option is refused before
+  anything runs. Nothing else needs it.
 
 ## 13. How it is tested
 
-111 tests, run in debug and in release builds, on kernel 6.18 and through
+138 tests, run in debug and in release builds, on kernel 6.18 and through
 continuous integration on kernel 7.0:
 
-* **69 cell tests** start the real `rsandbox` and look at the cell from within,
+* **80 cell tests** start the real `rsandbox` and look at the cell from within,
   through `rsandbox __check NAME`, a program of checks that report what
   they find: what the root holds, what can be read and written, what can be
   made, what is refused, the network of the cell's own and the host's by
@@ -704,14 +791,33 @@ continuous integration on kernel 7.0:
   the exception that proves the rule: with either Landlock or the filter off,
   the network is not shared at all, and a test shows it.
 * **Every step of a cell is broken in turn**, and **the launcher is killed at
-  every step in turn** (section 4, "What a test can do to any step"): 24
-  steps to stop at, 17 to hold at and then kill the launcher during. In each
+  every step in turn** (section 4, "What a test can do to any step"): 25
+  steps to stop at, 18 to hold at and then kill the launcher during. In each
   the command never runs, nothing stays on the host, and no directory is
   left behind.
 * **A time limit ends a cell** with `124`, after the grace period where the
   command ignores the request; **a line about the cell** is checked field by
   field, for a cell that ran, one that could not be built, and one whose line
   could not be written at all, which is known before anything runs.
+* **A cell is known by its id**: `RSANDBOX_CELL` in the cell is 64
+  hexadecimal digits, and is the cell's hostname.
+* **A record is whole, and is tried every way**: two cells chain, each line
+  carrying the digest of the one before it; a line that is edited, moved,
+  cut out from inside, or cut off at the end against a witness is found, and
+  named by its number; the record holds no argument and no value of the
+  environment, only keyed digests, and a value that is known is found by
+  its digest; the key is this user's own, mode 0600 in a directory of
+  0700, and made once; a record that cannot be kept is known before
+  anything runs, and nothing is added to a file that is no record; and a
+  line goes to journald as a copy, where journald is, and is read back from
+  the journal.
+* **No process shows what a cell was given**: while the cell runs, the
+  command line of the launcher and of every process it started is the title
+  and not the arguments.
+* **A plan says what the cell could do**, checked against what the same
+  tests show the cell can change and reach; **a profile** adds its grants
+  to the cell, and its rules ask for a person (exit `3`) until `--approve`
+  says one approved.
 * **Nothing leaks**: after 40 cells and after 1,344, the directory of the
   anchor is as it was, no mount is in the caller's table, and no process of
   a cell is left.
@@ -724,13 +830,17 @@ continuous integration on kernel 7.0:
   missing, and every test behind such a gate returned without testing: on
   every kernel, in every run. The gates parse the report now, and a host that
   cannot run cells is a failure in continuous integration, not a skip.
-* **42 unit tests** cover the option reader, the mount order, the ceilings of
-  `doctor`, the line about a cell, the doctor's report, the filter's generated
-  program (interpreted instruction by instruction, sockets and Fast Open
-  included), the signal sets and the raw calls.
-* **The option reader and the ceilings are fuzzed** ([rust.md](rust.md),
-  section 7): on every pull request, and every night with the address
-  sanitizer.
+* **58 unit tests** cover the option reader, the mount order, the ceilings of
+  `doctor`, the line about a cell, the record (its keyed digest against RFC
+  4231, the last line read from the end of a file, a file that is no record,
+  what journald takes, the key made once and kept, and that the record holds
+  no content), the reader of a record, the profiles and the sentence of a
+  refusal, the doctor's report, the filter's generated program (interpreted
+  instruction by instruction, sockets and Fast Open included), the signal
+  sets, the command line hidden, and the raw calls.
+* **The option reader, the ceilings, the reader of a record and the profiles
+  with their rules are fuzzed** ([rust.md](rust.md), section 7): on every
+  pull request, and every night with the address sanitizer.
 * `rustfmt` and `clippy -D warnings` in both profiles; `forbid(unsafe_code)`
   everywhere but the crate of raw calls, where every block carries its reason,
   and the count of them is held.
@@ -745,3 +855,233 @@ codes for the audit header the filter checks. The cells are built and tested on
 x86-64. rSandBox is compile-checked for every Linux target the official Rust
 toolchain publishes (35, Android and OpenHarmony left out). The kernel has tables for machines Rust publishes no
 target for; those tables are generated but could not be compiled here.
+
+## 15. The record of a cell
+
+`--result` tells the caller what happened (section 4, step 27). **`--record
+FILE`** keeps it: one line of JSON per cell, appended to a file of the host,
+each line carrying the digest of the line before it. The launcher writes both
+from outside the cell, which can neither read them nor change them: a cell
+has a file only where it was granted, and a grant of the record to a cell
+would be a grant to change what is said of it.
+
+### What a line holds
+
+Around the line of `--result`, which is flattened into it:
+
+* `schema`, the number of the shape of the line, `1` today;
+* `cell`, the id of the cell, and `launcher`, the user and the process that
+  started it;
+* `program`, as it was named on the command line;
+* `arguments` and `environment`: one keyed digest for each argument and, for
+  each variable, its name and the keyed digest of its value;
+* `key`, by which key they were digested: the first sixteen digits of the
+  digest of the key itself, which says which key to look under and nothing
+  else;
+* `prev`, the digest of the line before this one, and nothing for the first
+  line of a file;
+* `started` and `ended_at`, each on the kernel's monotonic clock and on the
+  wall clock.
+
+**The digests are keyed**: HMAC-SHA-256 (FIPS 198-1), over the kind of the
+value, a null byte and the value, with the kinds `rsandbox 1 argument` and
+`rsandbox 1 environment` (over `NAME=value`). Under one key a value always
+gives the same digest, so a value that is already known can be looked for in
+a record (`rsandbox digest` prints the digest of values named on its command
+line, or read one per line from the standard input), and a record cannot be
+read backwards into what ran. What is the policy stays as plain text: the
+program, the paths of the grants, the names of the variables and the sentence
+of a refusal. Without them the record would say nothing.
+
+**The key** is 32 bytes of the kernel's randomness in a file of this user's
+own: `$XDG_STATE_HOME/rsandbox/key`, else `~/.local/state/rsandbox/key`,
+made with mode 0600 in a directory made with 0700, the first time a record is
+asked for. `--record-key FILE` names another; a file that holds 64
+hexadecimal digits is read as them. Two launchers that start together make it
+once: the file is made with `O_EXCL`, and a launcher that finds it already
+there waits up to a second for its 32 bytes. A key of all zeros is refused:
+it is what a file of nulls would give.
+
+**The chain.** Each line carries the SHA-256 of the line before it, as it
+stands in the file, byte for byte. `rsandbox verify FILE` reads the record
+from the start and names the first line that is not as it should be, by its
+number: `not-a-line` (not one object of JSON that names a cell, or one that a
+later rSandBox wrote), `broken` (it does not follow the line before it:
+something was changed, moved or cut out from inside), or `truncated` (the
+record does not end where `--expect-last HASH` says it should: the newest
+lines are missing). It exits `0` for a record that is whole, `1` for one that
+is not, and `2` for a mistake in the options; `--json` says the same for a
+program.
+
+A chain cannot show that the newest lines are gone, because nothing follows
+them to disagree. So whoever keeps the record keeps the digest of its last
+line somewhere else, and `--expect-last` answers whether the record still
+ends there.
+
+**When it is written.** Before anything is built, the launcher has loaded the
+key, looked at the file of the record, and seen whether journald is there
+where a copy is asked for; so a record that cannot be kept is known before
+anything runs. A file that holds anything but lines of rSandBox's is no
+record, and nothing is added to it. When the cell has ended, the launcher
+opens the record, holds it alone (`flock`), reads its last line from the end
+of the file, and writes its line in one `write`, with the digest of that line
+in it: launchers that end together chain one after the other. The line of
+`--result` follows, carrying the digest of the line in the record.
+
+**A launcher that is killed writes nothing**, and the record then has no line
+for that cell. If it is killed inside the write, or the disk fills under it,
+the last line of the record is cut short; no line is added after it, and the
+refusal says why, until a person has moved the cut line away.
+
+### A copy to journald
+
+`--send-journal` sends the line to journald as one datagram, in the format
+journald takes from programs (`MESSAGE=<line>`). It is a copy and not the
+store: another process holds it, with its own access rules, and journald adds
+who sent it: the user, the group and the process, from the datagram's own
+credentials, and the program's name and command line, which it reads from
+`/proc`. Three limits, each measured (section 11, facts 23 and 24):
+
+* **4,096 bytes.** Journald silently drops a longer datagram, so a line
+  longer than that less `MESSAGE=` is sent shortened: the cell, its
+  predecessor, the digest of the whole line, the program, how it ended, the
+  sentence of any error, the times and the key, with `"journal":
+  "shortened"`. The line of `--result` says which of the two went, in
+  `journal`.
+* **The rate limit.** Ten thousand messages in thirty seconds by default; what
+  passes it is dropped. The sender is not told; journald writes afterwards how
+  many lines it dropped.
+* **The sender's command line.** Journald reads it from `/proc` when it gets
+  round to the datagram, so the launcher stays five milliseconds after
+  sending, and a journald slower than that notes the sender's id and name
+  only.
+
+### The command line of the launcher
+
+Journald keeps the command line of a sender as plain text, in a field of its
+own (`_CMDLINE`). Without what follows, a copy of the record in the journal
+would hold every argument of every cell, and so would the process table.
+
+Once the options are read, the launcher writes over the strings of its own
+arguments (section 11, fact 22) with a title, `rsandbox run`, and null bytes
+to the end of them, and never beyond: the environment it was started with is
+the caller's. From then on `/proc/<pid>/cmdline` shows the title and empty
+strings, for the launcher and for every process it starts, as they are
+forked after. `rsandbox plan` and `rsandbox digest` do the same, with their
+own names.
+
+It cannot be done before the options are read, so for those few milliseconds
+the arguments are in the process table as those of any process. Where the
+kernel does not let it be done, the launcher says so and goes on; with
+`--send-journal` it refuses the cell before anything runs instead, because
+journald would write the arguments for good.
+
+## 16. What a cell could do, before it runs
+
+Confinement says what a cell cannot touch. The other half of the question is
+what it *could* change if the command did everything its grants allow.
+**`rsandbox plan [GRANTS...] [-- COMMAND]`** answers it as JSON and builds
+nothing, and the launcher asks the same question of a cell before running it
+wherever its profile has rules.
+
+### The posture
+
+The posture is the most the grants let the cell change, read from the grants
+alone:
+
+| Posture | The grants say | What no copy puts back |
+|---|---|---|
+| `nothing-to-undo` | read-only grants, and tmpfs directories of the cell's own | nothing |
+| `file-reversible` | and a grant for writing | nothing, in principle: the cell could change exactly those places |
+| `has-residue` | and a socket granted by itself, a socket in a directory it may write to, a device granted by itself, or the network | whatever those did |
+
+Each grant's source is looked at once (`lstat`; no link is followed), as the
+cell will see it. A directory granted for writing is looked through for
+sockets three levels deep and in its first thousand entries, because what is
+closed in a grant for reading is open in one for writing; where that look
+stopped early, the answer says so (`looked_everywhere` is `false`). The
+answer names the places (`changes`: each path on the host, and its place in
+the cell where that differs), the sockets (`sockets`), and the kinds of
+residue (`residue`: `socket`, `device`, `network`).
+
+### Credentials
+
+The answer also names what the cell could reach that acts for this user
+(`credentials`: each a path and what it holds), and opens none of them:
+
+* the session bus of this user, the sockets of Docker, Podman and libvirt,
+  the system bus, `$SSH_AUTH_SOCK`, and `$XDG_RUNTIME_DIR/bus`;
+* under the home directory, where a grant covers one: `.ssh`, `.gnupg`,
+  `.aws`, `.azure`, `.config/gcloud`, `.kube`, `.docker/config.json`,
+  `.config/containers/auth.json`, `.cargo/credentials.toml`, `.netrc`,
+  `.npmrc`, `.pypirc`, `.git-credentials`, `.config/gh`, `.claude`, `.codex`,
+  `.gemini`;
+* files named `.env` or `.env.something` at the top of every directory
+  granted, and in the directories one level below one the cell may write to.
+  Examples of such a file are left out: `.env.example`, `.env.sample`,
+  `.env.template`, `.env.dist`, `.env.defaults`, and what ends in `.example`
+  or `.sample`.
+
+A place is named when it is there and a grant covers it. A socket in a
+directory granted read-only is not named where the cell cannot reach it: on
+Landlock ABI 9 or later the kernel closes every one, and on every kernel the
+builder closes the ones it knows by name (section 6). It is a look, not a
+search: directories are listed, the first four thousand entries of the top of
+each, and at most forty directories below one the cell may write to; nothing
+is read from a file; and a credential kept under another name, or deeper than
+that, is not named.
+
+`plan` exits `0` when the profile's rules allow the cell, as they do where
+there is no rule, `3` when they need a person or deny it, `1` when the cell
+could not be built (then the JSON holds an `error`), and `2` for a mistake in
+the options. The command is not needed: `rsandbox plan --ro /usr` is enough.
+Reading the posture costs about 0.2 ms with `/usr` and `/etc` granted
+(section 9).
+
+### Profiles
+
+A profile is a named set of grants to start from, so that a policy is one
+word on a command line: `--profile NAME` for a built-in one, `--profile FILE`
+for a JSON file of the same shape. Whatever else is said on the command line
+adds to it. Three are built in, each a reviewed list:
+
+| Profile | Grants | Bounds |
+|---|---|---|
+| `shell` | `/usr`, `/etc`, an empty `/tmp`, a `PATH`, `HOME=/tmp` | 256 processes |
+| `build` | the same, and an empty `/var/tmp` | 1,024 processes, one hour |
+| `workspace` | as `build` | 512 processes, ten minutes |
+
+Where a system keeps `/bin`, `/sbin`, `/lib` and `/lib64` as directories of
+their own they are granted too (`ro_if_there`); where it keeps them as links
+into `/usr`, or has them not, they are passed over, as a cell that has `/usr`
+has them by the link the builder keeps. `HOME=/tmp` is a directory of the
+cell's own: **no profile grants a home directory, a socket, or the network.**
+
+A profile file is JSON with the fields `description`, `ro`, `ro_if_there`,
+`rw`, `tmpfs`, `env`, `pids`, `nodev`, `time` and `rules`. Paths are absolute
+and nothing in them is expanded. `pids`, `time` and `nodev` stand in for the
+options of those names only where the command line names none: a limit said
+on the command line is not replaced. A field that is misspelt makes the file
+no profile (`deny_unknown_fields`), rather than a profile that quietly grants
+nothing.
+
+**Rules.** A rule has an `effect`, `allow`, `require_approval` or `deny`; the
+`posture` values it is for, every one where none is given; the kinds of
+`residue` it is for (`socket`, `device`, `network`), every one where none is
+given; and a `reason`, which a rule that needs a person, or denies, must
+give, for whoever is asked is owed the why. Of the rules that are for a cell,
+one that denies is found first, wherever it stands in the list; then one that
+needs a person, unless `--approve` says a person approved the cell. An `allow`
+rule says in words what is the case without it. A cell that is refused runs
+nothing, exits `3`, and has a line in the record as one that failed, with the
+sentence:
+
+```text
+rsandbox: the profile refuses: nothing ran. A person must approve a cell that could reach a socket, a device or the network (has-residue): A socket, a device or the network is granted, and what they do leaves this machine: a person should own that. Start it again with --approve once one has
+```
+
+The launcher reads the posture only where the profile has rules, and only
+after the grants are resolved, so that a grant that cannot be built is said
+first. `--approve` is the caller's word that a person approved, and the line
+of the cell says that it was given (`approved`); who that person was,
+rSandBox is not told, and does not know.

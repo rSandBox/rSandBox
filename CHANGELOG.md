@@ -39,13 +39,14 @@ change.
 
 **The suite tries to break it.** Every step of a cell is stopped at in turn,
 and the launcher is killed at every step in turn; 64, 256 and 1,024 cells
-run at once and each must end well; nothing is left behind on the host. 111
+run at once and each must end well; nothing is left behind on the host. 138
 tests, from 91.
 
-**Fuzzing, and a ratchet.** The option reader and the ceilings of `doctor`
-are fuzzed on every pull request and every night (`fuzz/`). The count of
-`unsafe` blocks in the crate of raw calls is held by `tools/unsafe-count.py`,
-which found on its first run that the count in the documents was one short.
+**Fuzzing, and a ratchet.** The option reader, the ceilings of `doctor`, the
+reader of a record and the profiles with their rules are fuzzed on every pull
+request and every night (`fuzz/`, four targets). The count of `unsafe` blocks
+in the crate of raw calls is held by `tools/unsafe-count.py`, which found on
+its first run that the count in the documents was one short.
 
 **Measured.** [docs/scale.md](docs/scale.md) is new: how many cells a machine
 holds, how fast many start together, and what a fleet of agents needs of
@@ -54,6 +55,43 @@ them.
 **Mapped.** [docs/nist-alignment.md](docs/nist-alignment.md) maps the
 development of rSandBox to the practices of NIST SP 800-218 (the Secure
 Software Development Framework), read from the publication itself.
+
+**A cell is known by its id.** Every cell has an id of 256 random bits, which
+is its hostname and `RSANDBOX_CELL` inside it.
+
+**A record of every cell.** `--record FILE` keeps one line of JSON per cell,
+each carrying the digest of the line before it. What was given to the cell is
+not in it: every argument and every value of the environment is a keyed
+digest (HMAC-SHA-256) under a key of this user's own, so a value that is
+already known can be looked for (`rsandbox digest`) and the record cannot be
+read backwards into what ran. `rsandbox verify FILE` reads a record back and
+names a line that was edited, moved or cut out; `--expect-last HASH` says
+whether the newest lines are still there. `--send-journal` sends each line to
+journald as a copy, in another process with its own access rules. It costs
+less than 0.1 ms a cell.
+
+**The command line of the launcher is hidden.** Once the options are read,
+the launcher writes over its own command line, so no other process can read
+from the process table, or from journald, what was given to a cell: journald
+keeps the command line of every sender as plain text (measured on systemd
+260), and with `--send-journal` a command line that cannot be hidden refuses
+the cell before anything runs.
+
+**What a cell could do, before it runs.** `rsandbox plan` says, as JSON and
+without building anything, the most a cell could change from its grants
+(`nothing-to-undo`, `file-reversible` or `has-residue`) and what it could
+reach that looks like a credential: the places a home directory keeps them
+in, a session bus, and files named like `.env`.
+
+**Profiles.** `--profile shell`, `build` or `workspace` is a reviewed set of
+grants to start from, and `--profile FILE` reads a JSON file of the same
+shape. No profile grants a home directory, a socket or the network. A profile
+may carry rules on a cell's posture: one that needs a person refuses the cell
+with exit code `3` unless `--approve` says a person approved it, and one that
+denies refuses it whatever anyone says.
+
+**One more dependency.** `sha2`, for the digests of the chain: four direct
+dependencies, from three.
 
 ## 0.1.1
 

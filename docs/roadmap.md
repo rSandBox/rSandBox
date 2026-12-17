@@ -6,18 +6,18 @@ and none adds a graphical interface: neither is planned.
 Status on 17 December 2026: phase 0 is done, and so is the first part of
 phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0,
 and released as version 0.1.0. In the source, tested here on 6.18 and not
-released: the wall-clock limit of phase 5, the first two lines of a cell
-record (`--result`, one JSON line about how a cell ended), the capacity of a
+released: step 1 below, the wall-clock limit of phase 5, the capacity of a
 machine in `rsandbox doctor` ([scale.md](scale.md)), and the hardening of the
-suite that section "By port" below tells of. Each phase says what would show
-that it is finished.
+suite that section "By port" below tells of; and step 2, phase 1 whole but
+undo and the signature of a record. Each phase says what would show that it
+is finished.
 
 The plan from here, agreed with the owner on 17 December 2026, is one release
 at the end of five steps, and nothing pushed before all five are done: (1)
-what the source holds now; (2) phase 1, a cell that can be read; (3) every
-agent platform, through a stdio server of rSandBox's own and two hooks;
-(4) the host's tools, as tested recipes and profiles; (5) the network by
-name, through a gate in the launcher.
+what the source held before phase 1; (2) phase 1, a cell that can be read;
+(3) every agent platform, through a stdio server of rSandBox's own and two
+hooks; (4) the host's tools, as tested recipes and profiles; (5) the network
+by name, through a gate in the launcher. Steps 1 and 2 are in the source.
 
 ## Phase 0: the cell (done)
 
@@ -34,22 +34,58 @@ has run on a second kernel series.
 
 Make a cell legible to the tools that already govern agents.
 
-* `rsandbox plan GRANTS...` prints, as JSON, what a cell with these grants could
-  change, and what could leave it: the posture of
-  [agents.md](agents.md#4-reversibility-read-from-the-grants).
-* `rsandbox run --record FILE` appends one line per cell: the grants as
-  enforced, the start and the end, the kernel's allowances, how the cell ended;
-  digests in place of content. `rsandbox verify FILE` checks the chain.
-  `--send-journal` sends the same line to journald.
-* A copy of each writable grant taken before the command starts, and
-  `rsandbox undo CELL` to put it back, drilled on a copy before it is reported
-  as held.
-* A profile file, and rules on posture; exit code 3 when a rule would need a
-  person and there is none to ask.
+* **Done, in the source:** `rsandbox plan GRANTS...` prints, as JSON, what a
+  cell with these grants could change, and what it could reach: the posture of
+  [agents.md](agents.md#4-reversibility-read-from-the-grants), the places it
+  could change, and the credentials it could reach.
+* **Done, in the source:** `rsandbox run --record FILE` appends one line per
+  cell: the grants as enforced, the start and the end, the kernel's
+  allowances, how the cell ended; keyed digests in place of content.
+  `rsandbox verify FILE` checks the chain, and `--expect-last HASH` is the
+  witness that catches the newest lines gone. `--send-journal` sends the same
+  line to journald. The launcher hides its own command line once it has read
+  it, so that neither the process table nor the journal keeps what a cell was
+  given.
+* **To do:** a copy of each writable grant taken before the command starts,
+  and `rsandbox undo CELL` to put it back, drilled on a copy before it is
+  reported as held.
+* **Done, in the source:** profiles, `--profile shell`, `build`, `workspace`
+  or a JSON file of the same shape, and rules on posture; exit code 3 when a
+  rule would need a person and there is none to ask.
+* **To do:** the signature of each line of a record; and the browser, desktop
+  and device profiles, with the recipes of the section on the host's tools.
 
 Finished when: a cell's record can be verified after an edit, a reorder and an
 interior deletion, and the truncation of its newest line is caught by a
-witness; and `plan` agrees with what the suite shows a cell can change.
+witness; and `plan` agrees with what the suite shows a cell can change. It
+is: each of the four is a test, and `plan` is checked against what the other
+tests show a cell can change and reach.
+
+## Every agent platform (step 3, to do)
+
+rSandBox stays model-agnostic: the model never matters, only where the tool
+call executes does, and rSandBox can confine only a call that executes on a
+Linux machine the caller controls. Three adapters, strongest first:
+
+* `rsandbox mcp`: a server on the standard streams, with the tools `run`,
+  `plan` and `doctor`, for every harness that has an MCP client. It enforces
+  where the harness's own shell tool is denied and this is the only way to
+  run a command.
+* `rsandbox hook claude-code` and `rsandbox hook codex`: they read the
+  request a harness makes before a tool call, and answer with the same call
+  wrapped in a cell. Convenience, and no boundary: both vendors say that a
+  hook which does not run leaves the command bare.
+* The command line, wherever the tool is the caller's own code.
+
+Not planned: in-process bindings for a language. A cell is built between
+`fork` and `exec`, which is safe only in a single-threaded process. No
+JSON-RPC dependency either: newline-delimited JSON on the standard streams,
+as the MCP specification has it.
+
+Finished when: a test client drives the server over pipes; each hook is fed
+a request shaped as its harness sends one, and its answer is checked field by
+field; and one document of integrations has a row per platform, each naming
+the vendor page checked and the date, or saying "not verified".
 
 ## Phase 2: network by grant
 
@@ -91,7 +127,7 @@ at all fails the run instead of skipping; and the ten ran on 6.18 the same
 day. What the suite says of the network on 7.0 is therefore: nothing yet. It
 will say it with the first run of continuous integration after this change.
 
-### By address, by name, and on the record (to do)
+### By address, by name, and on the record (to do: step 5)
 
 A grant is a port, not an address, and the tables of the network are readable
 from the cell. Both need a network the cell cannot see:
@@ -115,12 +151,42 @@ and the record holds every connection.
 When the kernel's rules for UDP ports reach a release (Landlock ABI 10), `--udp`
 takes ports as `--net` does.
 
+## The host's tools (step 4, to do)
+
+An agent's tools are the host's: a shell and a build, a browser, a desktop, a
+device, a package. Each becomes a recipe tested in a cell, or marked
+unverified where this machine cannot run it, and a profile that carries it.
+No profile grants a home directory, the host's display socket or the network:
+the caller names those.
+
+* **Shell and build.** bash and the coreutils; `cargo build`, `pip install`
+  and `npm install` into the workspace or a prefix of the cell's own; caches
+  granted read-only by name.
+* **Browsers.** Headless Chromium or Playwright with `--no-sandbox`, because
+  the cell refuses it a nested namespace and the cell is the sandbox: one lock
+  where Chromium alone would give two. Fonts, certificates, a writable
+  profile in tmpfs.
+* **Desktop.** Never the host's display: Xvfb inside the cell, with xdotool
+  and scrot, a private screen for a computer-use agent.
+* **Devices.** Device nodes by name (a GPU's render node, a camera, ALSA),
+  never a whole `/dev`.
+* **Packages.** A prefix of the user's own inside the cell, with no new
+  kernel surface; an install script runs inside the cell or not at all. A
+  throwaway copy of a base tree before the run comes after, and overlayfs
+  last, only after a review of how the kernel treats an upper layer it does
+  not trust.
+
+Finished when: each recipe runs in a cell from a test and says what it
+grants; the profile that carries it is built in; and what could not be run
+here says so.
+
 ## Phase 3: who asked for this cell
 
 * `rsandbox run --delegation FILE`: the launcher verifies a signed delegation
   against a public key it holds, before it builds anything.
 * A cell id from `getrandom`, set as the cell's hostname and given in its
   environment, so that a program's own output can be joined to its record.
+  **Done, in the source.**
 
 Finished when: a cell is not built for a delegation that is expired, widened,
 or signed by nobody in the chain.
@@ -146,8 +212,9 @@ purpose.
   every step in turn: the command never runs, nothing stays.
 * 64, 256 and 1,024 cells at once, each ending well, nothing left behind;
   the building times are in [scale.md](scale.md).
-* The option reader and the ceilings of `doctor` are fuzzed, on every pull
-  request and every night ([rust.md](rust.md)).
+* The option reader, the ceilings of `doctor`, the reader of a record and the
+  profiles with their rules are fuzzed, on every pull request and every night
+  ([rust.md](rust.md)).
 * The count of `unsafe` blocks is held by a tool in continuous integration.
 * Two defects were found by this and fixed: the gates above, and a launcher
   that panicked on a reader going away (`rsandbox doctor | head`).
@@ -180,9 +247,12 @@ their records say so.
 
 Version 0.1.0 was released on 17 December 2026: a working prototype, one
 static binary for x86-64 Linux, built from the tag by the release workflow
-([changelog](../CHANGELOG.md)). Version 0.2 comes when phases 1 to 3 are
-done, and the suite has run on machines that are not virtual. Until then
-everything here is a prototype, and the documents say so.
+([changelog](../CHANGELOG.md)). Version 0.1.1 followed the same day, with no
+change to the program. The next release comes when the five steps above are
+done, and its number is settled then; nothing is pushed before. The suite
+will not have run on machines that are not virtual, and the next release will
+say so. Until the bare metal, everything here is a prototype, and the
+documents say so.
 
 ## Not planned
 

@@ -1,0 +1,1 @@
+{"description": "x", "ro": ["/usr"], "rules": [{"effect": "require_approval", "posture": ["file-reversible"], "reason": "Ask."}]}

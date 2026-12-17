@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
+
+//! Profiles: a named set of grants, and what it asks of a cell's posture.
+//!
+//! `rsandbox run --profile build --rw "$PWD" -- make` starts from the
+//! profile's grants and adds what the command line names. A profile is JSON,
+//! so no parser was written for it: the built-in ones are files beside the
+//! source ([`built_in`]), and any file of the same shape is one too
+//! (`--profile /path/to/it.json`).
+//!
+//! What no built-in profile grants: the home directory of any user, a socket
+//! of the host, the network. A caller that needs one names it itself, and
+//! the profile's rules then ask for a person, for a cell that reaches a
+//! socket, a device or the network leaves residue.
+//!
+//! A path in a profile is absolute, as on the command line, and nothing in
+//! one is expanded: no `~`, no variable.
+
+use crate::cell::{self, Spec};
+use crate::posture::Rule;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
+
+/// The built-in profiles, by name and as they are written.
+pub fn built_in() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("shell", include_str!("../profiles/shell.json")),
+        ("build", include_str!("../profiles/build.json")),
+        ("workspace", include_str!("../profiles/workspace.json")),
+    ]
+}
+
+/// A profile, as its file holds it. A field that is not named here makes the
+/// file no profile: a name misspelt would otherwise grant nothing, quietly.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// What it is for, in a sentence.
+    pub description: String,
+    /// Paths the cell may read.
+    #[serde(default)]
+    pub ro: Vec<String>,
+    /// Paths the cell may read where the system keeps them as directories,
+    /// and that are passed over where it has them not, or keeps them as
+    /// links into `/usr`: the loader of one architecture lives where another
+    /// has nothing, and a merged system has `/bin` inside `/usr`. A cell
+    /// that has `/usr` has those by the link the cell builder makes.
+    #[serde(default)]
+    pub ro_if_there: Vec<String>,
+    /// Paths the cell may change.
+    #[serde(default)]
+    pub rw: Vec<String>,
+    /// Empty directories of the cell's own.
+    #[serde(default)]
+    pub tmpfs: Vec<String>,
+    /// Variables of the cell's environment.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The most processes the cell may run at once, where the command line
+    /// names none.
+    #[serde(default)]
+    pub pids: Option<u64>,
+    /// Whether the cell has no device files.
+    #[serde(default)]
+    pub nodev: bool,
+    /// The longest the cell may live, in seconds, where the command line
+    /// names none.
+    #[serde(default)]
+    pub time: Option<u32>,
+    /// What the profile asks of a cell's posture.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+}
+
+/// The profile that goes by `named`: one of the built-in ones, or a file.
+pub fn load(named: &str) -> Result<Profile, String> {
+    let from_file;
+    let text = match built_in().iter().find(|(name, _)| *name == named) {
+        Some((_, text)) => *text,
+        None => match std::fs::read_to_string(Path::new(named)) {
+            Ok(read) => {
+                from_file = read;
+                from_file.as_str()
+            }
+            // A relative name was tried as a file where this stands.
+            Err(error) => {
+                return Err(format!(
+                    "'{named}' is neither a built-in profile ({}) nor a file rSandBox can \
+                     read: {error}",
+                    names().join(", ")
+                ));
+            }
+        },
+    };
+    read(text, named)
+}
+
+/// The profile in the `text` of a file: every rule one a profile may hold.
+pub fn read(text: &str, named: &str) -> Result<Profile, String> {
+    let mut profile: Profile = serde_json::from_str(text)
+        .map_err(|error| format!("the profile '{named}' is not one rSandBox can read: {error}"))?;
+    for rule in &mut profile.rules {
+        // A reason is said in the refusal as the rule holds it, and kept in
+        // the record: the whitespace at its ends is not part of it.
+        rule.reason = rule
+            .reason
+            .take()
+            .map(|reason| reason.trim().to_string())
+            .filter(|reason| !reason.is_empty());
+        rule.checked()
+            .map_err(|error| format!("the profile '{named}', in one of its rules: {error}"))?;
+    }
+    for (field, limit) in [
+        ("pids", profile.pids),
+        ("time", profile.time.map(u64::from)),
+    ] {
+        if limit == Some(0) {
+            return Err(format!(
+                "the profile '{named}', in '{field}': it is a limit, and a limit is 1 \
+                 or more; leave it out to leave the matter to the system"
+            ));
+        }
+    }
+    Ok(profile)
+}
+
+fn names() -> Vec<&'static str> {
+    built_in().iter().map(|(name, _)| *name).collect()
+}
+
+/// Whether a directory of `ro_if_there` is one a cell that has `/usr` has
+/// already: the system has it not, or keeps it as a link into `/usr`. A link
+/// anywhere else is a directory of its own, and is granted.
+fn kept_by_usr(path: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => true,
+        Ok(held) => {
+            held.file_type().is_symlink()
+                && std::fs::canonicalize(path).is_ok_and(|target| target.starts_with("/usr"))
+        }
+    }
+}
+
+impl Profile {
+    /// Add the profile's grants to `spec` as its options would, and its
+    /// rules to the spec. What the command line said before is kept: a
+    /// limit named there is not replaced by the profile's.
+    pub fn apply(self, named: &str, spec: &mut Spec) -> Result<(), String> {
+        let Profile {
+            description,
+            ro,
+            ro_if_there,
+            rw,
+            tmpfs,
+            env,
+            pids,
+            nodev,
+            time,
+            rules,
+        } = self;
+        let said =
+            |field: &str, error: String| format!("the profile '{named}', in '{field}': {error}");
+        let mut grant = |field: &str, option: &str, paths: Vec<String>, if_there: bool| {
+            for path in paths {
+                if if_there && kept_by_usr(&path) {
+                    continue;
+                }
+                cell::grant(spec, std::ffi::OsStr::new(option), &OsString::from(path))
+                    .map_err(|error| said(field, error))?;
+            }
+            Ok::<(), String>(())
+        };
+        grant("ro", "--ro", ro, false)?;
+        grant("ro_if_there", "--ro", ro_if_there, true)?;
+        grant("rw", "--rw", rw, false)?;
+        for dir in tmpfs {
+            let dir = cell::absolute(&OsString::from(dir), "tmpfs")
+                .map_err(|error| said("tmpfs", error))?;
+            spec.tmpfs.push(dir);
+        }
+        for (key, value) in env {
+            let pair = cell::variable("env", &format!("{key}={value}"))
+                .map_err(|error| said("env", error))?;
+            spec.env.push(pair);
+        }
+        if let Some(pids) = pids {
+            if spec.max_processes == 0 {
+                spec.max_processes = pids;
+            }
+        }
+        if let Some(time) = time {
+            if spec.time_limit.is_none() {
+                spec.time_limit = Some(time);
+            }
+        }
+        if nodev {
+            spec.dev = false;
+        }
+        spec.rules = rules;
+        spec.profile = Some(Named {
+            name: named.to_string(),
+            description,
+        });
+        Ok(())
+    }
+}
+
+/// A profile as a spec names it: by name, and what it is for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Named {
+    /// Its name on the command line.
+    pub name: String,
+    /// What it is for, in the sentence its file holds.
+    pub description: String,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::posture::{Effect, Posture, Reading};
+    use std::path::{Path, PathBuf};
+
+    fn empty() -> Spec {
+        Spec {
+            grants: Vec::new(),
+            tmpfs: Vec::new(),
+            env: Vec::new(),
+            cwd: PathBuf::from("/"),
+            dev: true,
+            max_processes: 0,
+            network: None,
+            time_limit: None,
+            notice: None,
+            record: None,
+            record_key: None,
+            send_journal: false,
+            profile: None,
+            rules: Vec::new(),
+            approve: false,
+            id: String::new(),
+        }
+    }
+
+    fn reading(posture: Posture) -> Reading {
+        Reading {
+            posture,
+            changes: Vec::new(),
+            residue: if posture == Posture::HasResidue {
+                vec!["network"]
+            } else {
+                Vec::new()
+            },
+            sockets: Vec::new(),
+            credentials: Vec::new(),
+            looked_everywhere: true,
+        }
+    }
+
+    #[test]
+    fn every_built_in_profile_reads_and_grants_no_more_than_it_says() {
+        for (name, text) in built_in() {
+            let profile = load(name).unwrap();
+            assert!(!profile.description.is_empty(), "{name}");
+            assert!(profile.rw.is_empty(), "{name} changes nothing by itself");
+            let description = profile.description.clone();
+            let mut spec = empty();
+            profile.apply(name, &mut spec).unwrap();
+            assert_eq!(
+                spec.profile.as_ref().map(|profile| profile.name.as_str()),
+                Some(*name)
+            );
+            assert!(spec.network.is_none());
+            assert!(spec.max_processes > 0, "{name} bounds the processes");
+            // Every path is a system directory, granted for reading: no
+            // home of any user, no socket, nothing to change.
+            for grant in &spec.grants {
+                let source = grant.source.display().to_string();
+                assert!(!grant.writable, "{name}: {source}");
+                assert!(
+                    ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64"]
+                        .iter()
+                        .any(|root| Path::new(&source).starts_with(root)),
+                    "{name} grants {source}"
+                );
+            }
+            // A person is asked before residue, and for nothing else.
+            let asking = spec
+                .rules
+                .iter()
+                .find(|rule| rule.effect == Effect::RequireApproval)
+                .unwrap();
+            assert!(asking.is_for(&reading(Posture::HasResidue)));
+            assert!(!asking.is_for(&reading(Posture::FileReversible)));
+            assert!(!asking.is_for(&reading(Posture::NothingToUndo)));
+            // The same text, read as a file, is the same profile.
+            let path = std::env::temp_dir().join(format!(
+                "rsandbox-profile-{name}-{}.json",
+                std::process::id()
+            ));
+            std::fs::write(&path, text).unwrap();
+            let read: Profile = serde_json::from_str(text).unwrap();
+            assert_eq!(read.description, description);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_profile_says_so() {
+        assert!(
+            load("no-such-profile")
+                .unwrap_err()
+                .contains("is neither a built-in profile (shell, build, workspace)")
+        );
+        let path = std::env::temp_dir().join(format!(
+            "rsandbox-profile-mistake-{}.json",
+            std::process::id()
+        ));
+        let refused = |text: &str, said: &str| {
+            std::fs::write(&path, text).unwrap();
+            let error = load(path.to_str().unwrap()).unwrap_err();
+            assert!(error.contains(said), "{text}: {error}");
+        };
+        // A field misspelt is refused, not ignored.
+        refused(
+            r#"{"description": "x", "efect": "allow"}"#,
+            "is not one rSandBox can read",
+        );
+        // A rule that needs a person, or denies, says why.
+        refused(
+            r#"{"description": "x", "rules": [{"effect": "deny"}]}"#,
+            "says why",
+        );
+        // A limit of nothing is no limit.
+        refused(r#"{"description": "x", "pids": 0}"#, "a limit is 1 or more");
+        // A residue that is no kind.
+        refused(
+            r#"{"description": "x", "rules": [{"effect": "deny", "reason": "r", "residue": ["magic"]}]}"#,
+            "which is no kind",
+        );
+        std::fs::remove_file(&path).unwrap();
+        // A path that is not absolute, and a variable that is the cell's own.
+        let mut spec = empty();
+        let refused = Profile {
+            description: "x".to_string(),
+            ro: Vec::new(),
+            ro_if_there: Vec::new(),
+            rw: Vec::new(),
+            tmpfs: vec!["rel".to_string()],
+            env: BTreeMap::new(),
+            pids: None,
+            nodev: false,
+            time: None,
+            rules: Vec::new(),
+        }
+        .apply("x", &mut spec)
+        .unwrap_err();
+        assert!(
+            refused.contains("in 'tmpfs'") && refused.contains("absolute"),
+            "{refused}"
+        );
+        let mut env = BTreeMap::new();
+        env.insert("RSANDBOX_CELL".to_string(), "1".repeat(64));
+        let refused = Profile {
+            description: "x".to_string(),
+            ro: Vec::new(),
+            ro_if_there: Vec::new(),
+            rw: Vec::new(),
+            tmpfs: Vec::new(),
+            env,
+            pids: None,
+            nodev: false,
+            time: None,
+            rules: Vec::new(),
+        }
+        .apply("x", &mut spec)
+        .unwrap_err();
+        assert!(
+            refused.contains("RSANDBOX_CELL is the cell's own"),
+            "{refused}"
+        );
+        // What the command line said first is kept.
+        let mut spec = empty();
+        spec.max_processes = 7;
+        spec.time_limit = Some(3);
+        Profile {
+            description: "x".to_string(),
+            ro: vec!["/etc".to_string()],
+            ro_if_there: vec!["/no/such/dir/anywhere/at/all".to_string()],
+            rw: Vec::new(),
+            tmpfs: Vec::new(),
+            env: BTreeMap::new(),
+            pids: Some(500),
+            nodev: true,
+            time: Some(600),
+            rules: Vec::new(),
+        }
+        .apply("x", &mut spec)
+        .unwrap();
+        assert_eq!((spec.max_processes, spec.time_limit), (7, Some(3)));
+        assert!(!spec.dev);
+        assert_eq!(spec.grants.len(), 1);
+    }
+}

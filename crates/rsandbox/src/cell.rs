@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 use crate::notice::{Line, Notice};
+use crate::record;
 use rsandbox_sys::linux as sys;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -85,6 +86,23 @@ pub struct Spec {
     pub time_limit: Option<u32>,
     /// Where one line about the cell is written when it ends.
     pub notice: Option<Notice>,
+    /// Where the cell's line is kept with the lines of the cells before it.
+    pub record: Option<PathBuf>,
+    /// The file the record is digested under. `None` is this user's own key,
+    /// which is made the first time it is needed.
+    pub record_key: Option<PathBuf>,
+    /// Whether the line is sent to journald as well. It needs `record`.
+    pub send_journal: bool,
+    /// The profile the grants came from; `None` for none.
+    pub profile: Option<crate::profiles::Named>,
+    /// What the profile asks of a cell's posture.
+    pub rules: Vec<crate::posture::Rule>,
+    /// Whether a person approved what the profile asks a person to approve.
+    pub approve: bool,
+    /// The cell's id: 256 bits of the kernel's randomness, in hexadecimal,
+    /// its hostname and `RSANDBOX_CELL` in it. The launcher makes it; it is
+    /// empty until then.
+    pub id: String,
 }
 
 /// The network of the host, as a cell is allowed to use it.
@@ -190,7 +208,7 @@ const CLOSED: &str = "/.closed";
 /// user, or with more. A session bus starts programs, a container daemon is
 /// root on the host, an agent signs with the user's keys. In a directory
 /// granted read-only they are closed, each at its path from the grant's root.
-const SOCKETS: [&str; 19] = [
+pub(crate) const SOCKETS: [&str; 19] = [
     "bus",
     "dbus/system_bus_socket",
     "docker.sock",
@@ -231,6 +249,7 @@ const GRACE_SECONDS: u32 = 10;
 pub enum Point {
     Namespaces,
     MapIds,
+    Hostname,
     LinkToLauncher,
     MountsPrivate,
     OpenGrants,
@@ -257,9 +276,10 @@ pub enum Point {
 
 impl Point {
     /// Every step, in the order a cell is built in.
-    pub const ALL: [Point; 24] = [
+    pub const ALL: [Point; 25] = [
         Point::Namespaces,
         Point::MapIds,
+        Point::Hostname,
         Point::LinkToLauncher,
         Point::MountsPrivate,
         Point::OpenGrants,
@@ -289,6 +309,7 @@ impl Point {
         match self {
             Point::Namespaces => "namespaces",
             Point::MapIds => "map-ids",
+            Point::Hostname => "hostname",
             Point::LinkToLauncher => "link-to-launcher",
             Point::MountsPrivate => "mounts-private",
             Point::OpenGrants => "open-grants",
@@ -449,6 +470,13 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
         network: None,
         time_limit: None,
         notice: None,
+        record: None,
+        record_key: None,
+        send_journal: false,
+        profile: None,
+        rules: Vec::new(),
+        approve: false,
+        id: String::new(),
     };
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -459,6 +487,13 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
             }
             if args[index].is_empty() {
                 return Err("the command is empty".to_string());
+            }
+            if spec.send_journal && spec.record.is_none() {
+                return Err(
+                    "--send-journal needs --record: the line is sent to journald as \
+                            it is written to the record, and carries that record's chain"
+                        .to_string(),
+                );
             }
             return Ok((spec, args[index..].to_vec()));
         }
@@ -516,36 +551,17 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
             }
             Some("--ro") | Some("--rw") => {
                 let value = value(&mut index)?;
-                let (source, target) = split_at_first_equals(&value);
-                if source.is_empty() {
-                    return Err(format!("{} needs a path", option.to_string_lossy()));
-                }
-                spec.grants.push(Grant {
-                    source: PathBuf::from(source),
-                    target: Some(PathBuf::from(target))
-                        .filter(|target| !target.as_os_str().is_empty()),
-                    writable: option == "--rw",
-                });
+                grant(&mut spec, &option, &value)?;
             }
             Some("--tmpfs") => spec.tmpfs.push(absolute(&value(&mut index)?, "--tmpfs")?),
             Some("--env") | Some("-e") => {
                 let value = value(&mut index)?;
-                let text = text(&value)?;
-                let (key, given) = text
-                    .split_once('=')
-                    .ok_or_else(|| format!("--env takes KEY=VALUE, not '{text}'"))?;
-                if key.is_empty() {
-                    return Err("--env needs a key before =".to_string());
-                }
-                spec.env.push((key.to_string(), given.to_string()));
+                spec.env.push(variable("--env", text(&value)?)?);
             }
             Some("--cwd") => spec.cwd = absolute(&value(&mut index)?, "--cwd")?,
             Some("--pids") => {
                 let value = value(&mut index)?;
-                let text = text(&value)?;
-                spec.max_processes = text
-                    .parse()
-                    .map_err(|_| format!("--pids takes a number, not '{text}'"))?;
+                spec.max_processes = processes("--pids", text(&value)?)?;
             }
             Some("--time") => {
                 let value = value(&mut index)?;
@@ -567,12 +583,31 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
                         Notice::Descriptor(number)
                     }
                     Ok(_) => {
-                        return Err("--result takes a descriptor from 2 up, or the absolute \
-                                    path of a file"
+                        return Err("--result takes a descriptor from 2 up, or the path of \
+                                    a file"
                             .to_string());
                     }
-                    Err(_) => Notice::File(absolute(&value, "--result")?),
+                    Err(_) => Notice::File(file(&value, "--result")?),
                 });
+            }
+            Some("--record") => spec.record = Some(file(&value(&mut index)?, "--record")?),
+            Some("--record-key") => {
+                spec.record_key = Some(file(&value(&mut index)?, "--record-key")?)
+            }
+            Some("--send-journal") => spec.send_journal = true,
+            Some("--approve") => spec.approve = true,
+            Some("--profile") => {
+                let value = value(&mut index)?;
+                let named = text(&value)?;
+                if let Some(first) = &spec.profile {
+                    return Err(format!(
+                        "--profile was given twice, as '{}' and as '{named}': a profile names \
+                         one set of grants, and whatever else the cell needs is said on the \
+                         command line",
+                        first.name
+                    ));
+                }
+                crate::profiles::load(named)?.apply(named, &mut spec)?;
             }
             Some("--nodev") => spec.dev = false,
             _ => return Err(format!("unknown option '{}'", option.to_string_lossy())),
@@ -598,7 +633,7 @@ fn split_option(arg: &OsString) -> Result<(OsString, Option<OsString>), String> 
 }
 
 /// Cut at the first `=`, or give the whole argument and nothing.
-fn split_at_first_equals(arg: &OsString) -> (OsString, OsString) {
+fn split_at_first_equals(arg: &OsStr) -> (OsString, OsString) {
     let bytes = arg.as_encoded_bytes();
     match bytes.iter().position(|byte| *byte == b'=') {
         // `=` is ASCII, so cutting the bytes there never splits a character.
@@ -606,9 +641,51 @@ fn split_at_first_equals(arg: &OsString) -> (OsString, OsString) {
             OsString::from_vec(bytes[..at].to_vec()),
             OsString::from_vec(bytes[at + 1..].to_vec()),
         ),
-        None => (arg.clone(), OsString::new()),
+        None => (arg.to_os_string(), OsString::new()),
     }
 }
+
+/// One grant, as `--ro` or `--rw` gives it: a host path, and where it is in
+/// the cell after `=`.
+pub(crate) fn grant(spec: &mut Spec, option: &OsStr, value: &OsStr) -> Result<(), String> {
+    let (source, target) = split_at_first_equals(value);
+    if source.is_empty() {
+        return Err(format!("{} needs a path", option.to_string_lossy()));
+    }
+    spec.grants.push(Grant {
+        source: PathBuf::from(source),
+        target: Some(PathBuf::from(target)).filter(|target| !target.as_os_str().is_empty()),
+        writable: option == "--rw",
+    });
+    Ok(())
+}
+
+/// One variable of the environment, as `KEY=VALUE`. The cell's own variable
+/// is nobody's to give.
+pub(crate) fn variable(option: &str, text: &str) -> Result<(String, String), String> {
+    let (key, given) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{option} takes KEY=VALUE, not '{text}'"))?;
+    if key.is_empty() {
+        return Err(format!("{option} needs a key before ="));
+    }
+    if key == CELL_VARIABLE {
+        return Err(format!(
+            "{CELL_VARIABLE} is the cell's own: rSandBox gives the cell its id in it, \
+             and no other value can be given"
+        ));
+    }
+    Ok((key.to_string(), given.to_string()))
+}
+
+/// How many processes, as `--pids` gives it.
+pub(crate) fn processes(option: &str, text: &str) -> Result<u64, String> {
+    text.parse()
+        .map_err(|_| format!("{option} takes a number, not '{text}'"))
+}
+
+/// The variable that names the cell inside it.
+pub const CELL_VARIABLE: &str = "RSANDBOX_CELL";
 
 /// The ports of a list such as `80,443,8000-8999`, a range spelled out.
 fn ports(list: &str, option: &str) -> Result<Vec<u16>, String> {
@@ -646,7 +723,17 @@ fn text(value: &OsString) -> Result<&str, String> {
         .ok_or_else(|| format!("'{}' is not valid text", value.to_string_lossy()))
 }
 
-fn absolute(value: &OsString, option: &str) -> Result<PathBuf, String> {
+/// A file of the host, as the option names it: absolute, or from where the
+/// launcher stands. It is opened before the cell exists, and what the
+/// command's working directory is plays no part in it.
+fn file(value: &OsString, option: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err(format!("{option} needs a path"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+pub(crate) fn absolute(value: &OsString, option: &str) -> Result<PathBuf, String> {
     if !Path::new(value).is_absolute() {
         return Err(format!(
             "{option} takes an absolute path, not '{}'",
@@ -654,6 +741,13 @@ fn absolute(value: &OsString, option: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(PathBuf::from(value))
+}
+
+/// Make this process's command line say `title` and nothing else of what was
+/// given. Called once the options are read: from then on they may hold what
+/// no other process should read, and `ps` and journald read it there.
+pub fn hide_command_line(title: &[u8]) -> io::Result<()> {
+    sys::hide_command_line(title)
 }
 
 /// Send a signal, named `TERM`, `INT`, `HUP`, `QUIT`, `KILL` or `ALRM`, to one
@@ -679,11 +773,36 @@ pub fn stop(process: Option<&str>, name: Option<&str>) -> Result<(), String> {
 /// A line about the cell is written at the end when `spec` asks for one: when
 /// the cell ran, and also when it could not be built. The line's destination
 /// is opened first, so that a line that cannot be written is known before
-/// anything runs.
-pub fn run(spec: &Spec, command: &[OsString]) -> io::Result<End> {
+/// anything runs. The record is the same, and so is its key.
+///
+/// What a profile asks of the cell's posture is asked before anything is
+/// built: a cell that a rule refuses is never built, and is in the record
+/// as refused.
+pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
+    // First of all: from here nothing shows what was given, not `ps`, and
+    // not journald, which notes the command line of whoever sends it a line.
+    if let Err(error) = sys::hide_command_line(b"rsandbox run") {
+        if spec.send_journal {
+            return Err(unrecorded(io::Error::other(format!(
+                "journald notes the command line of whoever sends it a line, and this \
+                 launcher's could not be hidden: {error}"
+            ))));
+        }
+        eprintln!(
+            "rsandbox: cannot hide the command line, so other processes can read what was \
+             given while the cell runs: {error}"
+        );
+    }
     let began = now();
+    let started = record::now().map_err(unrecorded)?;
     let destination = crate::notice::open(spec.notice.as_ref()).map_err(unwritten)?;
+    // From here on, what goes wrong is said in the line, as with the cell:
+    // the line's destination may by now be the only place left to say it,
+    // for it is the caller's descriptor, and it is closed with the line.
+    let id = record::new_id();
+    spec.id = id.as_ref().cloned().unwrap_or_default();
     let mut line = Line::asked(
+        spec.id.clone(),
         spec.time_limit,
         spec.tmpfs
             .iter()
@@ -699,34 +818,114 @@ pub fn run(spec: &Spec, command: &[OsString]) -> io::Result<End> {
         }),
         sys::landlock::abi(),
     );
-    let outcome = Plan::resolve(spec).and_then(|mut plan| {
-        line.granted(
-            plan.grants.iter().map(|grant| {
-                (
-                    grant.source.display().to_string(),
-                    (grant.target != grant.source).then(|| grant.target.display().to_string()),
-                    grant.writable,
-                )
-            }),
-            plan.locks(),
-        );
-        if let Some(dir) = &plan.owned_anchor {
-            std::fs::create_dir(dir)?;
-        }
-        let end = launch(&mut plan, command, &mut line, began);
-        if let Some(dir) = &plan.owned_anchor {
-            drop(std::fs::remove_dir(dir));
-        }
-        end
-    });
+    line.profile = spec.profile.as_ref().map(|profile| profile.name.clone());
+    line.approved = spec.approve;
+    // The id, the record and its key before anything runs.
+    let key = id
+        .map_err(|error| io::Error::other(format!("cannot draw the cell's id: {error}")))
+        .and_then(|_id| key_for_the_record(&spec));
+    let outcome = if key.is_err() {
+        Err(io::Error::other(
+            key.as_ref()
+                .err()
+                .map_or_else(String::new, ToString::to_string),
+        ))
+    } else {
+        Plan::resolve(&spec).and_then(|mut plan| {
+            line.granted(
+                plan.grants.iter().map(|grant| {
+                    (
+                        grant.source.display().to_string(),
+                        (grant.target != grant.source).then(|| grant.target.display().to_string()),
+                        grant.writable,
+                    )
+                }),
+                plan.locks(),
+            );
+            if !spec.rules.is_empty() {
+                let reading = crate::posture::read(&plan)?;
+                line.posture = Some(reading.posture.name().to_string());
+                let (verdict, reason) = crate::posture::judge(&reading, &spec.rules, spec.approve);
+                if let Some(refusal) = reading.refusal(verdict, reason.as_deref()) {
+                    return Err(io::Error::other(format!("{REFUSED}: {refusal}")));
+                }
+            }
+            if let Some(dir) = &plan.owned_anchor {
+                std::fs::create_dir(dir)?;
+            }
+            let end = launch(&mut plan, command, &mut line, began);
+            if let Some(dir) = &plan.owned_anchor {
+                drop(std::fs::remove_dir(dir));
+            }
+            end
+        })
+    };
     if let Err(error) = &outcome {
         line.failed(&error.to_string(), began, now());
+    }
+    let ended_at = record::now().unwrap_or(started);
+    // The line in the record, then the line about the cell: the second names
+    // the first.
+    if let (Ok(Some(key)), Some(path)) = (&key, &spec.record) {
+        let mut record = record::Record::open(path).map_err(unrecorded)?;
+        let prev = record.last().map_err(unrecorded)?;
+        let entry = record::Entry::new(
+            key,
+            record::Launcher::mine(),
+            command,
+            &spec.env,
+            (started, ended_at),
+            prev,
+            line.clone(),
+        );
+        let appended = record.append(&entry).map_err(unrecorded)?;
+        line.record = Some(appended.digest.clone());
+        if spec.send_journal {
+            let (sent, how) = if appended.text.len() <= record::JOURNAL_LINE_MAX {
+                (appended.text, "line")
+            } else {
+                (record::shortened(&entry, &appended.digest), "shortened")
+            };
+            record::send_to_journal(&sent).map_err(unrecorded)?;
+            line.journal = Some(how.to_string());
+        }
     }
     if let Some(destination) = destination {
         destination.write(&line).map_err(unwritten)?;
     }
     outcome
 }
+
+/// The record and its key, seen to before anything runs: a record that
+/// cannot be written to, or a key that cannot be had, ends the cell there,
+/// and nothing runs. `None` when no record was asked for.
+fn key_for_the_record(spec: &Spec) -> io::Result<Option<record::Key>> {
+    let Some(path) = &spec.record else {
+        return Ok(None);
+    };
+    // What is only looked at comes first, so that a refusal leaves nothing:
+    // no key, and no record begun.
+    if spec.send_journal && !record::journal_is_there() {
+        return Err(unrecorded(io::Error::other(
+            "journald is not there to take the line (there is no \
+             /run/systemd/journal/socket), and --send-journal needs it",
+        )));
+    }
+    // The key first among what is made: a key that cannot be had leaves no
+    // record begun.
+    let key = record::Key::load(spec.record_key.as_deref()).map_err(unrecorded)?;
+    record::can_be_written(path).map_err(unrecorded)?;
+    Ok(Some(key))
+}
+
+/// How an error of the record begins, as one of the line does.
+fn unrecorded(error: io::Error) -> io::Error {
+    io::Error::other(format!("cannot write the record of the cell: {error}"))
+}
+
+/// How the refusal of a profile begins, so that the caller can tell it from
+/// a cell that could not be built: nothing ran, and a person may change that.
+pub const REFUSED: &str = "the profile refuses";
 
 /// Why the line about the cell was not written.
 fn unwritten(error: io::Error) -> io::Error {
@@ -1588,6 +1787,13 @@ fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
             }
         })
     })?;
+    // The cell's name is its own from here on: what a program in it says of
+    // itself can be joined to its record by it, and the host's name is not
+    // in it to be read.
+    step(Point::Hostname, "naming the cell", || {
+        let name = CString::new(plan.id.as_bytes())?;
+        sys::set_hostname(&name)
+    })?;
     step(
         Point::LinkToLauncher,
         "arming the link to the launcher",
@@ -2068,8 +2274,8 @@ fn c(path: &Path) -> io::Result<CString> {
 
 /// A spec made ready: every host path resolved, the grants in mount order.
 #[derive(Debug)]
-struct Plan {
-    grants: Vec<Resolved>,
+pub(crate) struct Plan {
+    pub(crate) grants: Vec<Resolved>,
     aliases: Vec<Alias>,
     /// The host directory the root is built over.
     anchor: PathBuf,
@@ -2086,17 +2292,22 @@ struct Plan {
     /// The locks a test took off.
     unlocked: Unlocks,
     /// The network of the host, shared; `None` for one of the cell's own.
-    network: Option<Network>,
+    pub(crate) network: Option<Network>,
     /// The longest the cell may live, in seconds.
     time_limit: Option<u32>,
+    /// The cell's id.
+    id: String,
 }
 
 /// A grant whose host path is known.
 #[derive(Debug)]
-struct Resolved {
-    source: PathBuf,
-    target: PathBuf,
-    writable: bool,
+pub(crate) struct Resolved {
+    /// The path on the host, as far as links go.
+    pub(crate) source: PathBuf,
+    /// Where it is in the cell.
+    pub(crate) target: PathBuf,
+    /// Whether the cell may change it.
+    pub(crate) writable: bool,
     /// Whether it is a directory. Known once the stage opened it.
     directory: bool,
     /// Whether it is one device file. Known with `directory`.
@@ -2222,7 +2433,7 @@ fn lowest_listenable_port() -> u16 {
 }
 
 impl Plan {
-    fn resolve(spec: &Spec) -> io::Result<Plan> {
+    pub(crate) fn resolve(spec: &Spec) -> io::Result<Plan> {
         if spec.max_processes > 0 && !sys::kernel_version().is_some_and(|v| v >= (5, 14)) {
             return Err(io::Error::other(
                 "--pids needs Linux 5.14 or later: older kernels count every \
@@ -2316,6 +2527,12 @@ impl Plan {
             Some(network) => Some(hold_network(network, unlocked)?),
             None => None,
         };
+        let mut env = spec.env.clone();
+        if !spec.id.is_empty() {
+            // Last, so that it is what the cell sees should its name be given
+            // twice; the options refuse that in any case.
+            env.push((CELL_VARIABLE.to_string(), spec.id.clone()));
+        }
         Ok(Plan {
             aliases,
             grants,
@@ -2323,13 +2540,14 @@ impl Plan {
             owned_anchor,
             devices,
             tmpfs,
-            env: spec.env.clone(),
+            env,
             cwd: clean(&spec.cwd)?,
             dev: spec.dev,
             max_processes: spec.max_processes,
             unlocked,
             network,
             time_limit: spec.time_limit,
+            id: spec.id.clone(),
         })
     }
 
@@ -2825,7 +3043,8 @@ mod tests {
             (vec!["--time", "0", "--", "true"], "seconds from 1"),
             (vec!["--time", "soon", "--", "true"], "seconds from 1"),
             (vec!["--result", "1", "--", "true"], "from 2 up"),
-            (vec!["--result", "x.jsonl", "--", "true"], "absolute path"),
+            (vec!["--result", "", "--", "true"], "--result needs a path"),
+            (vec!["--record", "", "--", "true"], "--record needs a path"),
         ] {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let error = parse(&args).err().unwrap_or_default();
@@ -2956,6 +3175,7 @@ mod tests {
                 unlocked: Unlocks::default(),
                 network: None,
                 time_limit: None,
+                id: String::new(),
             };
             for target in given {
                 if let Some(dir) = target.strip_prefix("tmp:") {

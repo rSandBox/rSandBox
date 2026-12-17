@@ -23,6 +23,7 @@ libfuzzer-sys = "0.4"
 rsandbox-sys = { path = "../crates/rsandbox-sys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -39,6 +40,20 @@ bench = false
 [[bin]]
 name = "capacity"
 path = "fuzz_targets/capacity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile"
+path = "fuzz_targets/profile.rs"
 test = false
 doc = false
 bench = false

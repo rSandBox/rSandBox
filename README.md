@@ -13,15 +13,17 @@ Status: a working prototype, released on 17 December 2026 (version 0.1.1):
 a crate on crates.io, and one static binary for x86-64 Linux. `rsandbox run`
 builds and runs cells, with the host's network by grant; `rsandbox doctor`
 reports what a kernel allows.
-The source holds more than that release does (a limit on time, a line about
-each cell, and the capacity of a machine, all written up below);
+The source holds more than that release does: a limit on time, a line about
+each cell, a record of every cell, a plan of what a cell could do before it
+runs, profiles, and the capacity of a machine, all written up below;
 [CHANGELOG.md](CHANGELOG.md) says what is unreleased.
 Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's runners,
-both x86-64. The governance, identity and logging layers for agents are
-designed ([docs/agents.md](docs/agents.md)) and not built.
+both x86-64. Of the governance, identity and logging layers for agents
+([docs/agents.md](docs/agents.md)), the record, the posture and the profiles
+are built in the source; delegation and the built-in agents are designed
+and not built.
 [docs/roadmap.md](docs/roadmap.md) says what is next;
-[docs/scale.md](docs/scale.md) says how many cells a machine holds;
-[CHANGELOG.md](CHANGELOG.md) says what each release holds.
+[docs/scale.md](docs/scale.md) says how many cells a machine holds.
 
 ## Why
 
@@ -171,15 +173,15 @@ exit 124
 **`--result FD`** or **`--result FILE`** asks for one line of JSON about the
 cell when it ends: how it ended, how long the building and the command took,
 and the grants as they were enforced. A descriptor from 2 up gets the line in
-one write; a file is appended to, one line per cell, which makes a ledger of
-everything that ran. Nothing of it goes to the command's own output, and a
-cell that could not be built has a line too, with the sentence that says why.
+one write; a file is appended to, one line per cell. Nothing of it goes to the
+command's own output, and a cell that could not be built has a line too, with
+the sentence that says why.
 
 ```console
 $ rsandbox run --ro /usr --ro /etc --ro /bin --tmpfs /tmp --env PATH=/usr/bin:/bin \
     --time 1 --result 3 -- sleep 30 3>&1 >/dev/null \
-    | python3 -c 'import json, sys; line = json.loads(sys.stdin.readline()); print(line["ended"], line["time_limit"], line["total_ms"])'
-time-limit 1 1002
+    | python3 -c 'import json, sys; line = json.loads(sys.stdin.readline()); print(line["ended"], line["time_limit"], "over 999 ms:", line["total_ms"] > 999)'
+time-limit 1 over 999 ms: True
 ```
 
 Here descriptor 3 was given, and the shell's `3>&1` carries it into the pipe.
@@ -187,13 +189,220 @@ The line has these fields:
 
 | Field | Meaning |
 |---|---|
-| `ended` | `exit`, `signal`, `stopped` (a request from the caller), `killed`, `time-limit`, or `failed` (the cell could not be built) |
+| `cell` | the cell's id: 64 hexadecimal digits, which are also its hostname and `RSANDBOX_CELL` in it |
+| `ended` | `exit`, `signal`, `stopped` (a request from the caller), `killed`, `time-limit`, or `failed` (the cell could not be built, or its profile refused it) |
 | `code`, `signal` | the command's exit code, or the signal that ended it |
 | `error` | the sentence, when the cell could not be built |
 | `time_limit` | the limit in seconds, where one was given |
 | `build_ms`, `command_ms`, `total_ms` | how long the cell took to build, the command took, and the whole call took |
 | `grants` | every path as enforced: where it is on the host, where it is in the cell, and whether it may be written |
 | `tmpfs`, `max_processes`, `devices`, `network`, `locks`, `landlock_abi` | the rest of the cell as it was built |
+| `record`, `journal` | where one was asked for: the digest of the cell's line in the record, and whether the whole line or a shortened one went to journald |
+| `profile`, `approved`, `posture` | the profile the grants came from, whether a person approved the cell, and what it could have changed |
+
+## A record of every cell
+
+`--result` tells the caller what happened. **`--record FILE`** keeps it: one
+line of JSON per cell, appended to a file, each line carrying the SHA-256 of
+the line before it. The launcher writes it from outside the cell, so a cell
+can neither read it nor change it.
+
+```console
+$ mkdir -p work && cd work
+$ rsandbox run --ro /usr --ro /etc --ro /bin --tmpfs /tmp --env PATH=/usr/bin:/bin \
+    --record cells.jsonl --record-key record.key \
+    -- sh -c 'echo "this argument is not kept: $1"' sh SWORDFISH-7f3a
+this argument is not kept: SWORDFISH-7f3a
+$ rsandbox run --ro /usr --ro /etc --ro /bin --tmpfs /tmp --env PATH=/usr/bin:/bin \
+    --record cells.jsonl --record-key record.key -- true
+$ python3 -c 'import json, sys; [print(c["ended"], c["program"], "chained" if c["prev"] else "first", len(c["arguments"]), "digested") for c in map(json.loads, sys.stdin)]' < cells.jsonl
+exit sh first 4 digested
+exit true chained 0 digested
+```
+
+**What a record holds, and what it never holds.** Each line has the line of
+`--result` in it, and more: the cell's id; the user and process that started
+the cell; when it started and ended, on the wall clock and on the kernel's
+own clock; the program as it was named; the grants as they were enforced;
+and how it ended. **Not the arguments, and not the values of the
+environment**: for each there is a keyed digest (HMAC-SHA-256), the same for
+the same value and giving nothing back without the key. The record cannot be
+read backwards into what ran, but a value that is already known can be looked
+for:
+
+```console
+$ grep -c "$(rsandbox digest --key record.key SWORDFISH-7f3a | head -n 1 | cut -f1)" cells.jsonl
+1
+```
+
+`rsandbox digest [--key FILE] VALUE...` prints the digests of values that are
+known, one per line; with no value it reads them from the standard input, one
+per line, where neither the process table nor a shell's history holds them.
+The key is a file of this user's own, made the first time a record is asked
+for (`$XDG_STATE_HOME/rsandbox/key`, else
+`~/.local/state/rsandbox/key`, mode 0600); `--record-key FILE` names another.
+The record, its key and the file of `--result` are files of the host, named
+as the launcher finds them from where it stands; the command's `--cwd` plays
+no part in them.
+What a record does hold as plain text: the program, the paths of the grants,
+the names of the variables, and the sentence of any refusal. They are the
+policy, and without them the record would say nothing.
+
+**The chain, and the witness.** `rsandbox verify FILE` reads a record back:
+
+```console
+$ rsandbox verify cells.jsonl --json | python3 -c 'import json, sys; a = json.loads(sys.stdin.read()); print(a["whole"], a["lines"])'
+True 2
+$ last=$(rsandbox verify cells.jsonl --json | python3 -c 'import json, sys; print(json.loads(sys.stdin.read())["last"])')
+$ rsandbox verify cells.jsonl --expect-last "$last" | cut -c1-51; echo "exit ${PIPESTATUS[0]}"
+whole: 2 lines, and it ends where its witness says,
+exit 0
+```
+
+A line that was edited, moved or cut out from inside is found, and named by
+its number. What a chain cannot show is that the newest lines are gone:
+nothing follows them. For that, whoever keeps the record keeps the digest of
+its last line somewhere else, and `--expect-last HASH` says whether the
+record still ends there:
+
+```console
+$ head -n 1 cells.jsonl > short.jsonl
+$ rsandbox verify short.jsonl --expect-last "$last" 2>&1 | sed 's/[0-9a-f]\{64\}/…/g'; echo "exit ${PIPESTATUS[0]}"
+rsandbox verify: the record ends at …, not at the digest kept as its witness, …: the newest lines are missing
+exit 1
+```
+
+`rsandbox verify` exits `0` for a record that is whole (and ends where its
+witness says, where one is given), `1` for one that is not, and `2` for a
+mistake in the options. A file that holds anything but lines of rSandBox's is
+no record, and nothing is ever appended to it: `--record` on such a file is
+refused before anything runs, with exit `125`.
+
+**A copy to journald.** `--send-journal` sends each line to journald as one
+datagram, as a copy held by another process with its own access rules, where
+journald itself notes who sent it. It is a copy and not a store, and it has
+three limits, all measured on systemd 260: journald keeps no datagram longer
+than 4,096 bytes and says nothing when it drops one, so a line longer than
+that is sent shortened, with the cell's id, how it ended and the digest of the
+whole line; it drops what passes its rate limit (ten thousand messages in
+thirty seconds by default); and it notes who sent a line from `/proc` when it
+gets round to the datagram, so the launcher stays five milliseconds after
+sending, and a journald slower than that notes the sender's id and name only.
+Where there is no journald, `--send-journal` is refused before anything runs.
+
+**What a record does not do yet.** A launcher that is killed writes nothing:
+it never saw the cell end, and the record then holds no line for that cell.
+Each line carries the digest of the one before it, and is not signed; the key
+that would sign it is designed and not built. The record is a file of the
+launcher's own, and whoever can write that file can change it: the chain
+shows that, it does not prevent it. It costs less than 0.1 ms a cell
+(measured, release build); `--send-journal` costs 5 ms more, for the stay.
+
+## What a cell could do, before it runs
+
+Confinement is one half of the question. The other is what the cell *could*
+change if the command did everything it was allowed to: **`rsandbox plan`**
+answers that from the grants, as JSON, and builds nothing.
+
+```console
+$ rsandbox plan --ro /usr --ro /etc --rw "$PWD=/work" -- sh -c 'echo hi > hi.txt' \
+    | python3 -c 'import json, sys; a = json.loads(sys.stdin.read()); print(a["posture"], a["verdict"], [c["at"] for c in a["changes"]])'
+file-reversible allow ['/work']
+```
+
+The posture is the most a cell could have changed, read from its grants:
+
+| Posture | The cell's grants | What no copy puts back |
+|---|---|---|
+| `nothing-to-undo` | read-only grants, and tmpfs directories of its own | nothing: it could change nothing outside itself |
+| `file-reversible` | and grants for writing | nothing, in principle: it could change exactly those places, and a copy taken before puts them back |
+| `has-residue` | and a socket or a device granted by itself, a socket in a place it may write to, or the network | whatever those did: what was sent, what was read from a camera, what a daemon was asked |
+
+A file granted for writing, a socket and a device are each read as what they
+are on the host. `plan` also names what the cell could reach that looks like
+a credential: the places a home directory keeps them in (`.ssh`, `.gnupg`,
+`.aws`, `.kube`, `.config/gh`, the logins of the agent harnesses, and the
+rest), and a session bus, where a grant covers one and the file is there; and
+files named like `.env` at the top of a granted directory, or one directory
+below one the cell may write to. It is a look, not a search: directories are
+listed, and nothing is read from any file in them. The command is not needed (`rsandbox
+plan --ro /usr` says the posture), and what could not be built is said too,
+with exit `1` and an `error` in the JSON.
+
+`plan` exits `3` when a profile's rules want a person to approve the cell and
+nobody has (below). Reading it costs about 0.2 ms with `/usr` and `/etc`
+granted, and is done only where a profile has rules.
+
+## Profiles
+
+Grants on a command line are complete, and long. A **profile** is a named set
+of grants to start from: `--profile NAME` for a built-in one, or
+`--profile FILE` for a JSON file of the same shape. Whatever else the cell
+needs is said on the command line, and adds to the profile's grants.
+
+| Profile | For | Bounds |
+|---|---|---|
+| `shell` | a shell with the system's programs, in a directory granted beside it | 256 processes |
+| `build` | what compiles and tests, with room under `/tmp` and `/var/tmp` | 1,024 processes, one hour |
+| `workspace` | an agent's turn of work in a directory granted for writing | 512 processes, ten minutes |
+
+All three grant `/usr` and `/etc` to read, an empty `/tmp`, a `PATH`, and
+`HOME=/tmp`: a directory of the cell's own, not any user's home. Where the
+system keeps `/bin`, `/sbin`, `/lib` and `/lib64` as directories they are
+granted too; where it keeps them as links into `/usr`, the cell has them as
+links. **No profile grants a home directory, a socket, or the network:** a
+caller that needs one names it itself.
+
+```console
+$ rsandbox run --profile shell --rw "$PWD=/work" --cwd /work -- sh -c 'echo "home is $HOME"; pwd'
+home is /tmp
+/work
+```
+
+**Rules.** A profile may say what it asks of a cell's posture. Every built-in
+profile has the same two rules: a cell with nothing to undo or with file
+changes runs; one with residue (a socket, a device, the network) needs a
+person. An agent harness has no dialog to show, so the launcher refuses
+instead, with one sentence and exit code `3`, and nothing runs:
+
+```console
+$ rsandbox plan --profile build --net 443 | python3 -c 'import json, sys; a = json.loads(sys.stdin.read()); print(a["posture"], a["verdict"])'; echo "exit ${PIPESTATUS[0]}"
+has-residue needs-a-person
+exit 3
+```
+
+`--approve` says that a person did approve the cell; it then runs, and the
+record says so. A rule with the effect `deny` is asked of no one: that cell
+never runs. A profile file is JSON, so no parser was written for it:
+
+```json
+{
+  "description": "Build in a workspace, with nothing that reaches the network",
+  "ro": ["/usr", "/etc"],
+  "tmpfs": ["/tmp"],
+  "env": { "PATH": "/usr/bin:/bin", "HOME": "/tmp" },
+  "pids": 1024,
+  "time": 3600,
+  "rules": [
+    { "effect": "allow", "posture": ["nothing-to-undo", "file-reversible"] },
+    { "effect": "deny", "posture": ["has-residue"],
+      "reason": "Nothing leaves this machine from a build." }
+  ]
+}
+```
+
+The fields are `description`; `ro`, `rw` and `tmpfs` (absolute paths, with
+`SRC=DEST` as on the command line, and nothing expanded: no `~`, no
+variable); `ro_if_there` for directories a system may keep as links into
+`/usr`, or not have; `env`; `pids`, `time` and `nodev`, which stand in for the
+options of those names where the command line names none; and `rules`. A rule
+has an `effect` (`allow`, `require_approval` or `deny`), the `posture` values
+it is for (every one where left out), the kinds of `residue` it is for
+(`socket`, `device`, `network`), and a `reason`, which a rule that needs a
+person, or denies, must give. Of the rules that are for a cell, one that
+denies is found first, wherever it stands; then one that needs a person,
+unless a person approved. A field that is misspelt makes the file no profile,
+rather than a profile that quietly grants nothing.
 
 ## What a cell is
 
@@ -209,13 +418,21 @@ The line has these fields:
 * **Alone.** It sees none of the host's processes, has no controlling terminal,
   and inherits nothing from its launcher but the standard streams. Its
   environment holds only what was given with `--env`.
+* **Known by its own id.** Every cell has an id of 256 random bits from the
+  kernel's own generator. It is the cell's hostname, `RSANDBOX_CELL` inside
+  the cell, and the `cell` field of every line about it.
 * **Found by its own PATH.** A program is looked up in the cell's PATH, never in
   the launcher's.
 * **Ended by ending.** It ends when its command ends and when its launcher
   ends, taking everything the command started with it. With `--time` it ends
   when the limit runs out.
-* **Reported.** Where `--result` asked for it, one line of JSON says how it
-  ended and what it held.
+* **Reported, and kept where asked.** `--result` returns one line of JSON
+  about the cell. `--record` appends it to a record, with what the cell was
+  given in digests, and `rsandbox verify` reads that record back.
+* **Not to be read from the process table.** Once the options are read, the
+  launcher writes over its own command line, so `ps` shows `rsandbox run` and
+  none of the arguments for as long as the cell lives. Where the kernel does
+  not let it, the launcher says so and goes on.
 
 ## Grants
 
@@ -233,6 +450,9 @@ The line has these fields:
 | `--udp` | UDP datagrams, to and from any port; what resolving a name needs |
 | `--time SECONDS` | the longest the cell may live; the exit is `124` when the limit ended it |
 | `--result FD`, `--result FILE` | one line of JSON about the cell when it ends, on a descriptor from 2 up or appended to a file |
+| `--record FILE`, `--record-key FILE`, `--send-journal` | keep each cell's line in a record, under a key of this user's; send a copy to journald |
+| `--profile NAME`, `--profile FILE` | a named set of grants to start from: `shell`, `build`, `workspace`, or a JSON file |
+| `--approve` | a person approved a cell that its profile's rules want a person for |
 
 Rules, so that a grant means one thing:
 
@@ -331,6 +551,7 @@ command for good. Killing the launcher ends the cell at once. The time limit
 | `127` | the command could not start; the reason is on stderr |
 | `128 + n` | the command was killed by signal `n`; the launcher dies by the same signal |
 | `124` | the time limit ended the cell |
+| `3` | the cell's profile needs a person to approve it, or denies it; the sentence is on stderr, and nothing ran |
 | `2` | a mistake in the options; the usage is on stderr |
 
 A cell that cannot be built says why in a sentence, for example `'/usr' is
@@ -346,7 +567,7 @@ publishes a limit for each. `rsandbox doctor` reads them and does the
 arithmetic:
 
 ```console
-$ rsandbox doctor | tail -17
+$ rsandbox doctor | sed -n '/^CAPACITY/,/^The limit that binds/p'
 CAPACITY: cells at once for this user, from the limits the kernel publishes
 LIMIT                               VALUE       PER CELL        CELLS
 cgroup pids.max                      9518        4 tasks         2379
@@ -363,11 +584,12 @@ user.max_net_namespaces             31727    1 namespace        31727
 kernel.pid_max                    4194304        4 tasks      1048576
 
 The limit that binds: cgroup pids.max, about 2379 cells at once.
-Memory the kernel can give: 7405 MiB. No ceiling is computed from it: what a cell costs depends on its command.
 ```
 
 That is one machine, a 7.9 GB virtual machine: about 2,400 cells at once by
-its limits. A million agents do not need a million cells at once, because
+its limits. The report ends with how much memory the kernel could give, and
+computes no ceiling from it: what a cell costs depends on its command. A
+million agents do not need a million cells at once, because
 they think between tool calls: at one call every 30 seconds, two seconds
 each, a million agents keep about 67,000 cells alive across the fleet.
 [docs/scale.md](docs/scale.md) has the arithmetic, what building many cells
@@ -391,7 +613,11 @@ takes at once, and how a scheduler should read the answer from
 [docs/agents.md](docs/agents.md) sets out the governance, security and logging
 design on top of that: grants as authority, a cell record for a ledger,
 reversibility read from the grants, and how it joins the author's
-[agent-governance](https://github.com/rsh1k/agent-governance) tools.
+[agent-governance](https://github.com/rsh1k/agent-governance) tools. Three
+things above are that design's first layer, built: `rsandbox plan` says what a
+cell could change before anything runs; a profile makes a policy one word long,
+and refuses with exit `3` the cell it wants a person for; and `--record` keeps
+what ran, without what was given to it.
 
 ## Architectures
 
@@ -446,6 +672,23 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
   ([docs/roadmap.md](docs/roadmap.md) says what happened).
 * **No limits yet** on processor time and memory, only on processes (`--pids`)
   and on wall-clock time (`--time`).
+* **A record is chained, and not signed.** Whoever can write the file can
+  change it, and the chain shows that without preventing it. A launcher that is
+  killed writes no line. The digest of the newest line is known only to
+  whoever keeps it elsewhere (`--expect-last`).
+* **`rsandbox plan` is a look, not a proof.** It reads the grants and lists
+  directories, and reads nothing from the files in them. A credential kept
+  under a name it does not know, or deeper than it looks, is not named.
+* **What a profile starts with is what its file says.** A profile is a set of
+  grants like any other: its rules judge the posture of a cell, not what the
+  command does inside it.
+* **The command line is hidden, not never written.** Until the launcher has
+  read its options, a few milliseconds, its arguments are in the process table
+  as those of any process. The environment the launcher itself was started
+  with is the caller's, and is not touched.
+* **`--send-journal` is a copy with journald's own rules.** It drops what
+  passes its rate limit, keeps no datagram longer than 4,096 bytes, and a
+  launcher that ends at once may be noted by its id and name only.
 
 ## Contributing
 
@@ -465,7 +708,7 @@ packaging.
 ## Repository
 
 ```
-crates/rsandbox        the launcher: cells, doctor, checks      no unsafe
+crates/rsandbox        the launcher: cells, record, plan, profiles   no unsafe
 crates/rsandbox-sys    one raw Linux call per function           the only unsafe
 fuzz/                  the readers of the program, fuzzed         no unsafe
 tools/syscalls.py      generates the tables from kernel headers
@@ -476,10 +719,11 @@ docs/                  architecture, agents, roadmap, research, NIST, Rust, scal
 CHANGELOG.md           what each release holds
 ```
 
-About 11,200 lines of hand-written Rust, 2,500 of them the test-suite, a
-540-line generator, and one generated table of 1,400 lines. Three direct
-dependencies: `libc`, `serde` and `serde_json`. The static binary each
-release ships is about 0.9 MB. [NOTICE](NOTICE) covers licences.
+About 14,900 lines of hand-written Rust, 3,700 of them the test-suite, and
+340 more in the fuzzer; a 540-line generator, and one generated table of 1,400
+lines. Four direct dependencies: `libc`, `serde`, `serde_json` and `sha2`. The
+static binary each release ships is about 1.3 MB. [NOTICE](NOTICE) covers
+licences.
 
 ## History
 
