@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rsandbox-sys",
  "serde",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "rsandbox-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]

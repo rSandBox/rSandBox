@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The only rSandBox crate where unsafe is allowed: one raw system call per function"
+description = "Raw Linux system calls for rSandBox, one per function, with the table of their numbers from the kernel's own"
+documentation = "https://docs.rs/rsandbox-sys"
+readme = "README.md"
+keywords = ["linux", "syscall", "landlock", "seccomp", "sandbox"]
+categories = ["os::unix-apis"]
 
 # The same lints as the workspace, with one difference: this crate may use
 # `unsafe`, and every unsafe block must carry its justification.

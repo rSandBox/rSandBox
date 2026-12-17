@@ -5,14 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The rSandBox command line"
+description = "Cells for Linux: a program or an AI-agent tool call run natively, holding only what was granted"
+readme = "README.md"
+keywords = ["sandbox", "landlock", "seccomp", "linux", "agent"]
+categories = ["command-line-utilities", "os::unix-apis"]
 
 [[bin]]
 name = "rsandbox"
 path = "src/main.rs"
 
 [dependencies]
-rsandbox-sys = { path = "../rsandbox-sys" }
+# The version is what crates.io resolves from; the path is what this workspace
+# builds from. Both are named, so that a published crate is one tree with a tag.
+rsandbox-sys = { path = "../rsandbox-sys", version = "0.1.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
