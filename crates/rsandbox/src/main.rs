@@ -47,15 +47,29 @@ GRANTS:
                                  by default
     --nodev                      no device files; otherwise null, zero, full, random,
                                  urandom, the cell's own pseudo-terminals and /dev/shm
+    --net [PORTS]                the host's network: TCP to any port, or only to PORTS,
+                                 a list and ranges as 80,443,8000-8999
+    --listen PORTS               TCP ports the cell may listen on, in the host's network
+    --udp                        UDP datagrams, to and from any port. What the system
+                                 resolver needs to resolve a name
 
 WHAT A CELL IS:
     It starts from an empty root and holds only what was granted. The kernel
     confines it; rSandBox has no daemon, needs no privileges and runs no code
     between the command and the kernel.
 
-    It has no network but its own loopback, sees none of the host's other
-    processes, has no controlling terminal, and inherits nothing but the
-    standard streams. A program is found through the cell's own PATH.
+    It has a network of its own, with nothing in it but a loopback, sees none
+    of the host's other processes, has no controlling terminal, and inherits
+    nothing but the standard streams. A program is found through the cell's
+    own PATH.
+
+    With the network granted, the cell shares the host's, and nothing goes
+    there that was not granted: only the TCP ports named may be reached, and
+    nothing may listen unless --listen says so, nor send a datagram unless
+    --udp does. No other kind of socket can be made: not netlink, not a packet
+    socket. The user's abstract Unix sockets stay closed, and no connection
+    is started without the call that ports are checked in. Needs Landlock ABI
+    version 6 (Linux 6.12).
 
     Grants and tmpfs directories are mounted parents before children, whatever
     the order they are given in. No two share a place, and none is placed on a

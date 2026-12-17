@@ -3,18 +3,20 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-Status on 16 December 2026: phase 0 is done and tested on one machine. Nothing
-else is built. Each phase says what would show that it is finished.
+Status on 17 December 2026: phase 0 is done, and so is the first part of
+phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0.
+Nothing else is built. Each phase says what would show that it is finished.
 
 ## Phase 0: the cell (done)
 
 `rsandbox run` and `rsandbox doctor`. Two locks and a call filter, a cell that
 starts in about three milliseconds, ends with its command, and leaves nothing
-behind. 73 tests; formatting and lint clean in debug and release; compile-checked
-for every Linux target the Rust toolchain publishes.
+behind. 91 tests; formatting and lint clean in debug and release;
+compile-checked for every Linux target the Rust toolchain publishes.
 
 What would show it is finished on more than one machine: the suite run on bare
-metal, on another kernel series, and through continuous integration.
+metal, and on a machine that is not x86-64. Through continuous integration it
+has run on a second kernel series.
 
 ## Phase 1: a cell that can be read
 
@@ -39,22 +41,54 @@ witness; and `plan` agrees with what the suite shows a cell can change.
 
 ## Phase 2: network by grant
 
-A cell has no network. Most agent tools need one, and an agent tool that cannot
-run in a cell is not governed. The design constraint is the property itself:
-what a cell can reach must be no more than its grants.
+A cell has no network unless it is granted. Most agent tools need one, and an
+agent tool that cannot run in a cell is not governed. The design constraint is
+the property itself: what a cell can reach must be no more than its grants.
 
-* A connection the host makes for the cell: a socket granted by itself, through
-  which the cell asks for a destination, and the host connects or refuses.
-  Every connection is a line in the cell record: destination, bytes, duration;
-  never content.
-* Names resolved through the same gate, so that a cell has no resolver of its
-  own.
-* Nothing else: no interface, no route, no address of its own, which would
-  need privileges the launcher does not have.
+### By port (done)
+
+The form of this the kernel can hold without privileges, and with no code
+between the command and the kernel: the cell shares the host's network, and
+Landlock and the call filter hold it to its grants together
+([architecture](architecture.md), section 6).
+
+* `--net PORTS`: TCP connections to those ports, and to no others, by no call.
+* `--listen PORTS`: those TCP ports bound and listened on; nothing else
+  listens.
+* `--udp`: datagrams to and from every port.
+* No other socket: not netlink, not a packet socket; the user's abstract Unix
+  sockets stay closed.
 
 Finished when: a cell with no network grant cannot open one connection, with
-the suite showing it; a cell with a network grant reaches exactly the
-destinations allowed, and nothing else; and the record holds every connection.
+the suite showing it; a cell with a network grant reaches exactly the ports
+granted, and nothing else, by `connect` and by every other call that could
+start a connection; and a cell that shares the network cannot listen, send a
+  datagram or make a socket of another kind without a grant. It is: ten tests
+of the suite say so, on kernels 6.18 and 7.0.
+
+### By address, by name, and on the record (to do)
+
+A grant is a port, not an address, and the tables of the network are readable
+from the cell. Both need a network the cell cannot see:
+
+* A connection the host makes for the cell: a socket granted by itself,
+  through which the cell asks for a destination, and the host connects or
+  refuses. The cell keeps a network namespace of its own, so it sees no table
+  of the host's.
+* Every connection is a line in the cell record: destination, bytes,
+  duration; never content.
+* Names resolved through the same gate, so that a cell has no resolver of its
+  own.
+* Rules by address and by name: a domain, a range, a port on one host only.
+* Nothing else: no interface, no route, no address of a cell's own on the
+  host's network, which would need privileges the launcher does not have.
+
+Finished when: a cell with a network grant reaches exactly the destinations
+allowed, and nothing else; its `/proc/net` shows none of the host's sockets;
+and the record holds every connection.
+
+When the kernel's rules for UDP ports reach a release (Landlock ABI 10), `--udp`
+takes ports as `--net` does.
 
 ## Phase 3: who asked for this cell
 
@@ -106,13 +140,14 @@ their records say so.
 
 ## Phase 8: a first release
 
-When phases 1 to 3 are done and the suite has run in continuous integration on
-more than one kernel: version 0.2. Until then everything here is a prototype,
-and the documents say so.
+When phases 1 to 3 are done, and the suite has run on machines that are not
+virtual: version 0.2. Until then everything here is a prototype, and the
+documents say so.
 
 ## Not planned
 
 * **Features for Windows or macOS.** rSandBox is for Linux.
 * **A graphical interface.**
 * **A daemon, an image, a virtual machine.**
-* **A network a cell can reach by itself.**
+* **An interface, an address or a route of a cell's own on the host's
+  network.** They need privileges the launcher does not have.

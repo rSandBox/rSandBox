@@ -11,7 +11,9 @@ here cares about.
 You need Linux, Rust on the stable channel (see `rust-toolchain.toml`), and
 Python 3 if you want to regenerate the table of system calls. The cell tests
 need a kernel that lets an ordinary user create a user namespace; where the
-host does not, they say so and skip, and `rsandbox doctor` says why.
+host does not, they say so and skip, and `rsandbox doctor` says why. The tests
+of the network by grant need Landlock ABI version 6 as well, and say why they
+return where there is none.
 
 ```console
 $ cargo build
@@ -40,6 +42,17 @@ Landlock, independently. A new kind of grant has to say how each lock holds it,
 and the test has to take each lock off in turn. Where the kernel lets only one
 of them do the job, the grant says so, as a device granted `--ro` does, and is
 refused where that one lock is missing.
+
+**The network is held by two together, and by neither alone.** Landlock holds
+a port in `bind` and in `connect`; the filter closes what goes around that:
+a send with the flag of Fast Open (which starts a connection without
+`connect`), `listen` on a socket that was never bound, and every socket family
+but four, netlink included. Each of those was measured to be a way past the
+other lock. So a cell shares the host's network only where both are on, and a
+change to either has to be measured against the gap in the other:
+[architecture.md](docs/architecture.md#11-kernel-facts-the-design-relies-on),
+facts 11 to 15. A filter cannot read a port or the header of a message; keep
+to what it can see, which is the arguments of the call.
 
 **A right the Landlock ruleset does not name is restricted nowhere.** Adding a
 right to "what a writable place may do" means adding it to the ruleset, or it
@@ -101,7 +114,9 @@ another system, or a graphical interface, is not a change to rSandBox.
   refusal came only because a path was missing.
 * **If your change touches what a cell may do**, take each lock off in a test:
   `.unlocking(&[MOUNTS])`, `[LANDLOCK]`, `[SECCOMP]`. Those tests skip
-  themselves in a release build.
+  themselves in a release build. Not with a network grant: neither lock holds
+  the network on its own, so the cell is then not built, and a test shows
+  that instead.
 * **If your change touches a raw call**, `cargo clippy` on one machine is not
   a portability check. The request number of `ioctl`, for one, is an `int`
   with musl and an `unsigned long` with glibc. CI compiles every Linux target
@@ -117,13 +132,18 @@ another system, or a graphical interface, is not a change to rSandBox.
 The [roadmap](docs/roadmap.md) has the order of work. Beyond it, the most
 valuable things right now:
 
-* **The suite run on other kernels and machines.** It has run on one x86-64
-  machine so far. A report of what passed and what did not, with
-  `rsandbox doctor` output and `uname -a`, is worth a great deal, and so is a
-  fix that comes with it.
+* **The suite run on other kernels and machines.** It has run on x86-64, on
+  two kernels, both in virtual machines: 6.18 in WSL2 and 7.0 on GitHub's
+  runners. A report of what passed and what did not, with `rsandbox doctor`
+  output and `uname -a`, is worth a great deal, and so is a fix that comes
+  with it.
 * **A report from a kernel with Landlock ABI 9 or later** (Linux 7.1 and
   later), where the kernel closes sockets by itself. That path is written from
   the kernel's documentation and has not been run on such a kernel.
+* **A cell with a network grant reaching past its ports**, on any kernel: that
+  is a security issue and belongs in [SECURITY.md](SECURITY.md). The network
+  is held against what was measured on two kernels; another kernel may let
+  something else past Landlock, as Fast Open does on 6.18.
 * **Packaging**, and an AppArmor profile for the systems that want one before
   they let a program create a user namespace.
 

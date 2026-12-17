@@ -3,8 +3,8 @@
 The owner's direction: "follow NIST guidelines for everything". This document
 maps each thing rSandBox does, or plans, to the NIST source that asks for it,
 and says which is which. rSandBox is for Linux; nothing here depends on any
-other system. Evidence gathered on 2026-12-16; each provision quoted was read
-in the publication named.
+other system. Evidence gathered on 2026-12-16 and 2026-12-17; each provision
+quoted was read in the publication named.
 
 ## 1. How to read this
 
@@ -37,13 +37,14 @@ Status "built" means implemented and covered by the test-suite
 |---|---|---|---|
 | A cell holds only its grants, and runs as an ordinary user | SP 800-53 Rev. 5 **AC-6** LEAST PRIVILEGE; AC-6(2) NON-PRIVILEGED ACCESS FOR NONSECURITY FUNCTIONS; AC-6(8) PRIVILEGE LEVELS FOR CODE EXECUTION | only the accesses "necessary to accomplish assigned tasks" | built |
 | The grants are enforced, whatever the command does | **AC-3** ACCESS ENFORCEMENT | "enforce approved authorizations for logical access" | built: two locks and a filter |
-| Nothing enters or leaves a cell but its grants and streams | **AC-4** INFORMATION FLOW ENFORCEMENT; **SC-7** BOUNDARY PROTECTION | enforce the approved flow of information within and between systems | built: no network, sockets closed, devices by name |
+| Nothing enters or leaves a cell but its grants and streams | **AC-4** INFORMATION FLOW ENFORCEMENT; **SC-7** BOUNDARY PROTECTION | enforce the approved flow of information within and between systems | built: no network without a grant, sockets closed, devices by name |
+| A network grant is ports, and nothing else | **SC-7(5)** DENY BY DEFAULT — ALLOW BY EXCEPTION; **SC-7(12)** HOST-BASED PROTECTION | "Deny network communications traffic by default and allow network communications traffic by exception"; "Implement [Assignment: organization-defined host-based boundary protection mechanisms] at [Assignment: organization-defined system components]" | built: `--net`, `--listen`, `--udp`; Landlock and the call filter hold it together, each closing the measured way around the other |
 | Each cell is a domain of its own | AC-6(4) SEPARATE PROCESSING DOMAINS | | built: namespaces per cell |
 | What was granted read-only stays as it was | **SI-7** SOFTWARE, FIRMWARE, AND INFORMATION INTEGRITY | | built: read-only mounts |
 | A cell is the session's least privilege, given per run | [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf), tenet 3: access per session "with the least privileges needed"; tenet 4: dynamic policy, with "artifacts to authenticate automated tasks" | | built: grants per cell; the artifacts are designed (section 3) |
 | Agent-run code is confined | [SP 800-190](https://csrc.nist.gov/pubs/sp/800/190/final): seccomp profiles "constrain the system-level capabilities containers are allocated at runtime" | | built: the call filter, on top of two locks |
 | A cell can be stopped, and fails safe | AI 100-1 **MEASURE 2.6**: evaluated so that "it can fail safely"; **MANAGE 2.4**: mechanisms "to supersede, disengage, or deactivate AI systems that demonstrate performance or outcomes inconsistent with intended use"; AI 600-1 **GV-1.7-001**: "Protocols are put in place to ensure GAI systems are able to be deactivated when necessary." | | built: a stop request, a grace period, an end with the launcher |
-| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated; [SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final) SSDF v1.1 (PO, PS, PW, RV) | | built: 73 tests, each lock taken off in turn; continuous integration defined |
+| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated; [SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final) SSDF v1.1 (PO, PS, PW, RV) | | built: 91 tests, each lock taken off in turn; continuous integration on a second kernel |
 | The threats are named | AI 600-1 **MS-2.7-001** lists "autonomous agents" among the threats to assess; **MEASURE 2.7**: security and resilience are evaluated and documented | | this document; [research](research.md) |
 
 ## 3. What is designed, and what asks for it
@@ -59,6 +60,7 @@ Status "built" means implemented and covered by the test-suite
 | The host is re-examined before a run, and cells are watched | **SI-4** SYSTEM MONITORING; **MANAGE 4.1**: post-deployment monitoring, with "appeal and override, decommissioning, incident response, recovery, and change management"; AI 600-1 MG-2.2-007, MG-4.3-002 | | [agents.md §8](agents.md#8-built-in-agents) |
 | The record's hashes and signatures | [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final) (SHA-256); [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final) (EdDSA); [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) (ML-DSA) and [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) (SLH-DSA), both of 2024-08-13, for signatures that must outlast a quantum computer | | as above |
 | Development with generative models in view | [SP 800-218A](https://csrc.nist.gov/pubs/sp/800/218/a/final), the SSDF community profile for generative AI | | [rust.md](rust.md) |
+| Rules by address and by name, a resolver behind the gate, and a record of every connection | **SC-7(4)** EXTERNAL TELECOMMUNICATION SERVICES, (b) "Establish a traffic flow policy for each managed interface"; **SC-7(8)** ROUTE TRAFFIC TO AUTHENTICATED PROXY SERVERS: "Route [Assignment: organization-defined internal communications traffic] to [Assignment: organization-defined external networks] through authenticated proxy servers at managed interfaces" | | [roadmap.md](roadmap.md), phase 2; [agents.md §5](agents.md#5-the-cell-record) |
 
 ## 4. The AI RMF functions applied to rSandBox
 
@@ -67,7 +69,7 @@ Status "built" means implemented and covered by the test-suite
 | GOVERN | The grant list is the policy, written once and enforced by the kernel. A profile file, reviewed as any code, is designed. |
 | MAP | The grants of a cell say what it can see and touch. `rsandbox plan`, which would print the posture before a run, is designed. |
 | MEASURE | The suite counts: cells that hold with each lock off, what is refused, what is left behind, what a cell costs. The numbers are in [architecture.md](architecture.md#9-what-was-measured). |
-| MANAGE | Stopping a cell is built. Containment by grant, and undo from a copy taken before the run, are designed. |
+| MANAGE | Stopping a cell is built. Containment by grant is built for files and for network ports; undo from a copy taken before the run is designed. |
 
 ## 5. Gaps, stated plainly
 

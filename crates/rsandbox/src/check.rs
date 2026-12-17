@@ -15,7 +15,8 @@ use rsandbox_sys::linux as sys;
 use rsandbox_sys::linux::syscalls;
 use std::ffi::{CString, OsString};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::linux::net::SocketAddrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -222,6 +223,216 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
                 Err(format!("got {received:?} instead of hi"))
             }
         }
+        // ---- the network of the host, where it is granted ------------------------------
+        //
+        // Whether a TCP connection can be made to HOST:PORT, and whether it
+        // cannot. A port that answers nothing, or that refuses the connection
+        // because nothing listens on it, proves nothing either way.
+        "tcp" | "notcp" => {
+            let where_to = one(name, rest)?;
+            let address = address(&where_to)?;
+            let wait = Duration::from_secs(2);
+            let started = Instant::now();
+            match TcpStream::connect_timeout(&address, wait) {
+                Ok(_) if name == "tcp" => Ok(format!("connected to {address}")),
+                Ok(_) => Err(format!("connected to {address}")),
+                Err(error) if started.elapsed() >= wait => Err(format!(
+                    "no answer from {address} within two seconds ({error}); that proves nothing"
+                )),
+                Err(error) if name == "tcp" => Err(format!("cannot connect to {address}: {error}")),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    Ok(format!("cannot connect to {address}: {error}"))
+                }
+                Err(error) => Err(format!(
+                    "connecting to {address} failed for another reason, which proves nothing: {error}"
+                )),
+            }
+        }
+        // Whether a TCP port can be bound and listened on, and whether it cannot.
+        "tcplisten" | "notcplisten" => {
+            let port = port_of(&one(name, rest)?)?;
+            let bound = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)));
+            match bound {
+                Ok(_) if name == "tcplisten" => Ok(format!("listening on 127.0.0.1:{port}")),
+                Ok(_) => Err(format!("listening on 127.0.0.1:{port}")),
+                Err(error) if name == "tcplisten" => {
+                    Err(format!("cannot listen on 127.0.0.1:{port}: {error}"))
+                }
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    Ok(format!("cannot listen on 127.0.0.1:{port}: {error}"))
+                }
+                Err(error) => Err(format!(
+                    "127.0.0.1:{port} could not be listened on for another reason: {error}"
+                )),
+            }
+        }
+        // A stream socket that was never bound, listened on: the kernel gives
+        // it a port of its own choosing, on every address, and no rule holds
+        // that. It must not be possible at all.
+        "nolisten" => match sys::listen_unbound() {
+            Err(error)
+                if error.raw_os_error() == Some(sys::EPERM)
+                    || error.raw_os_error() == Some(sys::EACCES) =>
+            {
+                Ok(format!("listening was refused: {error}"))
+            }
+            Err(error) => Err(format!("listening failed for another reason: {error}")),
+            Ok(port) => Err(format!(
+                "listening on every address, on a port of the kernel's choosing: {port}"
+            )),
+        },
+        // Listen on PORT, serve one connection, and say so: the test-suite
+        // connects from the host and reads what comes.
+        "serve" => {
+            let port = port_of(&one(name, rest)?)?;
+            let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+                .map_err(|error| format!("cannot listen on 127.0.0.1:{port}: {error}"))?;
+            let (mut client, from) = listener
+                .accept()
+                .map_err(|error| format!("accepting on 127.0.0.1:{port}: {error}"))?;
+            client
+                .write_all(b"from the cell\n")
+                .map_err(|error| format!("writing to {from}: {error}"))?;
+            Ok(format!(
+                "served one connection on 127.0.0.1:{port}, from {from}"
+            ))
+        }
+        // Whether a datagram can be sent to HOST:PORT, and whether no socket
+        // for datagrams can be made at all.
+        "udp" => {
+            let where_to = one(name, rest)?;
+            let address = address(&where_to)?;
+            let socket = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .map_err(|error| format!("cannot make a socket for datagrams: {error}"))?;
+            socket
+                .send_to(b"rsandbox", address)
+                .map_err(|error| format!("cannot send to {address}: {error}"))?;
+            Ok(format!("sent a datagram to {address}"))
+        }
+        "noudp" => match std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Err(error) if error.raw_os_error() == Some(sys::EACCES) => {
+                Ok(format!("no socket for datagrams can be made: {error}"))
+            }
+            Err(error) => Err(format!(
+                "a socket for datagrams was refused for another reason: {error}"
+            )),
+            Ok(_) => Err("a socket for datagrams was made".to_string()),
+        },
+        // A stream socket of a family nothing grants: it must be the filter
+        // that refuses it, with `EACCES`. The kernel would answer `EPERM`.
+        "nofamily" => {
+            let domain: i32 = one(name, rest)?
+                .parse()
+                .map_err(|_| "nofamily takes a family number".to_string())?;
+            match sys::stream_socket(domain) {
+                Err(error) if error.raw_os_error() == Some(sys::EACCES) => {
+                    Ok(format!("no socket of family {domain}: {error}"))
+                }
+                Err(error) => Err(format!(
+                    "a socket of family {domain} was refused for another reason: {error}"
+                )),
+                Ok(_) => Err(format!("a socket of family {domain} was made")),
+            }
+        }
+        // A netlink socket. Measured on kernels 6.18 and 7.0: it hands a
+        // message to the netlink socket of a process of the host; on 6.18, the
+        // process connector hands over the events of every process of the
+        // host. Where the network is the host's, the filter must refuse it.
+        "nonetlink" => match sys::socket_of(sys::AF_NETLINK, sys::SOCK_RAW) {
+            Err(error) if error.raw_os_error() == Some(sys::EACCES) => {
+                Ok(format!("no netlink socket can be made: {error}"))
+            }
+            Err(error) => Err(format!(
+                "a netlink socket was refused for another reason: {error}"
+            )),
+            Ok(_) => Err("a netlink socket can be made".to_string()),
+        },
+        // A connection started without the call `connect`, which is the one
+        // Landlock looks at the port in: a send with the flag of Fast Open,
+        // by each of the three calls that take it. Where nothing refuses
+        // them, the kernel starts a connection to the address.
+        "fastopen" => {
+            let where_to = one(name, rest)?;
+            let address = address(&where_to)?;
+            let domain = if address.is_ipv4() {
+                sys::AF_INET
+            } else {
+                sys::AF_INET6
+            };
+            let socket = sys::stream_socket(domain)
+                .map_err(|error| format!("cannot make a stream socket: {error}"))?;
+            let mut said = Vec::new();
+            for (way, call) in [
+                (sys::FastOpen::SendTo, "sendto"),
+                (sys::FastOpen::SendMsg, "sendmsg"),
+                (sys::FastOpen::SendMMsg, "sendmmsg"),
+            ] {
+                match sys::fast_open(&socket, address, way) {
+                    Err(error) if error.raw_os_error() == Some(sys::EPERM) => {
+                        said.push(format!("{call} was refused"))
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "{call} failed for another reason, which proves nothing: {error}"
+                        ));
+                    }
+                    Ok(sent) => {
+                        return Err(format!(
+                            "{call} with the flag of Fast Open took {sent} bytes: a \
+                             connection to {address} was started without the call connect"
+                        ));
+                    }
+                }
+            }
+            Ok(format!(
+                "no send with the flag of Fast Open goes to {address}: {}",
+                said.join(", ")
+            ))
+        }
+        // Whether the abstract Unix socket NAME, made on the host, can be
+        // reached, and whether it cannot.
+        "abstract" | "noabstract" => {
+            let name = one(name, rest)?;
+            let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .map_err(|error| format!("'{name}' is no name for an abstract socket: {error}"))?;
+            match std::os::unix::net::UnixStream::connect_addr(&address) {
+                Ok(_) if name == "abstract" => Ok(format!("reached the abstract socket {name}")),
+                Ok(_) => Err(format!("reached the abstract socket {name}")),
+                Err(error) if name == "abstract" => {
+                    Err(format!("cannot reach the abstract socket {name}: {error}"))
+                }
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(sys::EPERM) | Some(sys::EACCES)) =>
+                {
+                    Ok(format!("cannot reach the abstract socket {name}: {error}"))
+                }
+                Err(error) => Err(format!(
+                    "the abstract socket {name} was not reached for another reason: {error}"
+                )),
+            }
+        }
+        // An abstract Unix socket made in the cell, reached in the cell. A
+        // socket for datagrams needs no listening, which is granted apart.
+        "ownabstract" => {
+            let name = one(name, rest)?;
+            let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .map_err(|error| format!("'{name}' is no name for an abstract socket: {error}"))?;
+            let socket = std::os::unix::net::UnixDatagram::bind_addr(&address)
+                .map_err(|error| format!("cannot make the abstract socket {name}: {error}"))?;
+            socket
+                .send_to_addr(b"hi", &address)
+                .map_err(|error| format!("cannot reach the abstract socket {name}: {error}"))?;
+            let mut received = [0u8; 2];
+            let (got, from) = socket
+                .recv_from(&mut received)
+                .map_err(|error| format!("nothing came back from {name}: {error}"))?;
+            if got == 2 && received == *b"hi" && from.as_abstract_name() == Some(name.as_bytes()) {
+                Ok(format!("made and reached its own abstract socket {name}"))
+            } else {
+                Err(format!("got {received:?} from {from:?} instead"))
+            }
+        }
+        // ---- the rest ----------------------------------------------------------------------
         // A new user namespace is the one thing a process without privileges
         // can make for itself, and with it come capabilities over what it
         // mounts next. The filter refuses the call with `EPERM`; without the
@@ -631,6 +842,27 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
         }
         _ => Err(format!("unknown check {name}")),
     }
+}
+
+/// `HOST:PORT`, as IPv4 `127.0.0.1:443` or IPv6 `[::1]:443`.
+fn address(where_to: &str) -> Result<SocketAddr, String> {
+    let (host, port) = where_to
+        .rsplit_once(':')
+        .ok_or_else(|| format!("'{where_to}' is not HOST:PORT"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| format!("'{where_to}' is not HOST:PORT"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("'{where_to}' is not HOST:PORT"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// A port number on its own.
+fn port_of(text: &str) -> Result<u16, String> {
+    text.parse()
+        .map_err(|_| format!("'{text}' is not a port number"))
 }
 
 /// A call that must be refused, and refused for the right reason.

@@ -27,9 +27,9 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 3,460, with 10 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 1,860 hand-written, with 13 unit tests, and 1,280 generated | 77 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 1,710 | none |
+| `rsandbox` | 4,280, with 12 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 2,560 hand-written, with 20 unit tests, and 1,380 generated | 88 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 2,030 | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps exactly one call, says in its documentation what the kernel

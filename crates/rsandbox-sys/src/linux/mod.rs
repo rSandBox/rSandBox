@@ -17,6 +17,7 @@ pub mod syscalls;
 
 use std::ffi::CStr;
 use std::io;
+use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
 /// `CLONE_NEWUSER`: a new user namespace.
@@ -35,6 +36,14 @@ pub const CLONE_NEWUTS: libc::c_int = libc::CLONE_NEWUTS;
 pub const CLONE_NEWCGROUP: libc::c_int = libc::CLONE_NEWCGROUP;
 /// `CLONE_NEWTIME`: a new time namespace.
 pub const CLONE_NEWTIME: libc::c_int = libc::CLONE_NEWTIME;
+/// `AF_NETLINK`: the family of the sockets that talk to the kernel.
+pub const AF_NETLINK: libc::c_int = libc::AF_NETLINK;
+/// `AF_INET`: the internet protocol, fourth version.
+pub const AF_INET: libc::c_int = libc::AF_INET;
+/// `AF_INET6`: the internet protocol, sixth version.
+pub const AF_INET6: libc::c_int = libc::AF_INET6;
+/// `SOCK_RAW`: the kind netlink sockets are made with.
+pub const SOCK_RAW: libc::c_int = libc::SOCK_RAW;
 
 /// `MS_RDONLY`: no writes through this mount.
 pub const MS_RDONLY: libc::c_ulong = libc::MS_RDONLY;
@@ -377,6 +386,143 @@ pub fn mount_flags(path: &CStr) -> io::Result<libc::c_ulong> {
         0
     };
     Ok(atime | readonly)
+}
+
+/// Make a socket of `domain` and `kind` and nothing more: what the filter
+/// says of a family is said before anything else could.
+pub fn socket_of(domain: libc::c_int, kind: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `socket` takes numbers only, and answers with a descriptor or -1.
+    let socket = unsafe { libc::socket(domain, kind | libc::SOCK_CLOEXEC, 0) };
+    if socket < 0 {
+        return Err(last_error());
+    }
+    Ok(owned(socket))
+}
+
+/// A stream socket of `domain`, and nothing more.
+pub fn stream_socket(domain: libc::c_int) -> io::Result<OwnedFd> {
+    socket_of(domain, libc::SOCK_STREAM)
+}
+
+/// Listen on a stream socket of the internet family that was never bound, as
+/// the kernel lets a program: it gives the socket a port of its own choosing,
+/// on every address. Returns that port.
+pub fn listen_unbound() -> io::Result<u16> {
+    let socket = stream_socket(libc::AF_INET)?;
+    // SAFETY: `socket` is a stream socket of this process; `listen` reads the
+    // descriptor and the number, and writes nothing.
+    if unsafe { libc::listen(descriptor_of(&socket), 1) } < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: a zeroed `sockaddr_in` is a valid value for the kernel to overwrite.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: `socket` is a valid descriptor, `address` is writable for the
+    // length passed, and `length` is a valid, writable length.
+    if unsafe {
+        libc::getsockname(
+            descriptor_of(&socket),
+            std::ptr::from_mut(&mut address).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(u16::from_be(address.sin_port as u16))
+}
+
+/// Which call carries the flag of Fast Open. Each of the three starts a
+/// connection to an address without the call `connect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastOpen {
+    /// `sendto(2)`
+    SendTo,
+    /// `sendmsg(2)`
+    SendMsg,
+    /// `sendmmsg(2)`
+    SendMMsg,
+}
+
+/// Send one byte to `address` with the flag of Fast Open, from a stream
+/// socket that was never connected. Where nothing refuses the call, the kernel
+/// starts a connection to `address`. Says what the call answered.
+pub fn fast_open(socket: &OwnedFd, address: SocketAddr, way: FastOpen) -> io::Result<usize> {
+    // SAFETY: a zeroed `sockaddr_storage` is a valid value for the kernel to read.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let length = match address {
+        SocketAddr::V4(four) => {
+            // SAFETY: a `sockaddr_in` fits in a `sockaddr_storage` and is
+            // written here field by field.
+            let sin = unsafe {
+                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>()
+            };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = address.port().to_be();
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(four.ip().octets()),
+            };
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+        }
+        SocketAddr::V6(six) => {
+            // SAFETY: a `sockaddr_in6` fits in a `sockaddr_storage` and is
+            // written here field by field.
+            let sin = unsafe {
+                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
+            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin.sin6_port = address.port().to_be();
+            sin.sin6_addr = libc::in6_addr {
+                s6_addr: six.ip().octets(),
+            };
+            sin.sin6_flowinfo = six.flowinfo();
+            sin.sin6_scope_id = six.scope_id();
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+        }
+    };
+    let byte = b"x";
+    let mut vector = libc::iovec {
+        iov_base: byte.as_ptr() as *mut libc::c_void,
+        iov_len: 1,
+    };
+    // The header of a message: all zeros, and then the fields that matter.
+    // The C library of musl keeps two padding fields of it private, so the
+    // record cannot be written whole.
+    // SAFETY: `msghdr` is a record of integers and pointers, and all zeros is
+    // a valid value for it.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
+    header.msg_namelen = length;
+    header.msg_iov = &mut vector;
+    header.msg_iovlen = 1;
+    let flags = libc::MSG_FASTOPEN | libc::MSG_DONTWAIT;
+    // SAFETY: `socket` is an open descriptor; every pointer is valid for the
+    // length passed with it, and the calls only read what they point to.
+    let result = unsafe {
+        match way {
+            FastOpen::SendTo => libc::sendto(
+                descriptor_of(socket),
+                byte.as_ptr().cast(),
+                1,
+                flags,
+                (&storage as *const libc::sockaddr_storage).cast(),
+                length,
+            ),
+            FastOpen::SendMsg => libc::sendmsg(descriptor_of(socket), &header, flags),
+            FastOpen::SendMMsg => {
+                let mut messages = [libc::mmsghdr {
+                    msg_hdr: header,
+                    msg_len: 0,
+                }];
+                // The C library of musl counts the flags of this one as unsigned.
+                libc::sendmmsg(descriptor_of(socket), messages.as_mut_ptr(), 1, flags as _) as isize
+            }
+        }
+    };
+    if result < 0 {
+        return Err(last_error());
+    }
+    Ok(result as usize)
 }
 
 /// Which side of a `fork` this process is.

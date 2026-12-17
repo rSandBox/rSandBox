@@ -23,6 +23,57 @@ const NAMESPACE_FLAGS: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWCGROUP
     | libc::CLONE_NEWTIME) as u32;
 
+/// How a cell reaches the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    /// A network namespace of the cell's own: nothing to reach but itself.
+    Own,
+    /// The host's network. Only the sockets the grants can hold can be made.
+    Shared {
+        /// Whether datagrams may be sent and received.
+        udp: bool,
+        /// Whether anything may listen for connections.
+        listen: bool,
+    },
+}
+
+/// The families of socket a cell may make where the network is the host's.
+/// Unix sockets are held by the rules for files and, the abstract ones, by
+/// Landlock's scope; `AF_ALG` is the kernel's cipher service and reaches no
+/// network. Netlink is not among them: measured on kernels 6.18 and 7.0, a
+/// datagram of the protocol kept for programs reached the netlink socket of a
+/// process of the host, and on 6.18 the process connector handed the cell the
+/// events of every process of the host. Every other family reaches something
+/// no grant names too: a packet socket sees every frame, Bluetooth and VSOCK
+/// reach devices and the host of a virtual machine.
+const SHARED_FAMILIES: [u32; 4] = [
+    libc::AF_UNIX as u32,
+    libc::AF_ALG as u32,
+    libc::AF_INET as u32,
+    libc::AF_INET6 as u32,
+];
+/// The bits of the type of a socket that say which kind it is; the rest are
+/// flags such as `SOCK_CLOEXEC`.
+const SOCK_KIND: u32 = 0xf;
+const SOCK_STREAM: u32 = libc::SOCK_STREAM as u32;
+const SOCK_DGRAM: u32 = libc::SOCK_DGRAM as u32;
+const IPPROTO_IP: u32 = libc::IPPROTO_IP as u32;
+const IPPROTO_TCP: u32 = libc::IPPROTO_TCP as u32;
+const IPPROTO_UDP: u32 = libc::IPPROTO_UDP as u32;
+
+/// `MSG_FASTOPEN`: the flag that sends data with the first packet of a
+/// connection, which starts the connection.
+const MSG_FASTOPEN: u32 = libc::MSG_FASTOPEN as u32;
+/// The calls that take the flag of Fast Open, and the argument of each that
+/// holds the flags.
+const FAST_OPEN: [(Call, u32); 3] = [(Call::Sendto, 3), (Call::Sendmsg, 2), (Call::Sendmmsg, 3)];
+
+/// The number of `call` on this machine, where it has one.
+fn number(call: Call) -> Option<u32> {
+    let number = call.number();
+    (number >= 0).then_some(number as u32)
+}
+
 /// Make one instruction that answers every call with `value`.
 pub fn answer(value: u32) -> libc::sock_filter {
     libc::sock_filter {
@@ -74,6 +125,16 @@ fn any_bit(mask: u32, if_set: u8, if_clear: u8) -> libc::sock_filter {
     }
 }
 
+/// Keep only the bits of `mask` in the loaded word.
+fn masked(mask: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k: mask,
+    }
+}
+
 fn refused(error: libc::c_int) -> libc::sock_filter {
     answer(libc::SECCOMP_RET_ERRNO | (error as u32 & DATA))
 }
@@ -101,10 +162,14 @@ pub fn low_half(base: u32, big_endian: bool) -> u32 {
 ///    refusal.
 /// 5. A plain fork stays allowed; `clone` is refused when it asks for a
 ///    namespace. `clone3` answers `ENOSYS`, so the C library falls back.
-/// 6. Everything else passes.
+/// 6. Where the network is the host's, `socket` is looked at by its family,
+///    type and protocol; `listen` is refused unless something may listen; and
+///    a send with the flag of Fast Open, which starts a connection that no
+///    rule of Landlock sees, is refused ([`sockets`]).
+/// 7. Everything else passes.
 ///
 /// `None` on an architecture rSandBox has no table for.
-pub fn cell_program() -> Option<Vec<libc::sock_filter>> {
+pub fn cell_program(network: Network) -> Option<Vec<libc::sock_filter>> {
     let arch = syscalls::audit_arch()?;
     let number = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
     let machine = std::mem::offset_of!(libc::seccomp_data, arch) as u32;
@@ -156,8 +221,114 @@ pub fn cell_program() -> Option<Vec<libc::sock_filter>> {
         program.push(any_bit(NAMESPACE_FLAGS, 0, 1));
         program.push(refused(libc::EPERM));
     }
+    if let Network::Shared { udp, listen } = network {
+        sockets(
+            &mut program,
+            udp,
+            listen,
+            arguments,
+            cfg!(target_endian = "big"),
+        );
+    }
     program.push(answer(libc::SECCOMP_RET_ALLOW));
     Some(program)
+}
+
+/// The rules for sockets where the network is the host's. Appended to
+/// `program`; the answer that lets a call pass must come right after them.
+///
+/// A family other than the allowed ones could reach something no grant names:
+/// packet sockets see every frame, Bluetooth and VSOCK reach devices and the
+/// host of a virtual machine. Of the internet family only the kinds granted
+/// may be made: streams, and datagrams with `--udp`.
+///
+/// `listen` is refused unless something was granted to listen. Landlock holds
+/// the port of a socket that is bound, and nothing holds the port the kernel
+/// gives a socket that was never bound when it listens: measured on kernels
+/// 6.18 and 7.0, such a socket listens on every address, on a port of the
+/// kernel's choosing. So the call is not made at all without a grant, which
+/// closes the Unix sockets of the cell's own to listening as well.
+///
+/// Landlock holds the port of a connection when `connect` is called. A send
+/// with the flag of Fast Open starts a connection without that call, to any
+/// port: measured on kernel 6.18, a cell granted one port reached another
+/// this way, where `connect` was refused; on 7.0 the kernel refused it as it
+/// refuses `connect`. So the flag is refused here, on every kernel. It counts
+/// only in the flags of the call itself; in the header of a message, measured
+/// on both kernels, the kernel does not act on it.
+fn sockets(
+    program: &mut Vec<libc::sock_filter>,
+    udp: bool,
+    listen: bool,
+    arguments: u32,
+    big_endian: bool,
+) {
+    // The old multiplexer of the socket calls cannot be looked into: its
+    // arguments lie behind a pointer. It answers ENOSYS, and the C library
+    // falls back to the calls themselves.
+    if let Some(old) = number(Call::Socketcall) {
+        program.push(equal(old, 0, 1));
+        program.push(refused(libc::ENOSYS));
+    }
+    if !listen {
+        if let Some(listen) = number(Call::Listen) {
+            program.push(equal(listen, 0, 1));
+            program.push(refused(libc::EPERM));
+        }
+    }
+    for &(call, argument) in &FAST_OPEN {
+        if let Some(number) = number(call) {
+            let flags = low_half(arguments + 8 * argument, big_endian);
+            program.push(equal(number, 0, 3));
+            program.push(load(flags));
+            program.push(any_bit(MSG_FASTOPEN, 0, 1));
+            program.push(refused(libc::EPERM));
+        }
+    }
+    let Some(socket) = number(Call::Socket) else {
+        return;
+    };
+    let domain = low_half(arguments, big_endian);
+    let kind = low_half(arguments + 8, big_endian);
+    let protocol = low_half(arguments + 16, big_endian);
+    let [unix, alg, inet, inet6] = SHARED_FAMILIES;
+    // Every jump is counted from here, to one of the instructions that end a
+    // way: a refusal, or the answer that lets a call pass, which follows the
+    // block. The block is as long without the grant for datagrams as with it:
+    // what changes is whether a datagram is looked at or refused at once.
+    let end = 19;
+    let pass = |at: usize| (end - 1 - at) as u8;
+    let stop = |at: usize| (end - 2 - at) as u8;
+    let mut block = vec![
+        load(std::mem::offset_of!(libc::seccomp_data, nr) as u32),
+        equal(socket, 0, pass(1)),
+        load(domain),
+        equal(unix, pass(3), 0),
+        equal(alg, pass(4), 0),
+        // Of the internet family: IPv6 skips the test for IPv4; neither is refused.
+        equal(inet6, 1, 0),
+        equal(inet, 0, stop(6)),
+        load(kind),
+        masked(SOCK_KIND),
+        // A stream skips the tests for datagrams, and gets its own.
+        equal(SOCK_STREAM, 5, 0),
+        // A datagram goes on only where datagrams are granted.
+        if udp {
+            equal(SOCK_DGRAM, 0, stop(10))
+        } else {
+            refused(libc::EACCES)
+        },
+        load(protocol),
+        equal(IPPROTO_IP, pass(12), 0),
+        equal(IPPROTO_UDP, pass(13), 0),
+        refused(libc::EACCES),
+        load(protocol),
+        equal(IPPROTO_IP, pass(16), 0),
+        equal(IPPROTO_TCP, pass(17), 0),
+    ];
+    block.push(refused(libc::EACCES));
+    debug_assert_eq!(block.len(), end);
+    program.extend(block);
 }
 
 /// Install `program` as the system-call filter of the calling process.
@@ -196,14 +367,37 @@ mod tests {
     const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
     const KILLED: u32 = libc::SECCOMP_RET_KILL_PROCESS;
     const ERRNO: u32 = libc::SECCOMP_RET_ERRNO;
+    const CLOSED: Network = Network::Shared {
+        udp: false,
+        listen: false,
+    };
 
     /// The answer a program gives to one call, found the way the kernel does:
     /// by running it on the words seccomp would hand it.
-    fn run(program: &[libc::sock_filter], arch: u32, number: u32, first: u32, second: u32) -> u32 {
+    fn run(
+        program: &[libc::sock_filter],
+        arch: u32,
+        number: u32,
+        first: u32,
+        second: u32,
+        third: u32,
+    ) -> u32 {
+        run_arguments(program, arch, number, [first, second, third, 0])
+    }
+
+    /// The same, with the fourth argument as well: `sendto` takes its flags
+    /// there.
+    fn run_arguments(
+        program: &[libc::sock_filter],
+        arch: u32,
+        number: u32,
+        arguments: [u32; 4],
+    ) -> u32 {
+        let [first, second, third, fourth] = arguments;
         // `seccomp_data`: the call number, the machine code, the instruction
         // pointer and six arguments, as 32-bit words on a little-endian machine.
         let words = [
-            number, arch, 0, 0, first, 0, second, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            number, arch, 0, 0, first, 0, second, 0, third, 0, fourth, 0, 0, 0, 0, 0,
         ];
         let mut loaded = 0u32;
         let mut at = 0usize;
@@ -217,6 +411,14 @@ mod tests {
             if kind == libc::BPF_LD as u16 {
                 loaded = words[(step.k / 4) as usize];
                 at += 1;
+            } else if kind == libc::BPF_ALU as u16 {
+                assert_eq!(
+                    test,
+                    libc::BPF_AND as u16,
+                    "an operation the test does not know: {step:#x?}"
+                );
+                loaded &= step.k;
+                at += 1;
             } else if kind == libc::BPF_JMP as u16 {
                 let yes = if test == libc::BPF_JEQ as u16 {
                     loaded == step.k
@@ -228,6 +430,7 @@ mod tests {
                     panic!("a jump the test does not know: {step:#x?}")
                 };
                 at += 1 + usize::from(if yes { step.jt } else { step.jf });
+                assert!(at < program.len(), "a jump left the program");
             } else {
                 panic!("an instruction the test does not know: {step:#x?}")
             }
@@ -243,56 +446,82 @@ mod tests {
         program[1].k
     }
 
+    fn own() -> Vec<libc::sock_filter> {
+        cell_program(Network::Own).unwrap()
+    }
+
     /// The program must end every path in an answer, and fit in the kernel's limits.
     #[test]
     fn a_cell_program_fits_what_seccomp_accepts() {
-        let program = cell_program().unwrap_or_default();
-        assert!(!program.is_empty());
-        // The kernel takes at most 4096 instructions of one filter.
-        assert!(program.len() <= 4096, "{} instructions", program.len());
-        // Every jump is short, so that none can leave the program: each test
-        // lies in a chain with its answer next to it.
-        for step in &program {
-            if step.code & 0x07 == libc::BPF_JMP as u16 {
-                assert!(
-                    step.jt <= 3 && step.jf <= 3,
-                    "a jump further than the next answer: {step:#x?}"
-                );
+        for network in [
+            Network::Own,
+            CLOSED,
+            Network::Shared {
+                udp: true,
+                listen: false,
+            },
+            Network::Shared {
+                udp: true,
+                listen: true,
+            },
+        ] {
+            let program = cell_program(network).unwrap_or_default();
+            assert!(!program.is_empty());
+            // The kernel takes at most 4096 instructions of one filter.
+            assert!(program.len() <= 4096, "{} instructions", program.len());
+            // No jump leaves the program, whichever way it goes.
+            for (at, step) in program.iter().enumerate() {
+                if step.code & 0x07 == libc::BPF_JMP as u16 {
+                    assert!(
+                        at + 1 + step.jt as usize <= program.len()
+                            && at + 1 + step.jf as usize <= program.len(),
+                        "a jump out of the program: {step:#x?} at {at}"
+                    );
+                }
+                // A comparison needs something loaded; so does an operation.
+                if step.code & 0x07 != libc::BPF_LD as u16 {
+                    assert!(
+                        step.code & 0x07 != libc::BPF_ALU as u16
+                            || step.code & 0xf0 == libc::BPF_AND as u16,
+                        "an operation the kernel may not have: {step:#x?}"
+                    );
+                }
             }
+            // The last instruction is what every allowed call reaches.
+            assert_eq!(program.last().map(|step| step.k), Some(ALLOW));
         }
-        // The last instruction is what every allowed call reaches.
-        assert_eq!(program.last().map(|step| step.k), Some(ALLOW));
     }
 
     #[test]
     fn every_refused_call_is_answered_with_its_error() {
-        let program = cell_program().unwrap();
-        let arch = arch_of(&program);
-        let mut checked = 0;
-        for call in Call::ALL {
-            let Some(error) = call.refusal() else {
-                continue;
-            };
-            let number = call.number();
-            if number < 0 {
-                continue;
+        for program in [own(), cell_program(CLOSED).unwrap()] {
+            let arch = arch_of(&program);
+            let mut checked = 0;
+            for call in Call::ALL {
+                let Some(error) = call.refusal() else {
+                    continue;
+                };
+                let number = call.number();
+                if number < 0 {
+                    continue;
+                }
+                assert_eq!(
+                    run(&program, arch, number as u32, 0, 0, 0),
+                    errno(error),
+                    "{call:?} must be refused"
+                );
+                checked += 1;
             }
-            assert_eq!(
-                run(&program, arch, number as u32, 0, 0),
-                errno(error),
-                "{call:?} must be refused"
+            assert!(
+                checked >= 30,
+                "the table of this machine knows fewer calls than expected"
             );
-            checked += 1;
         }
-        assert!(
-            checked >= 30,
-            "the table of this machine knows fewer calls than expected"
-        );
     }
 
     #[test]
     fn ordinary_calls_pass() {
-        let program = cell_program().unwrap();
+        let program = own();
         let arch = arch_of(&program);
         for call in [
             libc::SYS_read,
@@ -300,29 +529,29 @@ mod tests {
             libc::SYS_openat,
             libc::SYS_getpid,
         ] {
-            assert_eq!(run(&program, arch, call as u32, 0, 0), ALLOW);
+            assert_eq!(run(&program, arch, call as u32, 0, 0, 0), ALLOW);
         }
         // The last number the kernel gives out is one of its own.
-        assert_eq!(run(&program, arch, syscalls::HIGHEST, 0, 0), ALLOW);
+        assert_eq!(run(&program, arch, syscalls::HIGHEST, 0, 0, 0), ALLOW);
     }
 
     /// A call the filter has never heard of does not go through: Linux fills
     /// an old gap now and then, and adds calls above the table.
     #[test]
     fn numbers_the_kernel_gives_to_no_call_are_missing() {
-        let program = cell_program().unwrap();
+        let program = own();
         let arch = arch_of(&program);
         let missing = errno(libc::ENOSYS);
         // Above the table.
-        assert_eq!(run(&program, arch, syscalls::HIGHEST + 1, 0, 0), missing);
+        assert_eq!(run(&program, arch, syscalls::HIGHEST + 1, 0, 0, 0), missing);
         if let Some(private) = syscalls::PRIVATE_FROM {
             // Up to where the calls private to the machine begin, which may be made.
-            assert_eq!(run(&program, arch, private - 1, 0, 0), missing);
-            assert_eq!(run(&program, arch, private, 0, 0), ALLOW);
+            assert_eq!(run(&program, arch, private - 1, 0, 0, 0), missing);
+            assert_eq!(run(&program, arch, private, 0, 0, 0), ALLOW);
         }
         // The highest of all is an x32 call on x86-64, and kills there.
         assert_eq!(
-            run(&program, arch, u32::MAX, 0, 0),
+            run(&program, arch, u32::MAX, 0, 0, 0),
             if syscalls::X32_SHARES_THE_MACHINE_CODE {
                 KILLED
             } else {
@@ -332,16 +561,16 @@ mod tests {
         for &(first, last) in syscalls::UNSPENT {
             for number in [first, (first + last) / 2, last] {
                 assert_eq!(
-                    run(&program, arch, number, 0, 0),
+                    run(&program, arch, number, 0, 0, 0),
                     missing,
                     "{number} is given to no call"
                 );
             }
             // The numbers around the run are given out, and are not caught by it.
             if first > 0 {
-                assert_ne!(run(&program, arch, first - 1, 0, 0), missing);
+                assert_ne!(run(&program, arch, first - 1, 0, 0, 0), missing);
             }
-            assert_ne!(run(&program, arch, last + 1, 0, 0), missing);
+            assert_ne!(run(&program, arch, last + 1, 0, 0, 0), missing);
         }
     }
 
@@ -369,11 +598,11 @@ mod tests {
 
     #[test]
     fn another_machine_code_is_killed_before_its_calls_are_looked_at() {
-        let program = cell_program().unwrap();
+        let program = own();
         let arch = arch_of(&program);
-        assert_eq!(run(&program, arch ^ 1, 0, 0, 0), KILLED);
+        assert_eq!(run(&program, arch ^ 1, 0, 0, 0, 0), KILLED);
         assert_eq!(
-            run(&program, arch ^ 1, libc::SYS_getpid as u32, 0, 0),
+            run(&program, arch ^ 1, libc::SYS_getpid as u32, 0, 0, 0),
             KILLED
         );
     }
@@ -381,23 +610,23 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x32_calls_are_killed_even_when_their_number_is_an_allowed_call() {
-        let program = cell_program().unwrap();
+        let program = own();
         let arch = arch_of(&program);
         let bit = X32_SYSCALL_BIT;
         assert_eq!(
-            run(&program, arch, bit | libc::SYS_getpid as u32, 0, 0),
+            run(&program, arch, bit | libc::SYS_getpid as u32, 0, 0, 0),
             KILLED
         );
         assert_eq!(
-            run(&program, arch, bit | libc::SYS_mount as u32, 0, 0),
+            run(&program, arch, bit | libc::SYS_mount as u32, 0, 0, 0),
             KILLED
         );
-        assert_eq!(run(&program, arch, bit, 0, 0), KILLED);
+        assert_eq!(run(&program, arch, bit, 0, 0, 0), KILLED);
     }
 
     #[test]
     fn clone_is_refused_only_when_it_asks_for_a_namespace() {
-        let program = cell_program().unwrap();
+        let program = own();
         let arch = arch_of(&program);
         let clone = Call::Clone.number() as u32;
         let argument = if cfg!(target_arch = "s390x") { 1 } else { 0 };
@@ -406,7 +635,7 @@ mod tests {
         } else {
             (0, libc::SIGCHLD as u32)
         };
-        assert_eq!(run(&program, arch, clone, first, second), ALLOW);
+        assert_eq!(run(&program, arch, clone, first, second, 0), ALLOW);
         for flag in [
             libc::CLONE_NEWUSER,
             libc::CLONE_NEWNS,
@@ -421,7 +650,7 @@ mod tests {
                 (0, libc::SIGCHLD as u32 | flag as u32)
             };
             assert_eq!(
-                run(&program, arch, clone, first, second),
+                run(&program, arch, clone, first, second, 0),
                 errno(libc::EPERM),
                 "clone with {flag:#x} must be refused"
             );
@@ -436,13 +665,267 @@ mod tests {
 
     #[test]
     fn clone3_is_missing_so_that_the_library_falls_back() {
-        let program = cell_program().unwrap();
+        let program = own();
         let arch = arch_of(&program);
         let number = Call::Clone3.number();
         if number >= 0 {
             assert_eq!(
-                run(&program, arch, number as u32, 0, 0),
+                run(&program, arch, number as u32, 0, 0, 0),
                 errno(libc::ENOSYS)
+            );
+        }
+    }
+
+    // ---- sockets, where the network is the host's ------------------------------------------
+
+    const STREAM: u32 = libc::SOCK_STREAM as u32;
+    const DGRAM: u32 = libc::SOCK_DGRAM as u32;
+    const RAW: u32 = libc::SOCK_RAW as u32;
+    const TCP: u32 = libc::IPPROTO_TCP as u32;
+    const UDP: u32 = libc::IPPROTO_UDP as u32;
+    const SCTP: u32 = libc::IPPROTO_SCTP as u32;
+    const UDPLITE: u32 = libc::IPPROTO_UDPLITE as u32;
+    const ICMP: u32 = libc::IPPROTO_ICMP as u32;
+    const FLAGS: u32 = (libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u32;
+
+    fn socket_in(network: Network, domain: u32, kind: u32, protocol: u32) -> u32 {
+        let program = cell_program(network).unwrap();
+        let arch = arch_of(&program);
+        let number = Call::Socket.number();
+        assert!(number >= 0, "this machine has no socket call");
+        run(&program, arch, number as u32, domain, kind, protocol)
+    }
+
+    fn shared(udp: bool) -> Network {
+        Network::Shared { udp, listen: false }
+    }
+
+    /// In a namespace of its own any socket can be made: it reaches nothing.
+    #[test]
+    fn in_a_network_of_its_own_every_socket_can_be_made() {
+        for (domain, kind, protocol) in [
+            (libc::AF_PACKET, RAW, 0),
+            (libc::AF_VSOCK, STREAM, 0),
+            (libc::AF_INET, DGRAM, UDP),
+            (libc::AF_INET, RAW, ICMP),
+        ] {
+            assert_eq!(
+                socket_in(Network::Own, domain as u32, kind, protocol),
+                ALLOW,
+                "{domain} {kind} {protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_the_network_is_shared_only_the_held_families_can_be_made() {
+        let refused = errno(libc::EACCES);
+        let udp = shared(true);
+        // Unix sockets are files; AF_ALG is the kernel's cipher service.
+        for (domain, kind) in [
+            (libc::AF_UNIX, STREAM),
+            (libc::AF_UNIX, DGRAM),
+            (libc::AF_UNIX, RAW),
+            (libc::AF_ALG, libc::SOCK_SEQPACKET as u32),
+        ] {
+            assert_eq!(
+                socket_in(udp, domain as u32, kind, 0),
+                ALLOW,
+                "{domain} {kind}"
+            );
+        }
+        // Every other family reaches something no grant names, on every kernel.
+        // Netlink among them: it hands a message to the sockets of the host's
+        // processes, and the events of those processes to the cell.
+        for domain in [
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+            libc::AF_BLUETOOTH,
+            libc::AF_TIPC,
+            libc::AF_CAN,
+            libc::AF_NFC,
+            libc::AF_X25,
+            libc::AF_APPLETALK,
+            libc::AF_KEY,
+            libc::AF_IEEE802154,
+            libc::AF_RXRPC,
+            libc::AF_UNSPEC,
+        ] {
+            assert_eq!(
+                socket_in(udp, domain as u32, STREAM, 0),
+                refused,
+                "family {domain}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_the_network_is_shared_the_internet_family_holds_to_its_kinds() {
+        let refused = errno(libc::EACCES);
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let domain = family as u32;
+            // Streams, with the flags programs add, over TCP or the default.
+            for kind in [STREAM, STREAM | FLAGS, (STREAM | FLAGS) & !0x800] {
+                for protocol in [0, TCP] {
+                    assert_eq!(socket_in(shared(false), domain, kind, protocol), ALLOW);
+                }
+            }
+            // No datagrams without the grant.
+            assert_eq!(socket_in(shared(false), domain, DGRAM, 0), refused);
+            assert_eq!(socket_in(shared(false), domain, DGRAM, UDP), refused);
+            // With it, datagrams over UDP or the default, and nothing more.
+            assert_eq!(socket_in(shared(true), domain, DGRAM, 0), ALLOW);
+            assert_eq!(socket_in(shared(true), domain, DGRAM | FLAGS, UDP), ALLOW);
+            // Raw, other protocols on a stream, and look-alikes of UDP.
+            for (kind, protocol) in [
+                (RAW, 0),
+                (RAW, ICMP),
+                (RAW, TCP),
+                (STREAM, SCTP),
+                (STREAM, UDP),
+                (STREAM, 257), // MPTCP
+                (DGRAM, UDPLITE),
+                (DGRAM, SCTP),
+                (libc::SOCK_SEQPACKET as u32, 0),
+            ] {
+                for udp in [false, true] {
+                    assert_eq!(
+                        socket_in(shared(udp), domain, kind, protocol),
+                        refused,
+                        "{family} {kind} {protocol}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_listens_where_nothing_was_granted_to() {
+        let listen = Call::Listen.number();
+        assert!(listen >= 0, "this machine has no listen call");
+        for (network, expected) in [
+            (Network::Own, ALLOW),
+            (CLOSED, errno(libc::EPERM)),
+            (shared(true), errno(libc::EPERM)),
+            (
+                Network::Shared {
+                    udp: false,
+                    listen: true,
+                },
+                ALLOW,
+            ),
+        ] {
+            let program = cell_program(network).unwrap();
+            assert_eq!(
+                run(&program, arch_of(&program), listen as u32, 0, 0, 0),
+                expected,
+                "{network:?}"
+            );
+        }
+    }
+
+    /// The old multiplexer hides its arguments behind a pointer, so it is
+    /// missing where the network is shared: the C library falls back.
+    #[test]
+    fn the_old_socket_multiplexer_is_missing_where_the_network_is_shared() {
+        let Some(old) = super::number(Call::Socketcall) else {
+            return;
+        };
+        for (network, expected) in [
+            (Network::Own, ALLOW),
+            (CLOSED, errno(libc::ENOSYS)),
+            (shared(true), errno(libc::ENOSYS)),
+        ] {
+            let program = cell_program(network).unwrap();
+            assert_eq!(
+                run(&program, arch_of(&program), old, 0, 0, 0),
+                expected,
+                "{network:?}"
+            );
+        }
+    }
+
+    /// A call next to the looked-at ones passes as before: the rules of the
+    /// socket block end at their own call.
+    #[test]
+    fn the_socket_rules_touch_no_other_call() {
+        let program = cell_program(shared(true)).unwrap();
+        let arch = arch_of(&program);
+        let socket = Call::Socket.number() as u32;
+        // The numbers around `socket`, whatever they are, are not looked at by family.
+        for number in [socket - 1, socket + 1] {
+            if number > syscalls::HIGHEST {
+                continue;
+            }
+            let answer = run(&program, arch, number, libc::AF_PACKET as u32, RAW, 0);
+            assert_ne!(
+                answer,
+                errno(libc::EACCES),
+                "number {number} was taken for socket"
+            );
+        }
+    }
+
+    /// Landlock holds a port when `connect` is called, and a send with the
+    /// flag of Fast Open starts a connection without that call. The flag is
+    /// refused on every call that takes it, wherever in the flags it is, and
+    /// nothing else about those calls is touched.
+    #[test]
+    fn a_send_with_the_flag_of_fast_open_is_refused_where_the_network_is_shared() {
+        let refused = errno(libc::EPERM);
+        for (call, argument) in FAST_OPEN {
+            let number = call.number();
+            assert!(number >= 0, "this machine has no {call:?}");
+            for network in [
+                CLOSED,
+                shared(true),
+                Network::Shared {
+                    udp: false,
+                    listen: true,
+                },
+            ] {
+                let program = cell_program(network).unwrap();
+                let arch = arch_of(&program);
+                for flags in [
+                    MSG_FASTOPEN,
+                    MSG_FASTOPEN | libc::MSG_DONTWAIT as u32,
+                    !0,
+                    1 << 31 | MSG_FASTOPEN,
+                ] {
+                    let mut arguments = [0; 4];
+                    arguments[argument as usize] = flags;
+                    assert_eq!(
+                        run_arguments(&program, arch, number as u32, arguments),
+                        refused,
+                        "{call:?} with the flags {flags:#x}, in {network:?}"
+                    );
+                }
+                // Without the flag the call passes, whatever else its flags say.
+                for flags in [
+                    0,
+                    libc::MSG_DONTWAIT as u32,
+                    libc::MSG_OOB as u32 | libc::MSG_NOSIGNAL as u32,
+                    !MSG_FASTOPEN,
+                ] {
+                    let mut arguments = [0; 4];
+                    arguments[argument as usize] = flags;
+                    assert_eq!(
+                        run_arguments(&program, arch, number as u32, arguments),
+                        ALLOW,
+                        "{call:?} with the flags {flags:#x}, in {network:?}"
+                    );
+                }
+            }
+            // In a network of its own the flag is nothing: a connection it
+            // would start reaches nothing but the cell.
+            let program = own();
+            let mut arguments = [0; 4];
+            arguments[argument as usize] = MSG_FASTOPEN;
+            assert_eq!(
+                run_arguments(&program, arch_of(&program), number as u32, arguments),
+                ALLOW,
+                "{call:?} in a network of its own"
             );
         }
     }

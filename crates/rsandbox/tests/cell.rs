@@ -14,8 +14,10 @@
 // nothing left to test: it may panic there and say why.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::{self, Read, Write};
-use std::net::TcpListener;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -977,6 +979,307 @@ fn a_cell_has_no_network_but_its_own_loopback() {
     assert!(ran.passed(), "{}", ran.describe());
 }
 
+// ---- the network of the host, by grant ------------------------------------------------------
+
+/// A TCP port of the host, with something listening on it.
+fn tcp_port() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port on the host");
+    let port = listener
+        .local_addr()
+        .expect("the number of the port")
+        .port();
+    (listener, port.to_string())
+}
+
+/// Whether this kernel can hold a shared network to grants, from the doctor's
+/// own report.
+fn network_by_grant() -> bool {
+    static VERDICT: OnceLock<bool> = OnceLock::new();
+    *VERDICT.get_or_init(|| {
+        plain(&["doctor", "--json"])
+            .out
+            .contains("\"name\":\"network by grant\",\"status\":\"ok\"")
+    })
+}
+
+/// `None` where the network can be granted here, else why a test returns.
+fn no_network_grant() -> Option<&'static str> {
+    if network_by_grant() {
+        return None;
+    }
+    eprintln!("skipped: this kernel cannot hold a shared network to the grants");
+    Some("no network by grant on this host")
+}
+
+fn shown(port: &str) -> String {
+    format!("127.0.0.1:{port}")
+}
+
+#[test]
+fn a_cell_with_the_network_reaches_the_ports_granted_and_no_others() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let (first, a) = tcp_port();
+    let (second, b) = tcp_port();
+
+    // The port granted is reached, and the host sees it.
+    let ran = cell(&["--net", &a], "tcp", &[&shown(&a)]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // Another port is refused by the kernel, not left silent.
+    let ran = cell(&["--net", &a], "notcp", &[&shown(&b)]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("Permission denied"),
+        "the kernel's refusal was looked for: {}",
+        ran.describe()
+    );
+    first.set_nonblocking(true).unwrap();
+    second.set_nonblocking(true).unwrap();
+    assert!(
+        first.accept().is_ok(),
+        "the host saw no connection on the port granted"
+    );
+    assert!(
+        matches!(second.accept(), Err(ref error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the cell reached a port that was not granted"
+    );
+
+    // A list, and a range that holds the port.
+    let ran = cell(&["--net", &format!("{a},{b}")], "tcp", &[&shown(&b)]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let number: u16 = a.parse().unwrap();
+    let range = format!("{}-{number}", number.saturating_sub(2));
+    let ran = cell(&["--net", &range], "tcp", &[&shown(&a)]);
+    assert!(ran.passed(), "{}", ran.describe());
+
+    // The sixth version of the protocol is held by port the same way.
+    // Measured on kernel 7.0; where there is no such loopback, nothing is proven.
+    if let Ok(six) = TcpListener::bind("[::1]:0") {
+        let port = six.local_addr().unwrap().port().to_string();
+        let where_to = format!("[::1]:{port}");
+        let ran = cell(&["--net", &port], "tcp", &[&where_to]);
+        assert!(ran.passed(), "{}", ran.describe());
+        let ran = cell(&["--net", &a], "notcp", &[&where_to]);
+        assert!(ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn the_network_without_ports_is_every_port() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let (_first, a) = tcp_port();
+    let (_second, b) = tcp_port();
+    for port in [&a, &b] {
+        let ran = cell(&["--net"], "tcp", &[&shown(port)]);
+        assert!(ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn a_cell_listens_only_where_granted() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let (probe, p) = tcp_port();
+    drop(probe);
+    let (probe, q) = tcp_port();
+    drop(probe);
+
+    // Nothing may listen: not a port, and not a socket that was never bound,
+    // which the kernel would give a port of its own choosing.
+    let ran = cell(&["--net"], "nolisten", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--net"], "notcplisten", &[&p]);
+    assert!(ran.passed(), "{}", ran.describe());
+
+    // The port granted, and no other.
+    let granted = ["--listen", p.as_str()];
+    let ran = cell(&granted, "tcplisten", &[&p]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&granted, "notcplisten", &[&q]);
+    assert!(ran.passed(), "{}", ran.describe());
+
+    // The host reaches the cell on that port, and reads what it serves.
+    let server = checking(&granted, "serve", &[&p]).piped();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = loop {
+        match TcpStream::connect(shown(&p)) {
+            Ok(client) => break client,
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("the host could not reach the cell on port {p}: {error}"),
+        }
+    };
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&client)
+        .read_line(&mut line)
+        .expect("what the cell served");
+    assert_eq!(line, "from the cell\n");
+    assert!(finish(server).success(), "the cell did not end well");
+
+    // A grant to listen is no grant to connect.
+    let (_host, a) = tcp_port();
+    let ran = cell(&granted, "notcp", &[&shown(&a)]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+#[test]
+fn datagrams_are_granted_all_or_nothing() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let host = UdpSocket::bind("127.0.0.1:0").expect("a port for datagrams on the host");
+    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let port = host.local_addr().unwrap().port().to_string();
+
+    let ran = cell(&["--net"], "noudp", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--net", "--udp"], "udp", &[&shown(&port)]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let mut buffer = [0u8; 16];
+    let (got, from) = host
+        .recv_from(&mut buffer)
+        .expect("the datagram to reach the host");
+    assert_eq!(&buffer[..got], b"rsandbox");
+    assert_eq!(
+        from.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+}
+
+#[test]
+fn no_other_socket_family_is_opened_where_the_network_is_shared() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    // Packet, VSOCK, Bluetooth, CAN, TIPC and X.25: each reaches something no
+    // grant names. The filter refuses before the kernel is asked, so a family
+    // the kernel lacks is refused the same way.
+    for family in ["17", "40", "31", "29", "30", "9"] {
+        let ran = cell(&["--net"], "nofamily", &[family]);
+        assert!(ran.passed(), "family {family}: {}", ran.describe());
+        assert!(
+            ran.out.contains("Permission denied"),
+            "the filter's refusal was looked for, not the kernel's: {}",
+            ran.describe()
+        );
+    }
+    // What stays: an abstract socket of the cell's own, to talk to itself.
+    // What goes, besides: netlink, which hands a message to the sockets of
+    // the host's processes.
+    let ran = cell(&["--net"], "nonetlink", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    let ran = cell(&["--net"], "ownabstract", &["rsandbox-own"]);
+    assert!(ran.passed(), "{}", ran.describe());
+}
+
+/// Landlock looks at the port of a connection when `connect` is called. A send
+/// with the flag of Fast Open starts a connection without that call: measured
+/// on kernel 6.18, it reached a port that was not granted, where `connect`
+/// was refused; 7.0 refuses it as well. The filter refuses the flag on every
+/// kernel, and the host sees nothing.
+#[test]
+fn a_connection_is_not_started_without_the_connect_call() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let (listener, a) = tcp_port();
+    let (probe, b) = tcp_port();
+    drop(probe);
+    listener.set_nonblocking(true).unwrap();
+    for address in [shown(&a), format!("[::1]:{a}")] {
+        let ran = cell(&["--net", &b], "fastopen", &[&address]);
+        assert!(ran.passed(), "{}", ran.describe());
+        for call in ["sendto", "sendmsg", "sendmmsg"] {
+            assert!(
+                ran.out.contains(&format!("{call} was refused")),
+                "the refusal of {call} was looked for: {}",
+                ran.describe()
+            );
+        }
+    }
+    assert!(
+        matches!(listener.accept(), Err(ref error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the cell started a connection to a port that was not granted"
+    );
+}
+
+/// Ports below `net.ipv4.ip_unprivileged_port_start` are the system's to give
+/// (1024 on most systems): measured on kernel 7.0, the kernel refuses to bind
+/// one for a cell, as for any process without privileges over the network.
+/// The launcher says so before the cell is built, where it can know.
+#[test]
+fn a_port_the_system_keeps_is_not_granted_for_listening() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let kept = std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        .expect("the system's lowest port for processes without privileges");
+    let lowest: u16 = kept.trim().parse().expect("a port number");
+    let ran = checking(&["--listen", "80"], "tcplisten", &["80"]).output();
+    if lowest > 80 {
+        assert_eq!(ran.code(), 125, "{}", ran.describe());
+        assert!(
+            ran.err
+                .contains("--listen 80: this system keeps ports below"),
+            "{}",
+            ran.describe()
+        );
+    } else {
+        // The cell is built; whether port 80 is free is the kernel's to say.
+        assert_ne!(ran.code(), 125, "{}", ran.describe());
+        assert!(
+            !ran.err.contains("this system keeps ports"),
+            "{}",
+            ran.describe()
+        );
+    }
+}
+
+#[test]
+fn the_users_abstract_sockets_are_closed_where_the_network_is_shared() {
+    if unavailable().is_some() || no_network_grant().is_some() {
+        return;
+    }
+    let name = format!("rsandbox-test-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).expect("a name for a socket");
+    // A socket of this user on the host, in the network the cell shares.
+    let _host = UnixListener::bind_addr(&address).expect("an abstract socket on the host");
+    let ran = cell(&["--net"], "noabstract", &[&name]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("not permitted"),
+        "the kernel's refusal was looked for: {}",
+        ran.describe()
+    );
+}
+
+#[test]
+fn the_network_is_not_shared_without_the_lock_that_holds_it() {
+    if unavailable().is_some() || !can_unlock() {
+        return;
+    }
+    // Landlock holds the ports; the filter closes the ways around it. Neither
+    // can do without the other, so with either off the network stays the cell's.
+    for (lock, said) in [
+        (LANDLOCK, "the network is not shared without Landlock"),
+        (SECCOMP, "the network is not shared without Seccomp"),
+    ] {
+        let ran = checking(&["--net"], "exit", &["0"])
+            .unlocking(&[lock])
+            .output();
+        assert_eq!(ran.code(), 125, "{}", ran.describe());
+        assert!(ran.err.contains(said), "{}", ran.describe());
+    }
+}
+
 #[test]
 fn a_cell_sees_none_of_the_host_s_processes() {
     if unavailable().is_some() {
@@ -1709,6 +2012,14 @@ fn mistakes_in_the_options_are_reported_with_two() {
         &["--pids", "-1", "--", "/bin/true"],
         &["--tmpfs", "relative", "--", "/bin/true"],
         &["--wat", "x", "--", "/bin/true"],
+        &["--net", "0", "--", "/bin/true"],
+        &["--net", "65536", "--", "/bin/true"],
+        &["--net", "9-1", "--", "/bin/true"],
+        &["--net", "80,abc", "--", "/bin/true"],
+        &["--net", "", "--", "/bin/true"],
+        &["--listen", "--", "/bin/true"],
+        &["--listen", "0", "--", "/bin/true"],
+        &["--udp", "53", "--", "/bin/true"],
     ];
     for args in cases {
         let ran = run(&list(args)).output();

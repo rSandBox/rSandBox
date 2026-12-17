@@ -3,10 +3,11 @@
 How a cell is built, what holds it, and what it does not defend against.
 rSandBox is for Linux; there is no code for any other system.
 
-Status: 16 December 2026. Everything in sections 3 to 8 and 12 is implemented
+Status: 17 December 2026. Everything in sections 3 to 8 and 12 is implemented
 and tested. Section 9 gives the measurements with their method; section 10
 states the threat model; section 11 lists the kernel facts the design relies
-on, each one measured here or read in the kernel's source.
+on, each one measured here (kernel 6.18 in WSL2, or 7.0 on GitHub's runners)
+or read in the kernel's source.
 
 ## 1. The idea
 
@@ -29,6 +30,11 @@ code:
 A bug in any one leaves the other two. The suite takes each lock off in turn,
 in debug builds only, to show that the others hold on their own.
 
+The network is the one thing that is not held that way, because the mounts see
+nothing of sockets. A network grant is held by Landlock and the filter
+**together**, each closing what the other cannot (section 6). A cell shares
+the host's network only where both are on.
+
 ## 2. Goals and non-goals
 
 Goals: a cell starts in a few milliseconds; nothing is needed but an ordinary
@@ -36,7 +42,8 @@ user's rights; what a cell can touch is stated completely on one command line;
 every mistake is named in a sentence; nothing is left behind when a cell ends.
 
 Non-goals: Windows and macOS (there are no features for either); a graphical
-interface; images; a daemon; a network for cells (for now, see section 10);
+interface; images; a daemon; an interface, an address or a route of a cell's
+own; a rule by address or by name (section 6 says what a network grant is);
 defending against an exploit of the kernel itself.
 
 ## 3. The process tree
@@ -86,7 +93,9 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 6. **Enter every namespace there is, in one call**: user, mount, PID, network,
    IPC, UTS, cgroup and time, so that the new user namespace owns the rest. A
    kernel that does not know the last two gets fewer; the first six are the
-   cell.
+   cell. **The network namespace is not entered where the network is granted**:
+   the cell then shares the host's, and two locks hold it to its ports
+   (section 6).
 7. **Map the launcher's user and group to themselves**, and nobody else.
 8. **Tie the cell to the launcher.** The stage asks to die when the launcher
    dies, and checks through a pipe that the launcher did not die a moment
@@ -98,7 +107,7 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
     from it. The cell gets what the launcher resolved, whatever is put in a
     path's place from now on. The stage learns here what each grant is: a
     directory, a device file, a socket, or another file.
-11. **Bring up the cell's loopback.**
+11. **Bring up the cell's loopback**, where the cell has a network of its own.
 12. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
     `nodev`, and make two directories in it, `proc` and `.host`.
 13. **Change root.** `pivot_root` puts the empty root in place and parks the
@@ -167,6 +176,8 @@ One ruleset, written from the grants:
 | a directory granted `--rw` | and changed: files, sockets and named pipes made, files written, removed, renamed |
 | a device file granted `--rw` | and commanded with `ioctl` |
 | a socket granted by itself | reached |
+| the ports of `--net PORTS` | connected to |
+| the ports of `--listen PORTS` | bound |
 | a tmpfs | changed |
 | the cell's own devices, `/dev/pts`, `/dev/shm` | read, written, commanded |
 
@@ -177,6 +188,13 @@ nowhere: so the rights to make a socket file and a named pipe are named too.
 With the mount lock alone taken off, Landlock is still what refuses to make
 them in a read-only grant. Nothing can reach the host's abstract Unix sockets
 or signal a process outside the cell (ABI 6).
+
+The network, where it is shared, is held by the same two rules about rights
+(section 6): the rights to bind a TCP port and to connect to one are named
+(ABI 4), with one rule to a port; the scope of the user's abstract Unix
+sockets is named too (ABI 6). Landlock has no rule for a socket that listens
+without being bound, none for UDP ports on any kernel this was measured on,
+and it looks at the port of a connection in one call only, `connect`.
 
 Rights that a kernel's Landlock does not have are left out of its ruleset; the
 kernel then enforces the rest. A kernel without Landlock leaves this lock open
@@ -200,11 +218,17 @@ call number:
   kernel that is newer than the table may have a call rSandBox does not know;
   the cell cannot make it.
 * **The x32 table** on x86-64: a call through it is killed.
+* **Where the network is the host's** (section 6): `socket` is looked at by
+  family, type and protocol, and every family but four answers `EACCES`;
+  `listen` answers `EPERM` without `--listen`; `sendto`, `sendmsg` and
+  `sendmmsg` answer `EPERM` with the flag of Fast Open; the old multiplexer
+  `socketcall` answers `ENOSYS`, as its arguments lie behind a pointer.
 
-## 6. Devices and sockets
+## 6. Devices, sockets and the network
 
 "Read-only" is a promise about files. Two kinds of path in a granted tree are
-not files to be written, and each needed a rule of its own.
+not files to be written, and each needed a rule of its own. The network is
+not a path at all, and needed rules of its own too.
 
 ### Device files
 
@@ -250,6 +274,87 @@ with sockets in it unless that is meant.
 
 A named pipe inside a read-only grant takes no write while Landlock is on. The
 mount lock alone does not stop it, for the same kernel reason as with devices.
+
+### The network, by grant
+
+Without a network grant a cell has a network namespace of its own, with
+nothing in it but a loopback. `--net PORTS`, `--listen PORTS` or `--udp`
+changes that: the cell then keeps the host's network namespace, with no
+interface, address or route of its own. What it may do there is held by
+Landlock and the filter **together**: neither can do without the other, so a
+cell is built with a network grant only where both are on.
+
+| Grant | Held by | How |
+|---|---|---|
+| `--net PORTS` | Landlock, ABI 4 | one rule to a port; a connection to another port is refused |
+| `--net` on its own | nothing to hold | every port: the right to connect is not named, and no rule is made for each of 65,535 ports |
+| `--listen PORTS` | Landlock, ABI 4 | no TCP port can be bound without a rule |
+| no `--listen` | the filter | `listen` is refused: Landlock has no rule for it |
+| no `--udp` | the filter | no socket for datagrams can be made |
+| the user's abstract Unix sockets | Landlock, ABI 6 | out of the cell's reach |
+| every other family, netlink included | the filter | `socket` answers `EACCES` |
+| a connection without the call `connect` | the filter | a send with the flag of Fast Open answers `EPERM` |
+| a port the system keeps | the kernel | `EACCES` at the bind; refused with a sentence before |
+
+Three of these rules are there because each was measured to be a way past the
+others:
+
+* **A socket that was never bound can listen.** Landlock looks at a port when
+  it is bound and when a connection is made, never when a socket listens. A
+  stream socket that was never bound, listened on: on kernels 6.18 and 7.0 it
+  listens on every address, on a port of the kernel's choosing. So `listen`
+  is refused without `--listen`. With `--listen` this remains: a socket that
+  was never bound can still listen, on a port the kernel picks. No filter can
+  see whether a socket was bound.
+* **A send with the flag of Fast Open starts a connection without `connect`.**
+  On kernel 6.18, a cell granted one port reached another this way, while
+  `connect` to it was refused. So `sendto`, `sendmsg` and `sendmmsg` are
+  refused with the flag, on every kernel. On the kernel 7.0 measured, which
+  carries a later fix, the kernel refuses the connection itself. The flag
+  counts only in the flags of the call. In the header of a message, on both
+  kernels, the kernel does not act on it, which is what makes it closable: a
+  filter cannot read the header.
+* **Netlink reaches past the cell.** On kernels 6.18 and 7.0, a datagram of
+  the protocol kept for programs (`NETLINK_USERSOCK`) reached the netlink
+  socket of a process of the host, from a cell. On 6.18 the process connector
+  handed the cell the events of every process of the host: 244 in three
+  seconds, while programs started on the host. On 7.0 none came. So no netlink
+  socket can be made where the network is the host's. What that costs, also
+  measured: names resolve and pages fetch without it; `ip addr` and
+  `hostname -I` fail.
+
+What a network grant does not give, stated:
+
+* **It is a port, not an address.** `--net 5432` reaches that port on the
+  host's loopback as well as anywhere the host can route to. `--listen 8080`
+  opens the port on the host's addresses, where the host's firewall applies.
+  The cell's traffic is the host's.
+* **UDP is all or nothing.** Landlock has no rule for UDP ports on any kernel
+  this was measured on, and its development version adds one. With `--udp`
+  every port is open, in both directions: the cell can send anywhere and
+  receive on any port it binds.
+* **No names over TCP alone.** A cell with `--net` and no `--udp` resolves no
+  name: glibc does not fall back to TCP when its socket for datagrams is
+  refused (measured). With `--udp` it resolves and fetches: `curl` answered
+  200 in 0.21 s from a cell, against 0.66 s on the host at the same moment.
+* **Ports the system keeps are not given.** Below
+  `net.ipv4.ip_unprivileged_port_start`, 1024 on most systems, only a process
+  with a privilege over the network may bind, and a cell has none: measured on
+  kernel 7.0, the kernel refused port 80. `--listen` below it is refused with
+  a sentence before the cell is built.
+* **The tables of the network are readable.** The cell's `/proc` shows the
+  sockets of the network it shares: `/proc/net/tcp`, `/proc/net/unix` and the
+  rest, with the addresses and ports of the host's connections and the paths
+  of its Unix sockets. There is no way to hide `net` alone: measured on 6.18,
+  procfs has no `hide` option, and the one procfs that takes `net` away
+  (`subset=pid`) leaves six entries in all of `/proc`, `/proc/cpuinfo` and
+  `/proc/meminfo` gone with it. A network whose tables the cell cannot read
+  needs a namespace of the cell's own and a gate that connects for it, which
+  is the next step of the roadmap.
+* **The sixth version of the internet protocol** is held by port the same way
+  as the fourth (measured on 6.18 and 7.0).
+
+Sharing the network costs 0.1 to 0.2 ms at start-up (section 9).
 
 ## 7. Ending a cell
 
@@ -314,6 +419,13 @@ What the locks cost, from runs with one taken off: the call filter is the
 the `open`+`close` costs 853 ns in a cell, against 806 outside). Building the
 cell is the rest: about 2.5 ms, of which namespaces and locks are the bulk.
 
+What sharing the network costs, measured the same way with another command
+(`rsandbox __check exit 0`, granted `/usr`, `/lib`, `/etc`, `/bin` and the
+binary), median of 300 runs: 1.81 ms in a network of the cell's own; 1.99 ms
+with `--net`; 1.94 ms with `--net 443`; 1.85 ms with `--net 443 --listen
+8080`. So 0.1 to 0.2 ms; which part of the cell it comes from was not
+measured.
+
 These are numbers from one machine, in a virtual machine, to be redone on bare
 metal.
 
@@ -324,8 +436,10 @@ metal.
 * **A command that does anything a program can do** from inside the cell: it
   finds nothing outside its grants to open; it cannot change a read-only grant;
   it cannot mount, unmount, change root, make a namespace, load kernel code,
-  or reach the network; it cannot see another process; it cannot look at
-  `init`; it cannot acquire privileges by exec.
+  or reach a network it was not granted, nor a port it was not granted where
+  the network is shared, nor make a socket of any other kind; it cannot see
+  another process; it cannot look at `init`; it cannot acquire privileges by
+  exec.
 * **A program placed or swapped on the host while the cell is built.** The
   grants are held by descriptors opened name by name with no link followed,
   after the mount namespace was entered.
@@ -340,7 +454,13 @@ metal.
 * **The kernel.** It is shared with the host; an exploit of it is outside what
   rSandBox can do.
 * **What the caller hands over on purpose.** A writable grant is writable. A
-  socket granted by itself is reached. A device granted by itself works.
+  socket granted by itself is reached. A device granted by itself works. A
+  port granted with `--net` is reached on every address the host can route
+  to, on its loopback included; a port granted with `--listen` is open on
+  the host's addresses; `--udp` is every port.
+* **What the kernel lets past a network grant.** With `--listen`, a socket
+  that was never bound can listen on a port the kernel picks. The tables of a
+  shared network are readable from the cell's `/proc/net`.
 * **The standard streams.** They are passed as they are.
 * **The launcher's own resources.** A cell has no limit on processor time or
   memory yet.
@@ -392,6 +512,48 @@ source.
     `--security-opt systempaths=unconfined`. One kernel did not hold the first
     part: the 6.18 that WSL2 ships let the mount through with no procfs in
     view, which is how the order came to be wrong on every other kernel.
+11. **Landlock looks at the port of a TCP socket in `bind` and in `connect`
+    only**, one port to a rule (`security/landlock/net.c`; ABI 4). It has no
+    rule for UDP ports on any kernel measured, none for `listen`, and a right
+    the ruleset does not name is restricted nowhere: so `--net` on its own
+    names no port, and leaves the right to connect unnamed.
+12. **A stream socket that was never bound can listen.** Measured on kernels
+    6.18 and 7.0: `listen` on such a socket succeeds with no rule at all, and
+    the socket listens on every address, on a port of the kernel's choosing.
+13. **Landlock's scope for abstract Unix sockets closes them both ways**
+    (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, ABI 6). Measured on 6.18: a cell
+    that shares the network could not connect to an abstract socket of the
+    user on the host, and could bind and reach one of its own.
+14. **A send with the flag of Fast Open starts a connection without the call
+    `connect`.** Read in the source of 6.18 and of 7.0: `tcp_sendmsg_fastopen`
+    calls the code that connects itself, and Landlock's rule is reached only
+    from the call `connect` (`__sys_connect_file`). Measured on kernel 6.18: a
+    cell granted one port reached another this way, while `connect` to it was
+    refused. Measured on the runner's kernel, 7.0.0-1018-aws: refused with
+    `EACCES`, as `connect` is. The kernel's development version (7.4) closes
+    the way with a hook on sends (`socket_sendmsg`, which looks for the flag
+    on a TCP socket). The flag acts only in the flags of the call: in the
+    header of a message, on both kernels, nothing happens.
+15. **Netlink reaches the sockets of other processes.** Read in the source:
+    a send to a port or a group needs the table of the protocol to allow
+    unprivileged sends, and only the protocol kept for programs does
+    (`netlink_sendmsg`, `netlink_add_usersock_entry`). Measured on 6.18 and
+    7.0: a datagram of `NETLINK_USERSOCK`, sent from a cell that shares the
+    network, arrived at the netlink socket of a process of the host. The same
+    send on the route protocol was refused `EPERM`. On 6.18 the process
+    connector (`NETLINK_CONNECTOR`) then handed the cell an event for every
+    process that started on the host; on 7.0 it handed it none.
+16. **A port below `net.ipv4.ip_unprivileged_port_start` needs a privilege
+    over the network** (`inet_bind`: `CAP_NET_BIND_SERVICE` in the user
+    namespace that owns the network's namespace). A cell has none there, as
+    no process of its user has. Measured on kernel 7.0, with the setting at
+    1024: the bind of port 80 was refused `EACCES`.
+17. **A procfs cannot hide `net` alone.** Measured on 6.18: `hide` is no
+    option of procfs, and `subset=pid`, which takes `/proc/net` away, leaves
+    six entries in the whole of `/proc`.
+18. **glibc's resolver needs its socket for datagrams, and needs no netlink
+    socket.** Measured in a cell: with TCP alone no name resolves, and with
+    `--udp` names resolve and pages fetch, with and without a netlink socket.
 
 ## 12. Requirements
 
@@ -418,26 +580,41 @@ source.
   its programs none: start it with `--security-opt systempaths=unconfined`.
   `rsandbox doctor` mounts one the way a cell does, and names the sub-mounts
   when the kernel refuses.
+* **Landlock ABI version 6 for the network grants** (Linux 6.12). The rules
+  for ports arrived with version 4, but sharing the host's network without
+  the scope for abstract Unix sockets would hand the cell every such socket
+  of the user. `rsandbox doctor` says which version a kernel has; without
+  this one, `--net`, `--listen` and `--udp` are refused with a sentence and
+  a cell keeps a network of its own.
 * **No privileges are used**, and none are asked for. Started by root, the
   launcher maps root to root: the cell's processes are root on the files they
   are given.
 
 ## 13. How it is tested
 
-73 tests, run in debug and in release builds:
+91 tests, run in debug and in release builds, on kernel 6.18 and through
+continuous integration on kernel 7.0:
 
-* **50 cell tests** start the real `rsandbox` and look at the cell from within,
-  through `rsandbox __check NAME`, a program of about forty-five checks that report
-  what they find: what the root holds, what can be read and written, what can
-  be made, what is refused, the network, the processes, the user, the signals,
-  the devices, the sockets, what is left behind, and how a cell ends.
+* **59 cell tests** start the real `rsandbox` and look at the cell from within,
+  through `rsandbox __check NAME`, a program of 58 checks that report what
+  they find: what the root holds, what can be read and written, what can be
+  made, what is refused, the network of the cell's own and the host's by
+  grant, the processes, the user, the signals, the devices, the sockets, what
+  is left behind, and how a cell ends.
 * **Each lock is taken off in turn**, in debug builds only (a release build
-  cannot), to show that the other two hold on their own.
-* **23 unit tests** cover the option reader, the mount order, the doctor's
+  cannot), to show that the other two hold on their own. A network grant is
+  the exception that proves the rule: with either Landlock or the filter off,
+  the network is not shared at all, and a test shows it.
+* **32 unit tests** cover the option reader, the mount order, the doctor's
   report, the filter's generated program (interpreted instruction by
-  instruction), the signal sets and the raw calls.
+  instruction, sockets and Fast Open included), the signal sets and the raw
+  calls.
+* The tests of the network by grant say why they return, and return, on a
+  kernel that cannot hold one.
 * `rustfmt` and `clippy -D warnings` in both profiles; `forbid(unsafe_code)`
   everywhere but the crate of raw calls, where every block carries its reason.
+* Compile-checked for every Linux target the Rust toolchain publishes
+  (section 14); the musl targets among them, where the C library differs.
 
 ## 14. Architectures
 

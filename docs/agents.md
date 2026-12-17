@@ -4,8 +4,9 @@ How rSandBox confines agents, and what is to be built on top of that for
 governance and logging. rSandBox is for Linux; nothing here is for any other
 system, and none of it has a graphical interface.
 
-Status, 16 December 2026. **Built and tested:** sections 2 and 3, the
-enforcement. **Designed, not built:** sections 4 to 8. Each fact about Linux,
+Status, 17 December 2026. **Built and tested:** sections 2 and 3, the
+enforcement, the network by port included. **Designed, not built:** sections 4
+to 8. Each fact about Linux,
 NIST, OWASP or the law was taken from the primary source named in section 10 on
 that date; what is inference is marked as such.
 
@@ -37,7 +38,7 @@ Each line is enforced by the kernel and covered by a test
 |---|---|
 | Unexpected code execution: a tool call runs something it should not | It runs inside the cell or not at all. Whatever it runs finds nothing beyond the grants, cannot mount, cannot make a namespace, cannot load kernel code. |
 | A cell gaining privileges | `no_new_privs` is set before anything runs: an exec can never raise privileges. The cell's processes are the launcher's user, mapped to itself and nobody else. |
-| A cell reaching other agents, services or the host | No network but its own loopback. None of the host's processes visible or signalable. The host's abstract sockets out of reach. Sockets inside a read-only grant closed. |
+| A cell reaching other agents, services or the host | No network unless it is granted: none but its own loopback. With `--net PORTS`, those TCP ports and no others, by no call; with `--listen PORTS`, only those ports listened on; no datagram without `--udp`; no netlink, no other socket; the user's abstract Unix sockets out of reach. None of the host's processes visible or signalable. Sockets inside a read-only grant closed. |
 | A cell rummaging through the launcher | It inherits the standard streams and nothing else: no descriptors, no environment, no signal mask, no dumpable mark. The cell's own first process is hidden from it. |
 | A cell outliving its welcome | It ends with its command and with its launcher. A stop request reaches the command first; ten seconds, or a second request, end it. Nothing is left behind, zombies included. |
 | A caller not knowing what the host allows | `rsandbox doctor --json` reports what this kernel allows a confined process to do, and what it does not. |
@@ -47,11 +48,14 @@ eight of the ten OWASP Top 10 for Agentic Applications (2026) and states that
 ASI04 (supply chain) and ASI05 (unexpected code execution) belong at another
 layer. The cell is that layer for ASI05 on one machine.
 
-**What it does not give: a network.** A cell cannot open one connection. Most
-agent tools need one. Giving a cell network access *by grant*, through a
-connection the host proxies and records, is the first item of the roadmap; a
-cell that could reach the network directly would lose the property that its
-grants are its whole reach.
+**What a network grant is: a list of ports.** A cell with `--net 443` reaches
+port 443 and no other, whatever the command does: the grants are still its
+whole reach, held by the kernel. What a grant does not say yet: an address, a
+domain, or what was sent. A grant is a port on every address the host can
+route to, its loopback included, and the cell can read the tables of the
+network it shares ([architecture](architecture.md), section 6). A rule by
+address and by name, and a record of every connection, need a connection the
+host makes for the cell: the next part of the roadmap.
 
 ## 3. Grants as authority
 
@@ -61,6 +65,9 @@ grants are its whole reach.
 | `--rw PATH` | may read and change | `actions={"read","write"}` | |
 | a device granted by itself | may use that device | a tool of its own | one `location` |
 | a socket granted by itself | may reach that listener | a tool of its own | one `location` |
+| `--net PORTS` | may connect to those TCP ports, and to no others | `actions={"connect"}`, once per port | the port as `location` |
+| `--listen PORTS` | may listen on those TCP ports | `actions={"listen"}`, once per port | |
+| `--udp` | may send and receive datagrams on any port | an unconstrained `connect` over UDP | none: the kernel has no rule for UDP ports yet |
 | `--pids N`, `--nodev`, `--env` | bounds and the rest of the scope | `constraints` | attributes |
 
 Three properties follow from enforcement rather than from a check:
@@ -94,6 +101,7 @@ grants, and it can be computed:
 | read-only grants only, and tmpfs | nothing outside the cell | nothing to undo |
 | and writable grants | exactly those trees | reversible, by a copy taken before and put back after |
 | and a socket or a device granted by itself | and whatever those did | residue: compensable at most, and the policy should know |
+| and the network: `--net`, `--listen`, `--udp` | whatever was sent to the ports granted and received from them, and whatever a port listened on was asked | residue that leaves the machine: compensable at most, and a person should own the grant |
 | streams to a terminal or a pipe | whatever went out of them | residue, as with any program |
 
 **Designed, not built:** `rsandbox plan` prints this table for a grant list, as
@@ -183,7 +191,7 @@ rules:
     posture: [nothing-to-undo, file-reversible]
   - effect: require_approval
     posture: [has-residue]
-    reason: "A socket or a device leaves the filesystem: a person owns this."
+    reason: "A socket, a device or the network leaves this machine: a person owns this."
 ```
 
 `rsandbox run --profile build --rw "$PWD" -- make`. A rule that would need a
@@ -219,10 +227,12 @@ working together. Two rules keep that from becoming a privilege problem.
 1. **An agent is a subject like any other.** Each built-in agent runs in a cell
    of its own, with the least grants that let it work (NIST AC-6 says so of
    system processes too). There is no agent that runs unconfined.
-2. **Agents cooperate through named channels only.** A cell has no network and
-   its read-only directories have their sockets closed. The one channel a cell
-   can be given is a Unix socket granted by itself, held by the harness outside
-   every cell. Every message between agents is signed, as veritrail signs
+2. **Agents cooperate through named channels only.** A cell has no network
+   unless its grants name ports, and its read-only directories have their
+   sockets closed. The channel an agent is given is a Unix socket granted by
+   itself, held by the harness outside every cell; a network grant reaches
+   ports, and another agent's channel only where the harness opened that port
+   on purpose. Every message between agents is signed, as veritrail signs
    delegations, and names the delegation it is made under.
 
 Roles foreseen, none built:
@@ -242,9 +252,10 @@ and record.
 
 [roadmap.md](roadmap.md) has the order. In one paragraph: the cell record and
 the posture computation, because they make a cell legible to the tools that
-already exist; then network by grant, because without it most agent tools
-cannot run in a cell at all; then the profile and the delegation check; then
-the agents, which are clients of all the former.
+already exist; then the network by address and by name, on top of the network
+by port that is built, because a port is a coarse grant and no connection is
+recorded yet; then the profile and the delegation check; then the agents,
+which are clients of all the former.
 
 ## 10. Sources
 

@@ -110,7 +110,9 @@ AUDIT = [
 ]
 
 # Kernel name, Rust name, what the call does, and what a cell gets instead:
-# "refuse" (EPERM), "missing" (ENOSYS) or "use" (nothing: rSandBox calls it).
+# "refuse" (EPERM), "missing" (ENOSYS), "inspect" (nothing here: the filter
+# looks at the call where the network is the host's) or "use" (nothing:
+# rSandBox calls it).
 CALLS = [
     ("mount", "Mount", "Add a filesystem to this mount namespace", "refuse"),
     ("umount", "Umount", "Remove a filesystem from this mount namespace", "refuse"),
@@ -155,6 +157,12 @@ CALLS = [
     ("ioperm", "Ioperm", "Open access to I/O ports", "refuse"),
     ("iopl", "Iopl", "Open access to all I/O ports", "refuse"),
     ("clone", "Clone", "Create a process or thread; refused when it asks for namespaces", "use"),
+    ("socket", "Socket", "Make a socket; looked at by its family and type where the network is the host's", "inspect"),
+    ("listen", "Listen", "Wait for connections on a socket; refused where the network is the host's and nothing may listen", "inspect"),
+    ("socketcall", "Socketcall", "The old multiplexer of the socket calls on some 32-bit machines; missing where the network is the host's", "inspect"),
+    ("sendto", "Sendto", "Send data to a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
+    ("sendmsg", "Sendmsg", "Send a message on a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
+    ("sendmmsg", "Sendmmsg", "Send many messages on a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
     ("landlock_create_ruleset", "LandlockCreateRuleset", "Create a set of Landlock rules", "use"),
     ("landlock_add_rule", "LandlockAddRule", "Add a rule to a Landlock ruleset", "use"),
     ("landlock_restrict_self", "LandlockRestrictSelf", "Apply a Landlock ruleset to the calling process", "use"),
@@ -318,7 +326,7 @@ def write_rust(tables, audit, out):
     for refusal, error in (("refuse", "EPERM"), ("missing", "ENOSYS")):
         lines.append("            " + " | ".join(f"Self::{rust}" for rust in by_refusal[refusal]))
         lines.append("            => Some(libc::%s)," % error)
-    lines.append("            " + " | ".join(f"Self::{rust}" for rust in by_refusal["use"]))
+    lines.append("            " + " | ".join(f"Self::{rust}" for rust in by_refusal["use"] + by_refusal["inspect"]))
     lines += [
         "            => None,",
         "        }",
@@ -448,10 +456,21 @@ LIBC_ROWS = [
 ]
 
 
+# A number the libc crate gives a call under the kernel's name of another:
+# on m68k the kernel's `umount` is the old one, and the C library's `umount`
+# is the kernel's `umount2`. Both are refused either way.
+ALSO_NUMBERED = {"umount": ("umount2",)}
+
+
 def check(tables, libc):
     """Compare with the libc crate; return the number of real mismatches."""
     wanted = {name for name, *_ in CALLS}
     numbers = matrix(tables)
+
+    def kernel_numbers(name, row):
+        found = [numbers[name][row]] if row in numbers[name] else []
+        return found + [numbers[other][row] for other in ALSO_NUMBERED.get(name, ()) if row in numbers[other]]
+
     compared = {row: 0 for row in numbers["mount"]}
     only_libc = set()
     mismatches = 0
@@ -468,7 +487,7 @@ def check(tables, libc):
             number = int(first) + int(second or 0)
             # A file that serves several rows holds the numbers of each in
             # its own block, so one matching row clears the number.
-            matches = [row for row in sorted(rows) if numbers[name].get(row) == number]
+            matches = [row for row in sorted(rows) if number in kernel_numbers(name, row)]
             for row in matches:
                 compared[row] += 1
             if not any(row in numbers[name] for row in rows):

@@ -79,7 +79,7 @@ Kept from the first research pass; labels as marked there.
 * **[AgentsOS](https://arxiv.org/abs/2612.15688)** (2026-12-09), "A Bare-Metal Rust OS Kernel for Multi-Agent Systems". **verified** Agents are first-class kernel objects; long-lived agents and transient activities coordinate through a kernel-wide subscription index; runtime-composed environments bind a task's memory regions and callable interfaces without a restart. It reports 10,000 agents in 643 MB with 9.5 to 10.6 times less CPU than a Linux asyncio VM. rSandBox takes from it the idea that an agent is a subject with declared bounds. It rejects splicing agent-generated code into natively trusted execution: agent-written code runs in a cell or not at all.
 * **[AIOS](https://arxiv.org/abs/2403.16971)** (Rutgers, COLM 2025) separates an LLM kernel into scheduling, context, memory, storage and access management. It is a Python library.
 * **[AgentKernel](https://arxiv.org/abs/2609.29647)** (2026-08-29): in-process governance can be bypassed, so agents need "mandatory, non-bypassable services for identity, input mediation, memory governance, and execution control". **reported**
-* **[Red Hat](https://developers.redhat.com/articles/2026/07/23/why-your-ai-agent-needs-two-sandboxes-benchmark-data)** (2026-07-23): only a microVM together with an egress filter stopped both data exfiltration and container escape in their benchmark. **reported** A cell has no network at all today; network by grant is on the roadmap.
+* **[Red Hat](https://developers.redhat.com/articles/2026/07/23/why-your-ai-agent-needs-two-sandboxes-benchmark-data)** (2026-07-23): only a microVM together with an egress filter stopped both data exfiltration and container escape in their benchmark. **reported** A cell has no network unless it is granted, and a grant is a port, not an address: an egress filter by address or by name is designed, not built.
 * **[Kernel-level evidence](https://arxiv.org/abs/2609.28915)** (2026-09-24): system-call traces identify agents and are best combined with agent logs. **reported** This is the cell record of [agents.md](agents.md#5-the-cell-record).
 * **[SandboxEscapeBench](https://arxiv.org/abs/2603.02277v3)** (2026-03-01): "when vulnerabilities are added, LLMs are able to identify and exploit them". **reported**
 
@@ -88,12 +88,13 @@ What these ask for, and what rSandBox has or plans:
 1. Irreversible restriction for every helper an agent spawns: every process of a cell inherits the locks.
 2. Capability-scoped access: the grants.
 3. A disposable context: the cell.
-4. Network control per context: not yet (roadmap, phase 2).
+4. Network control per context: by port (`--net`, `--listen`, `--udp`); by
+   address and by name is designed (roadmap, phase 2).
 5. Limits on time and memory: not yet (roadmap, phase 5).
 6. A kernel-level record correlated with agent logs: designed (roadmap, phase 1).
 7. Snapshot and rollback: designed, read from the grants (roadmap, phase 1).
 8. Identity below the agent's own process: the cell is the leaf of the delegation; the check is designed (roadmap, phase 3).
-9. A small memory-safe trusted base: one crate of raw calls, about 950 lines, every `unsafe` justified in place.
+9. A small memory-safe trusted base: one crate of raw calls, about 2,560 lines, every `unsafe` justified in place.
 
 ## 5. Other systems
 

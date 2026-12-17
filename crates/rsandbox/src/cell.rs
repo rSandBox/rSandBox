@@ -73,6 +73,25 @@ pub struct Spec {
     /// How many processes the command and all it starts may run at once. Zero
     /// means no limit.
     pub max_processes: u64,
+    /// The network of the host, shared. `None` leaves the cell a network
+    /// namespace of its own, with nothing to reach but its loopback.
+    pub network: Option<Network>,
+}
+
+/// The network of the host, as a cell is allowed to use it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Network {
+    /// The TCP ports the cell may connect to, in order and without a double.
+    pub connect: Vec<u16>,
+    /// Whether the cell may connect to any TCP port at all: `--net` without
+    /// ports. Then `connect` says nothing, and no port is named to the kernel.
+    pub any_port: bool,
+    /// The TCP ports the cell may bind and listen on, in order and without a
+    /// double.
+    pub listen: Vec<u16>,
+    /// Whether the cell may send and receive UDP datagrams, to and from any
+    /// port: the kernel has no rule for UDP ports.
+    pub udp: bool,
 }
 
 /// How a cell ended, as its launcher reports it.
@@ -198,6 +217,7 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
         cwd: PathBuf::from("/"),
         dev: true,
         max_processes: 0,
+        network: None,
     };
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -212,17 +232,59 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
             return Ok((spec, args[index..].to_vec()));
         }
         let (option, attached) = split_option(arg)?;
-        let mut value = || -> Result<OsString, String> {
+        let value = |index: &mut usize| -> Result<OsString, String> {
             if let Some(value) = attached.clone() {
                 return Ok(value);
             }
-            let value = args.get(index).cloned();
-            index += 1;
+            let value = args.get(*index).cloned();
+            *index += 1;
             value.ok_or_else(|| format!("{} needs a value", option.to_string_lossy()))
         };
         match option.to_str() {
+            Some("--net") | Some("--listen") | Some("--udp") => {
+                let option = option.to_string_lossy().into_owned();
+                // A port list is a value that does not start with a dash. Of
+                // the three, only `--listen` cannot come without one.
+                let bare = attached.is_none()
+                    && args
+                        .get(index)
+                        .is_none_or(|next| next.as_encoded_bytes().starts_with(b"-"));
+                let network = spec.network.get_or_insert_with(|| Network {
+                    connect: Vec::new(),
+                    any_port: false,
+                    listen: Vec::new(),
+                    udp: false,
+                });
+                if option == "--udp" {
+                    if bare {
+                        network.udp = true;
+                    } else {
+                        return Err("--udp takes no ports: the kernel has no rule for UDP \
+                                    ports, so datagrams are granted to every port, or to none"
+                            .to_string());
+                    }
+                } else {
+                    if bare && option == "--listen" {
+                        return Err("--listen needs ports, as 8080 or 8000-8999".to_string());
+                    }
+                    if bare {
+                        // The network without ports: any TCP port may be reached.
+                        network.any_port = true;
+                    } else {
+                        let ports = ports(text(&value(&mut index)?)?, &option)?;
+                        let into = if option == "--net" {
+                            &mut network.connect
+                        } else {
+                            &mut network.listen
+                        };
+                        into.extend(ports);
+                        into.sort_unstable();
+                        into.dedup();
+                    }
+                }
+            }
             Some("--ro") | Some("--rw") => {
-                let value = value()?;
+                let value = value(&mut index)?;
                 let (source, target) = split_at_first_equals(&value);
                 if source.is_empty() {
                     return Err(format!("{} needs a path", option.to_string_lossy()));
@@ -234,9 +296,9 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
                     writable: option == "--rw",
                 });
             }
-            Some("--tmpfs") => spec.tmpfs.push(absolute(&value()?, "--tmpfs")?),
+            Some("--tmpfs") => spec.tmpfs.push(absolute(&value(&mut index)?, "--tmpfs")?),
             Some("--env") | Some("-e") => {
-                let value = value()?;
+                let value = value(&mut index)?;
                 let text = text(&value)?;
                 let (key, given) = text
                     .split_once('=')
@@ -246,9 +308,9 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
                 }
                 spec.env.push((key.to_string(), given.to_string()));
             }
-            Some("--cwd") => spec.cwd = absolute(&value()?, "--cwd")?,
+            Some("--cwd") => spec.cwd = absolute(&value(&mut index)?, "--cwd")?,
             Some("--pids") => {
-                let value = value()?;
+                let value = value(&mut index)?;
                 let text = text(&value)?;
                 spec.max_processes = text
                     .parse()
@@ -288,6 +350,36 @@ fn split_at_first_equals(arg: &OsString) -> (OsString, OsString) {
         ),
         None => (arg.clone(), OsString::new()),
     }
+}
+
+/// The ports of a list such as `80,443,8000-8999`, a range spelled out.
+fn ports(list: &str, option: &str) -> Result<Vec<u16>, String> {
+    if list.is_empty() {
+        return Err(format!("{option} needs ports, as 443 or 80,443,8000-8999"));
+    }
+    let mut ports = Vec::new();
+    for item in list.split(',') {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let said = |which: &str| {
+            format!(
+                "{option} takes ports from 1 to 65535 and ranges from low to high, \
+                 not '{item}'{which}"
+            )
+        };
+        let port = |text: &str| {
+            text.parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| said(""))
+        };
+        let first = port(first)?;
+        let last = port(last)?;
+        if first > last {
+            return Err(said(": the range is the wrong way round"));
+        }
+        ports.extend(first..=last);
+    }
+    Ok(ports)
 }
 
 fn text(value: &OsString) -> Result<&str, String> {
@@ -654,7 +746,14 @@ fn lock(plan: &Plan) -> io::Result<()> {
         step("closing the Landlock lock", landlock(plan))?;
     }
     if !plan.unlocked.off(Lock::Seccomp) {
-        let program = sys::seccomp::cell_program().ok_or_else(|| {
+        let network = match &plan.network {
+            None => sys::seccomp::Network::Own,
+            Some(network) => sys::seccomp::Network::Shared {
+                udp: network.udp,
+                listen: !network.listen.is_empty(),
+            },
+        };
+        let program = sys::seccomp::cell_program(network).ok_or_else(|| {
             io::Error::other("rSandBox has no system-call table for this machine")
         })?;
         step("closing the seccomp lock", sys::seccomp::install(&program))?;
@@ -694,11 +793,32 @@ fn landlock(plan: &Plan) -> io::Result<()> {
     // and no rule grants them.
     let handled =
         dir_read | dir_write | lock::MAKE_CHAR | lock::MAKE_BLOCK | later(lock::IOCTL_DEV, 5);
-    let ruleset = lock::Ruleset::new(abi, handled, scope)?;
-    // A rule that cannot be added names the place it was for.
+    // The network of the host, where it is shared, is held to TCP ports by
+    // rule. Binding is always held: a socket that was bound may listen. The
+    // right to connect is named unless every port is granted, for a right the
+    // ruleset does not name is restricted nowhere, and that is what a grant
+    // of the whole network means.
+    let (net_handled, network) = match &plan.network {
+        Some(network) => {
+            let connect = if network.any_port {
+                0
+            } else {
+                lock::NET_CONNECT_TCP
+            };
+            (lock::NET_BIND_TCP | connect, Some(network))
+        }
+        None => (0, None),
+    };
+    let ruleset = lock::Ruleset::new(abi, handled, net_handled, scope)?;
+    // A rule that cannot be added names the place or the port it was for.
     let allow = |path: &Path, rights: u64| {
         ruleset.allow(&c(path)?, rights).map_err(|error| {
             io::Error::other(format!("Landlock, for '{}': {error}", path.display()))
+        })
+    };
+    let allow_port = |port: u16, right: u64, what: &str| {
+        ruleset.allow_port(port, right).map_err(|error| {
+            io::Error::other(format!("Landlock, for {what} on port {port}: {error}"))
         })
     };
 
@@ -735,6 +855,14 @@ fn landlock(plan: &Plan) -> io::Result<()> {
         let scratch = dir_read | dir_write | later(lock::IOCTL_DEV, 5);
         allow(Path::new("/dev/pts"), scratch)?;
         allow(Path::new("/dev/shm"), scratch)?;
+    }
+    if let Some(network) = network {
+        for port in &network.listen {
+            allow_port(*port, lock::NET_BIND_TCP, "listening")?;
+        }
+        for port in &network.connect {
+            allow_port(*port, lock::NET_CONNECT_TCP, "connecting")?;
+        }
     }
     ruleset.restrict()
 }
@@ -873,13 +1001,20 @@ fn fail(code: i32, message: &str) -> ! {
 }
 
 /// Enter every namespace there is, in one call, so that the new user namespace owns the rest.
-fn enter_namespaces() -> io::Result<()> {
-    let core = sys::CLONE_NEWUSER
+///
+/// Where the network of the host is granted, the network namespace is the one
+/// not entered: a process without privileges has no other way to reach it than
+/// to stay in it, and the grants then say what may be done there. The cell has
+/// no right over that network: its capabilities are over its own namespaces.
+fn enter_namespaces(network: bool) -> io::Result<()> {
+    let mut core = sys::CLONE_NEWUSER
         | sys::CLONE_NEWNS
         | sys::CLONE_NEWPID
-        | sys::CLONE_NEWNET
         | sys::CLONE_NEWIPC
         | sys::CLONE_NEWUTS;
+    if !network {
+        core |= sys::CLONE_NEWNET;
+    }
     // Older kernels do not know every flag. Fewer namespaces is a weaker cell,
     // but these two only hide, they do not confine.
     let mut refused = io::Error::other("the kernel refused every set of namespaces");
@@ -938,7 +1073,7 @@ fn die_with(parent: sys::Process) -> io::Result<()> {
 /// be dropped. They apply only to what the cell can see, which is the grants.
 fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
     let (uid, gid) = (sys::real_uid(), sys::real_gid());
-    enter_namespaces()?;
+    enter_namespaces(plan.network.is_some())?;
     step(
         "mapping the launcher's user",
         map_ids(uid, gid).map_err(|error| {
@@ -955,7 +1090,10 @@ fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
     // From now on every path the cell is given is held, and nothing that
     // comes into its place makes any difference.
     step("opening the grants", plan.pin())?;
-    step("bringing up the cell's loopback", sys::loopback_up())?;
+    // A network of the cell's own has a loopback, and it is down until told.
+    if plan.network.is_none() {
+        step("bringing up the cell's loopback", sys::loopback_up())?;
+    }
 
     let anchor = c(&plan.anchor)?;
     step(
@@ -1424,6 +1562,8 @@ struct Plan {
     max_processes: u64,
     /// The locks a test took off.
     unlocked: Unlocks,
+    /// The network of the host, shared; `None` for one of the cell's own.
+    network: Option<Network>,
 }
 
 /// A grant whose host path is known.
@@ -1467,6 +1607,93 @@ struct Opened {
 struct Alias {
     name: PathBuf,
     target: PathBuf,
+}
+
+/// A shared network is given only where both that hold it are on. Neither can
+/// do without the other, as the mounts and Landlock do for files: the mounts
+/// see nothing of sockets.
+///
+/// * Landlock's rules for ports need ABI version 4. Its scope for the user's
+///   abstract Unix sockets needs version 6 (Linux 6.12). Sharing the network
+///   without that scope would hand the cell every abstract socket of this
+///   user, which no grant names, so the network is not shared there. Landlock
+///   looks at the port of a connection when `connect` is called, and at no
+///   other time: on kernel 6.18, a send with the flag of Fast Open started a
+///   connection to any port without that call (7.0 refuses it), and on both
+///   nothing holds the port of a socket that listens without having been
+///   bound.
+/// * The call filter closes both, and refuses the sockets of other kinds. It
+///   cannot see a port. Without Landlock the ports are not held at all, and
+///   without the filter the ways around Landlock are open: so a test may
+///   take neither lock off and share the network.
+/// * A grant of every port is no grant of ports: the ruleset then does not
+///   name the right to connect, which the kernel leaves unrestricted, and
+///   no rule is made for each of 65,535 ports.
+fn hold_network(network: &Network, unlocked: Unlocks) -> io::Result<Network> {
+    for (lock, holds) in [
+        (Lock::Landlock, "the ports granted"),
+        (
+            Lock::Seccomp,
+            "the calls that go around that: a connection started without the call \
+             connect, a socket listening without a grant, and netlink",
+        ),
+    ] {
+        if unlocked.off(lock) {
+            return Err(io::Error::other(format!(
+                "the network is not shared without {lock:?}, the lock that holds it to \
+                 {holds}: take no lock off, or grant no network"
+            )));
+        }
+    }
+    let version = sys::landlock::abi().ok_or_else(|| {
+        io::Error::other(
+            "the network is not granted here: this kernel has no Landlock, and nothing \
+             else would hold it to the ports granted. Grant no network on this kernel",
+        )
+    })?;
+    if version < 6 {
+        return Err(io::Error::other(format!(
+            "the network is not granted here: this kernel's Landlock is ABI version \
+             {version}, and holding a shared network to the ports granted needs version 6 \
+             (Linux 6.12), which also closes the user's abstract Unix sockets to the cell. \
+             Grant no network on this kernel"
+        )));
+    }
+    let mut network = network.clone();
+    let sort = |ports: &mut Vec<u16>| {
+        ports.sort_unstable();
+        ports.dedup();
+    };
+    sort(&mut network.connect);
+    sort(&mut network.listen);
+    // Ports the system keeps for processes with privileges over its network
+    // are no cell's to listen on: measured on kernel 7.0, the kernel refused
+    // to bind one for a cell, as for any process without them.
+    let lowest = lowest_listenable_port();
+    if let Some(port) = network.listen.iter().find(|port| **port < lowest) {
+        return Err(io::Error::other(format!(
+            "--listen {port}: this system keeps ports below {lowest} for processes with \
+             privileges over its network (net.ipv4.ip_unprivileged_port_start), and a cell \
+             has none. Grant ports from {lowest} up"
+        )));
+    }
+    // Every port named one by one is the whole network, and no rule is made
+    // for each of 65,535 ports: the right to connect is not named at all.
+    if network.any_port || network.connect.len() == usize::from(u16::MAX) {
+        network.any_port = true;
+        network.connect.clear();
+    }
+    Ok(network)
+}
+
+/// The first TCP port a process without privileges over this network may
+/// bind, as the kernel keeps it: `net.ipv4.ip_unprivileged_port_start`, 1024
+/// on most systems. Where it cannot be read, nothing is refused here and the
+/// kernel answers at the bind.
+fn lowest_listenable_port() -> u16 {
+    crate::platform::util::read_line("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        .and_then(|line| line.parse().ok())
+        .unwrap_or(0)
 }
 
 impl Plan {
@@ -1559,6 +1786,11 @@ impl Plan {
                 .map(|grant| grant.target.as_path())
                 .chain(tmpfs.iter().map(PathBuf::as_path)),
         );
+        let unlocked = asked_locks()?;
+        let network = match &spec.network {
+            Some(network) => Some(hold_network(network, unlocked)?),
+            None => None,
+        };
         Ok(Plan {
             aliases,
             grants,
@@ -1570,7 +1802,8 @@ impl Plan {
             cwd: clean(&spec.cwd)?,
             dev: spec.dev,
             max_processes: spec.max_processes,
-            unlocked: asked_locks()?,
+            unlocked,
+            network,
         })
     }
 
@@ -2015,10 +2248,106 @@ mod tests {
             (vec!["--env", "=x"], "--env needs a key"),
             (vec!["--wat"], "unknown option '--wat'"),
             (vec!["-x"], "unknown option '-x'"),
+            (vec!["--net", "0"], "ports from 1 to 65535"),
+            (vec!["--net", "65536"], "ports from 1 to 65535"),
+            (vec!["--net", "9-1"], "the wrong way round"),
+            (vec!["--net", "80,abc"], "ports from 1 to 65535"),
+            (vec!["--net", ""], "--net needs ports"),
+            (vec!["--listen"], "--listen needs ports"),
+            (vec!["--listen", "0"], "ports from 1 to 65535"),
+            (vec!["--udp", "53"], "--udp takes no ports"),
+            (vec!["--net="], "needs a value after ="),
         ] {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let error = parse(&args).err().unwrap_or_default();
             assert!(error.contains(complaint), "{args:?}: '{error}'");
+        }
+    }
+
+    #[test]
+    fn the_network_is_read_from_its_ports() {
+        let (spec, command) = parse(&words(&[
+            "--net",
+            "443",
+            "--net=80,8000-8002",
+            "--net",
+            "--listen",
+            "8080-8081,8080",
+            "--udp",
+            "--",
+            "curl",
+        ]))
+        .unwrap();
+        assert_eq!(command, words(&["curl"]));
+        let network = spec.network.expect("the network is granted");
+        // `--net` without ports is every port, whatever ports were named too.
+        assert!(network.any_port);
+        assert_eq!(network.connect, [80, 443, 8000, 8001, 8002]);
+        assert_eq!(network.listen, [8080, 8081]);
+        assert!(network.udp);
+
+        let network = |options: &[&str]| {
+            let mut args = options.to_vec();
+            args.extend(["--", "true"]);
+            parse(&words(&args))
+                .unwrap()
+                .0
+                .network
+                .expect("the network is granted")
+        };
+        // A grant to listen shares the network, and grants nothing else: in
+        // particular no port to connect to.
+        let listen = network(&["--listen", "8080"]);
+        assert!(!listen.any_port);
+        assert!(listen.connect.is_empty());
+        assert!(!listen.udp);
+        let datagrams = network(&["--udp"]);
+        assert!(datagrams.udp);
+        assert!(!datagrams.any_port);
+        // Without any of the three, the cell has a network of its own.
+        let (spec, _) = parse(&words(&["--ro", "/usr", "--", "true"])).unwrap();
+        assert!(spec.network.is_none());
+    }
+
+    #[test]
+    fn every_port_named_is_the_whole_network() {
+        if sys::landlock::abi().is_none_or(|version| version < 6) {
+            // Nothing to hold a shared network here; a cell says so and is not built.
+            return;
+        }
+        let every = Network {
+            connect: (1..=u16::MAX).collect(),
+            any_port: false,
+            listen: Vec::new(),
+            udp: false,
+        };
+        let held = hold_network(&every, Unlocks::default()).unwrap();
+        assert!(held.any_port);
+        assert!(held.connect.is_empty(), "no rule is made for each port");
+        // A double is dropped, and the order is the kernel's convenience.
+        let some = Network {
+            connect: vec![443, 80, 443],
+            any_port: false,
+            listen: vec![8080, 8080],
+            udp: true,
+        };
+        let held = hold_network(&some, Unlocks::default()).unwrap();
+        assert_eq!(held.connect, [80, 443]);
+        assert_eq!(held.listen, [8080]);
+        assert!(held.udp);
+        assert!(!held.any_port);
+        // Where the lock is taken off that holds the network, it is not shared.
+        // Only a build with debug assertions can take one off.
+        #[cfg(debug_assertions)]
+        {
+            let refused = hold_network(&some, Unlocks::default().with(Lock::Landlock))
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.contains("the network is not shared without Landlock"),
+                "{refused}"
+            );
         }
     }
 
@@ -2056,6 +2385,7 @@ mod tests {
                 dev: false,
                 max_processes: 0,
                 unlocked: Unlocks::default(),
+                network: None,
             };
             for target in given {
                 if let Some(dir) = target.strip_prefix("tmp:") {

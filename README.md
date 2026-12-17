@@ -9,11 +9,12 @@ Licence: AGPL-3.0-or-later.
 **rSandBox is for Linux. It has no features for Windows or macOS.** It has no
 graphical interface either: a command line, and a JSON report.
 
-Status: a working prototype (16 December 2026). `rsandbox run` builds and runs
-cells; `rsandbox doctor` reports what a kernel allows. Both are tested on one
-machine. The governance, identity and logging layers for agents are designed
-([docs/agents.md](docs/agents.md)) and not built. [docs/roadmap.md](docs/roadmap.md)
-says what is next.
+Status: a working prototype (17 December 2026). `rsandbox run` builds and runs
+cells, with the host's network by grant; `rsandbox doctor` reports what a kernel
+allows. Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's
+runners, both x86-64. The governance, identity and logging layers for agents
+are designed ([docs/agents.md](docs/agents.md)) and not built.
+[docs/roadmap.md](docs/roadmap.md) says what is next.
 
 ## Why
 
@@ -41,7 +42,9 @@ about 10 ns more than outside, and opening a file about 0.4 µs more. Real
 commands paid the price of building the cell and nothing else: `gcc` compiling
 a small file 34.1 → 37.6 ms, `git init`, add and commit 10.2 → 13.2 ms,
 Python starting and importing `json`, `http` and `ssl` 26.9 → 30.1 ms
-(alternating runs, 60 each). [docs/architecture.md](docs/architecture.md) has
+(alternating runs, 60 each). Sharing the host's network with `--net` adds
+0.1 to 0.2 ms to the start of a cell.
+[docs/architecture.md](docs/architecture.md) has
 the method.
 
 ## Quick start
@@ -59,11 +62,25 @@ $ target/release/rsandbox run \
 `rsandbox run` takes the grants, then `--`, then the command. It ends when the
 command ends and returns the command's exit code.
 
+The host's network is a grant too. This cell fetches one page, and could
+reach nothing but port 443:
+
+```console
+$ target/release/rsandbox run --ro /usr --ro /etc --ro /bin \
+    --tmpfs /tmp --env PATH=/usr/bin:/bin --env HOME=/tmp --net 443 --udp \
+    -- curl --silent --show-error https://example.com -o /dev/null \
+    && echo fetched
+fetched
+```
+
 What it needs: Linux with unprivileged user namespaces, and nothing else. Root
 is not needed, and is not used: started by root, the cell's processes would be
 root on the files they are given. Landlock (Linux 5.13 and later) supplies the
 second lock; without it a cell has one lock and says so on start.
-`--pids` needs Linux 5.14. On Ubuntu 24.04 and later, a system setting lets
+`--pids` needs Linux 5.14. The network grants (`--net`, `--listen`, `--udp`)
+need Landlock ABI version 6 (Linux 6.12), which also closes the user's
+abstract Unix sockets to a cell that shares the host's network.
+On Ubuntu 24.04 and later, a system setting lets
 only programs with an AppArmor profile create user namespaces;
 `rsandbox doctor` says when that is the problem, and
 [docs/architecture.md](docs/architecture.md#requirements) says what to do.
@@ -80,8 +97,9 @@ paths under it, as Docker does by default, has to be started with
   read-only by the kernel; Landlock allows exactly the granted rights on top of
   that; a seccomp filter refuses the calls that could change the view, such as
   mounting, making namespaces and loading kernel code.
-* **No network but its own loopback.** A program can talk to itself over
-  127.0.0.1. It cannot reach anything else, in either direction.
+* **No network unless it is granted.** A program can talk to itself over
+  127.0.0.1; nothing else is reachable, in either direction. With `--net` the
+  cell shares the host's network, and only the ports granted can be reached.
 * **Alone.** It sees none of the host's processes, has no controlling terminal,
   and inherits nothing from its launcher but the standard streams. Its
   environment holds only what was given with `--env`.
@@ -101,6 +119,9 @@ paths under it, as Docker does by default, has to be started with
 | `--cwd DIR` | where the command starts; `/` by default |
 | `--pids N` | the most processes the command and all it starts may run at once; a thread counts |
 | `--nodev` | no device files |
+| `--net [PORTS]` | TCP connections to the host's network: any port, or only those named, as `80,443,8000-8999` |
+| `--listen PORTS` | TCP ports the cell may listen on, in the host's network |
+| `--udp` | UDP datagrams, to and from any port; what resolving a name needs |
 
 Rules, so that a grant means one thing:
 
@@ -145,6 +166,44 @@ close on its own:
   its path from the grant's root. `rsandbox doctor` says which case a kernel is
   in.
 
+### The network, by grant
+
+Without one of the three network grants a cell has a network namespace of its
+own, with nothing in it but a loopback. With any of them it shares the host's
+network. What it can do there is held by Landlock and the call filter
+**together**: Landlock holds the ports, the filter closes what goes around
+Landlock, and neither can do without the other, so a cell shares the network
+only where both are on.
+
+* **`--net PORTS`** lets the cell open TCP connections to those ports, as a
+  list and ranges: `--net 443`, `--net 80,443,8000-8999`. `--net` on its own
+  is every port. A connection to another port is refused by the kernel.
+* **`--listen PORTS`** lets the cell bind and listen on those TCP ports, in
+  the host's network. It grants no connection: add `--net` for that.
+* **`--udp`** lets the cell send and receive UDP datagrams, to and from any
+  port. It is what the system's resolver needs to look a name up: with TCP
+  alone a cell resolves no name.
+
+What a cell with the network granted still cannot do:
+
+* **Reach a port that was not granted, by any call.** A send with the flag of
+  TCP Fast Open starts a connection without the call `connect`, which is the
+  one Landlock looks at; on kernel 6.18 that went past the rule (measured;
+  the kernel 7.0 measured refuses it). The filter refuses the flag on every
+  kernel.
+* **Listen without `--listen`**, or bind a TCP port at all.
+* **Make any other kind of socket.** No netlink (measured: it hands a message
+  to the sockets of the host's processes, and on 6.18 the events of the
+  host's processes to the cell), no packet, raw, Bluetooth or VSOCK socket.
+  In the internet family only TCP, and UDP with `--udp`.
+* **Reach the user's abstract Unix sockets.** The cell's own work, inside the
+  cell.
+
+A grant is a port, not an address: `--net 5432` reaches that port on the
+host's loopback as well as anywhere the host can route to, and `--listen 8080`
+opens the port on the host's addresses, where the host's firewall applies.
+The cell has no address of its own; its traffic is the host's.
+
 ### Stopping a cell
 
 A request to stop the launcher (`TERM`, `INT`, `HUP`, `QUIT`) reaches the
@@ -171,7 +230,10 @@ A cell's command line is a complete statement of what the command can touch.
 That makes it three things at once: the policy, the blast radius, and the
 record of what was allowed. rSandBox is built to be called by an agent
 harness, thousands of times an hour: no prompts, no terminal needed, about
-three milliseconds, an exit code and one sentence to act on.
+three milliseconds, an exit code and one sentence to act on. A cell with no
+network grant cannot let anything out and cannot be talked to; with `--net
+PORTS` its reach is that list of ports, held by the kernel whatever the
+command does.
 
 [docs/agents.md](docs/agents.md) sets out the governance, security and logging
 design on top of that: grants as authority, a cell record for a ledger,
@@ -191,8 +253,23 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 
 ## Limits, stated plainly
 
-* **A cell has no network.** None, in either direction, beyond its own
-  loopback. Giving a cell network access by grant is on the roadmap.
+* **A network grant is a port, not an address.** `--net 5432` reaches that
+  port on the host's loopback as well as anywhere else.
+* **With `--listen`, the ports are exact only for sockets that were bound.** A
+  socket that was never bound can still listen, on a port the kernel picks:
+  Landlock has no rule for `listen`, and no filter can see whether a socket
+  was bound.
+* **A cell that shares the network can read its tables.** `/proc/net/tcp`,
+  `/proc/net/unix` and the rest show the host's sockets: addresses, ports,
+  the paths of its Unix sockets. No kernel lets a procfs hide `net` yet.
+* **UDP is all or nothing.** `--udp` opens every port, in both directions:
+  the kernel has no rule for UDP ports yet.
+* **No names over TCP alone.** A cell with `--net` and no `--udp` resolves no
+  name. Add `--udp`, or use addresses.
+* **Ports the system keeps are not given.** Below
+  `net.ipv4.ip_unprivileged_port_start` (1024 on most systems) a cell cannot
+  listen, as no process without privileges over the host's network can;
+  `--listen` there is refused with a sentence.
 * **The kernel is shared.** A command that exploits the kernel itself is outside
   what rSandBox can do.
 * **Streams are passed as they are.** A command can write to whatever its
@@ -202,8 +279,9 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
   writes, and a device cannot be granted read-only.
 * **Before Landlock ABI 9**, a socket in a read-only grant is closed only if it
   is on the list above.
-* **One machine has run the tests:** x86-64, kernel 6.18, in WSL2. Other
-  kernels and machines have been compiled for, not run.
+* **Two kernels have run the tests:** 6.18 in WSL2, and 7.0 on GitHub's
+  runners (through continuous integration); both x86-64, both in virtual
+  machines. Other kernels and machines have been compiled for, not run.
 * **No limits yet** on processor time and memory, only on processes (`--pids`).
 
 ## Contributing
@@ -211,8 +289,9 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to
 build and test, which invariants a change must keep, what is welcome and what
 is not. The most valuable things right now are the test-suite run on other
-kernels and machines, a report from a kernel with Landlock ABI 9 or later,
-and packaging.
+kernels and machines, a report from a kernel with Landlock ABI 9 or later, a
+report of a cell with a network grant that reaches past its ports, and
+packaging.
 
 * Something exploitable goes to [SECURITY.md](SECURITY.md), never to a public
   issue.
@@ -229,9 +308,9 @@ tools/syscalls.py      generates the tables from kernel headers
 docs/                  architecture, agents, roadmap, research, NIST, Rust
 ```
 
-About 7,000 lines of hand-written Rust, 1,700 of them the test-suite, a
-500-line generator, and one generated table of 1,300 lines. Three direct
-dependencies: `libc`, `serde` and `serde_json`. The release binary is 0.9 MB.
+About 8,900 lines of hand-written Rust, 2,000 of them the test-suite, a
+540-line generator, and one generated table of 1,400 lines. Three direct
+dependencies: `libc`, `serde` and `serde_json`. The release binary is 1.0 MB.
 [NOTICE](NOTICE) covers licences.
 
 ## History

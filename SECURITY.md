@@ -65,8 +65,13 @@ The interesting failures are the ones that break the promise quietly:
 Stated here so that a report of it is welcome and a report *about* it is not
 surprising:
 
-- The suite has run on one machine: x86-64, kernel 6.18, in WSL2. Other
-  kernels and machines have been compiled for, not run.
+- The suite has run on two kernels, both x86-64 in virtual machines: 6.18 in
+  WSL2, and 7.0 on GitHub's runners. Other kernels and machines have been
+  compiled for, not run.
+- The network by grant rests on what each kernel's Landlock sees, which was
+  measured on those two kernels only ([architecture](docs/architecture.md),
+  section 11). A cell with a network grant that reaches a port it was not
+  granted, or listens without `--listen`, on any kernel is a vulnerability.
 - The path that lets the kernel itself close the sockets of a read-only grant
   needs Landlock ABI 9 (Linux 7.1). It is written from the kernel's
   documentation and has not been run on such a kernel. If you have one, please

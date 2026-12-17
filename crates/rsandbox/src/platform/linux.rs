@@ -75,6 +75,36 @@ fn probes() -> Vec<Probe> {
         Err(error) => Probe::new("seccomp", Status::Missing, error),
     });
 
+    // The network of the host, by grant. Landlock holds it to TCP ports (ABI
+    // version 4) and closes the user's abstract Unix sockets to the cell
+    // (version 6); without the second, a cell with the network would reach
+    // every one of them. Listening, a connection started without the call
+    // `connect`, and the socket families are the filter's.
+    probes.push(match landlock {
+        Some(version) if version >= 6 => Probe::new(
+            "network by grant",
+            Status::Ok,
+            format!(
+                "TCP ports by rule and the user's abstract sockets closed (Landlock ABI \
+                 version {version}); listening, Fast Open, netlink and the other socket \
+                 families by the call filter; UDP all or nothing"
+            ),
+        ),
+        Some(version) => Probe::new(
+            "network by grant",
+            Status::Limited,
+            format!(
+                "not here: Landlock ABI version {version} would leave the user's abstract \
+                 Unix sockets open to a cell with the network; needs version 6 (Linux 6.12)"
+            ),
+        ),
+        None => Probe::new(
+            "network by grant",
+            Status::Missing,
+            "not in this kernel: nothing would hold a shared network to the ports granted",
+        ),
+    });
+
     probes.push(cgroups());
 
     let filesystems = filesystems();
