@@ -6,6 +6,24 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## 0.1.1
+
+17 December 2026. The same program as 0.1.0, in one more place: on crates.io.
+
+```console
+$ cargo install --locked rsandbox
+```
+
+Nothing changed in what a cell does; 0.1.0 below says what that is. What
+changed is the manifest: `rsandbox` names `rsandbox-sys` as a dependency of
+the same workspace, and crates.io requires a version for it, so the crate
+could not be published as 0.1.0. The version is 0.1.1, and the crate and the
+tag `v0.1.1` are one tree. `rsandbox-sys` is on crates.io as well, as the
+dependency.
+
+A binary built by the release workflow from the tag is on the release page,
+as for 0.1.0.
+
 ## 0.1.0
 
 17 December 2026. A working prototype: read this section before relying on it.

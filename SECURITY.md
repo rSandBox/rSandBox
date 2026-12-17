@@ -86,7 +86,7 @@ release, and there are no branches per release.
 | Version | A fix reaches it |
 |---|---|
 | `main` | when it is committed |
-| the latest release (now 0.1.0) | with the next release |
+| the latest release (now 0.1.1) | with the next release |
 
 Until that is cut, a fix is had by building `main`:
 

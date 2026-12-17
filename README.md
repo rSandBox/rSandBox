@@ -9,9 +9,10 @@ Licence: AGPL-3.0-or-later.
 **rSandBox is for Linux. It has no features for Windows or macOS.** It has no
 graphical interface either: a command line, and a JSON report.
 
-Status: a working prototype, released on 17 December 2026 as version 0.1.0:
-one static binary for x86-64 Linux. `rsandbox run` builds and runs cells, with
-the host's network by grant; `rsandbox doctor` reports what a kernel allows.
+Status: a working prototype, released on 17 December 2026 (version 0.1.1):
+a crate on crates.io, and one static binary for x86-64 Linux. `rsandbox run`
+builds and runs cells, with the host's network by grant; `rsandbox doctor`
+reports what a kernel allows.
 Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's runners,
 both x86-64. The governance, identity and logging layers for agents are
 designed ([docs/agents.md](docs/agents.md)) and not built.
@@ -51,25 +52,38 @@ the method.
 
 ## Getting it
 
-Each release is one static binary for x86-64 Linux, built from the tag by
-the release workflow. The tarball holds the binary with the README, the
-licence, NOTICE, and the notices of the third-party code in the binary.
+**From crates.io.** With Rust on the stable channel, and nothing else:
 
 ```console
-$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v0.1.0/rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz
-$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v0.1.0/SHA256SUMS
-$ sha256sum -c SHA256SUMS
-rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz: OK
-$ tar -xzf rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz
-$ mkdir -p ~/.local/bin
-$ install -m 755 rsandbox-0.1.0-x86_64-unknown-linux-musl/rsandbox ~/.local/bin/rsandbox
+$ cargo install --locked rsandbox
 $ rsandbox --version
-rsandbox 0.1.0
+rsandbox 0.1.1
+```
+
+`cargo install` builds the binary on your machine, from the crate
+[`rsandbox` on crates.io](https://crates.io/crates/rsandbox), and puts it
+where Rust puts binaries it installs (`~/.cargo/bin`).
+
+**The static binary.** Each release is also one static binary for x86-64
+Linux, built from the tag by the release workflow. The tarball holds the
+binary with the README, the licence, NOTICE, and the notices of the
+third-party code in the binary.
+
+```console
+$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v0.1.1/rsandbox-0.1.1-x86_64-unknown-linux-musl.tar.gz
+$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v0.1.1/SHA256SUMS
+$ sha256sum -c SHA256SUMS
+rsandbox-0.1.1-x86_64-unknown-linux-musl.tar.gz: OK
+$ tar -xzf rsandbox-0.1.1-x86_64-unknown-linux-musl.tar.gz
+$ mkdir -p ~/.local/bin
+$ install -m 755 rsandbox-0.1.1-x86_64-unknown-linux-musl/rsandbox ~/.local/bin/rsandbox
+$ rsandbox --version
+rsandbox 0.1.1
 ```
 
 GitHub attests that the tarball was built from the tag by this repository's
 workflow; anyone can check that with
-`gh attestation verify rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox`.
+`gh attestation verify rsandbox-0.1.1-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox`.
 
 The examples below call `rsandbox` from the PATH. Where yours is elsewhere,
 write its path in its place.
