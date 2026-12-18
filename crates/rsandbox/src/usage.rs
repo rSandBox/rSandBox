@@ -24,6 +24,13 @@ USAGE:
                                  the keyed digests of values that are known, to look for
                                  them in a record; one value per line on the standard
                                  input when none is given
+    rsandbox mcp [--at-once N] [GRANTS...]
+                                 serve an agent harness over the standard streams, as its
+                                 MCP server: the tools run, plan and doctor. The grants fix
+                                 the cell; a tool call names only the command
+    rsandbox hook claude-code|codex [GRANTS...]
+                                 the request a harness makes before a shell call, answered
+                                 with the same call inside a cell
     rsandbox --help
     rsandbox --version
 

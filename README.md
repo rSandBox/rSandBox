@@ -15,7 +15,8 @@ builds and runs cells, with the host's network by grant; `rsandbox doctor`
 reports what a kernel allows.
 The source holds more than that release does: a limit on time, a line about
 each cell, a record of every cell, a plan of what a cell could do before it
-runs, profiles, and the capacity of a machine, all written up below;
+runs, profiles, a server for agent harnesses and two hooks, and the capacity
+of a machine, all written up below;
 [CHANGELOG.md](CHANGELOG.md) says what is unreleased.
 Both are tested on two kernels: 6.18 in WSL2 and 7.0 on GitHub's runners,
 both x86-64. Of the governance, identity and logging layers for agents
@@ -404,6 +405,65 @@ denies is found first, wherever it stands; then one that needs a person,
 unless a person approved. A field that is misspelt makes the file no profile,
 rather than a profile that quietly grants nothing.
 
+## Agent harnesses: a server and two hooks
+
+Claude Code, Codex, Gemini CLI, the SDKs of OpenAI and Google and every
+other harness run each tool call as a program, on a machine of yours. That
+is where rSandBox goes, in two ways.
+
+**`rsandbox mcp`** is a server on the harness's standard streams, by the
+[Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28),
+with three tools: `run`, `plan` and `doctor`. The server's cell is its own
+command line: the grants, the profile, the record. A tool call names a
+command, and can make a limit smaller (`time`, at most the server's own, and
+`cwd`, a directory of the cell); nothing a model writes can widen the cell.
+The server builds no cell itself: every cell is `rsandbox run`, started as a
+child of the server and tied to it, so that it ends however the server ends.
+
+```console
+$ ( printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"command":["sh","-c","echo \"in the cell: $(pwd), and /home is $(test -e /home && echo here || echo not here)\""]}}}'; sleep 1 ) \
+    | rsandbox mcp --ro /usr --ro /etc --tmpfs /tmp --env PATH=/usr/bin:/bin \
+    | python3 -c 'import json, sys; a = json.load(sys.stdin)["result"]; c = json.loads(a["content"][0]["text"]); print(c["ended"], c["code"], a["isError"]); print(c["stdout"], end="")'
+exit 0 False
+in the cell: /, and /home is not here
+```
+
+The input is held open for a second because the server ends every cell when
+its input closes: a harness that goes away takes its cells with it. The
+answer is the line about the cell
+([above](#a-limit-on-time-and-a-line-about-the-cell)) with the end of what
+the command wrote: the last 64 KiB of each stream, and how many bytes were
+cut before it. A call whose command did not exit with `0` is an error to the
+model, with the sentence where the cell could not be built.
+
+**`rsandbox hook claude-code`** and **`rsandbox hook codex`** answer the
+request a harness makes before each call of its shell tool, with the same
+call, its command wrapped in `rsandbox run` with the hook's own grants:
+
+```console
+$ export SHELL=/bin/sh
+$ printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls -A"}}' \
+    | rsandbox hook claude-code --ro /usr --ro /etc --tmpfs /tmp --env PATH=/usr/bin:/bin \
+    | python3 -c 'import json, sys; a = json.load(sys.stdin)["hookSpecificOutput"]; print(a["permissionDecision"]); print("rsandbox run " + a["updatedInput"]["command"].split(" run ", 1)[1])'
+allow
+rsandbox run '--ro' '/usr' '--ro' '/etc' '--tmpfs' '/tmp' '--env' 'PATH=/usr/bin:/bin' -- 'sh' -c 'ls -A'
+```
+
+The command runs in the shell the harness names in `SHELL` (`sh` here, as the
+first line says). The hook is a convenience and **no boundary**: a hook that
+does not run — a wrong path, a crash, a timeout — leaves the command bare,
+as both vendors say of theirs. Where a command must never run outside a
+cell, the harness's own shell tool is denied and the server is the only way
+to run one. A profile's rule that needs a person goes to the person where the
+harness can ask (Claude Code, which is shown the command as it would run)
+and is refused where it cannot (Codex): no bare command goes through either
+way.
+
+[docs/integrations.md](docs/integrations.md) has each harness's configuration
+as its vendor documents it, with the page and the day it was read: Claude
+Code, Codex CLI, the OpenAI Agents SDK, Gemini CLI, Google ADK and
+Qwen-Agent, and what was not verified.
+
 ## What a cell is
 
 * **An empty root with grants in it.** The command sees its grants, a `/proc`
@@ -608,7 +668,9 @@ network grant cannot let anything out and cannot be talked to; with `--net
 PORTS` its reach is that list of ports, held by the kernel whatever the
 command does. [docs/scale.md](docs/scale.md) says how many calls a machine
 takes at once, and how a scheduler should read the answer from
-`rsandbox doctor`.
+`rsandbox doctor`. A harness has one way to call all of it, whatever the
+model: the server, `rsandbox mcp`, whose cell is fixed by its own command
+line ([above](#agent-harnesses-a-server-and-two-hooks)).
 
 [docs/agents.md](docs/agents.md) sets out the governance, security and logging
 design on top of that: grants as authority, a cell record for a ledger,
@@ -682,6 +744,20 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 * **What a profile starts with is what its file says.** A profile is a set of
   grants like any other: its rules judge the posture of a cell, not what the
   command does inside it.
+* **The hooks are no boundary.** A hook that does not run leaves the command
+  bare: Claude Code and Codex both say so of their hooks. Claude Code can be
+  told to block a call when its hook fails (`onFailure: "block"`); of Codex
+  no such setting was read. What holds is the
+  cell, once the command is in it. Where a command must never run outside a
+  cell, the harness's shell tool is denied and the server is the way.
+* **The server keeps the end of what a command writes**: the last 64 KiB of
+  each stream, and a count of what was cut before it. The rest of a command's
+  output is not kept anywhere.
+* **No agent harness was run here.** The server was tested with a client of
+  its own, speaking each revision of the protocol, and the hooks with
+  requests shaped as their harnesses send them; what each harness does with
+  an answer is as its documentation says
+  ([docs/integrations.md](docs/integrations.md)).
 * **The command line is hidden, not never written.** Until the launcher has
   read its options, a few milliseconds, its arguments are in the process table
   as those of any process. The environment the launcher itself was started
@@ -708,21 +784,23 @@ packaging.
 ## Repository
 
 ```
-crates/rsandbox        the launcher: cells, record, plan, profiles   no unsafe
+crates/rsandbox        the launcher: cells, record, plan, profiles,    no unsafe
+                       the MCP server, the hooks
 crates/rsandbox-sys    one raw Linux call per function           the only unsafe
 fuzz/                  the readers of the program, fuzzed         no unsafe
 tools/syscalls.py      generates the tables from kernel headers
 tools/release.sh       builds, tests on the binary, and packs a release
 tools/licences.py      writes the notices of third-party code
 tools/unsafe-count.py  counts the `unsafe` blocks and holds the count
-docs/                  architecture, agents, roadmap, research, NIST, Rust, scale
+docs/                  architecture, agents, integrations, roadmap, research, NIST, Rust, scale
 CHANGELOG.md           what each release holds
 ```
 
-About 14,900 lines of hand-written Rust, 3,700 of them the test-suite, and
-340 more in the fuzzer; a 540-line generator, and one generated table of 1,400
+About 19,100 lines of hand-written Rust, 5,100 of them the test-suite, and
+550 more in the fuzzer; a 540-line generator, and one generated table of 1,400
 lines. Four direct dependencies: `libc`, `serde`, `serde_json` and `sha2`. The
-static binary each release ships is about 1.3 MB. [NOTICE](NOTICE) covers
+static binary each release ships is about 1.5 MB for the source as it stands
+(0.9 MB for 0.1.1). [NOTICE](NOTICE) covers
 licences.
 
 ## History

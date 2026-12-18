@@ -49,6 +49,17 @@ The interesting failures are the ones that break the promise quietly:
   or the value of an environment variable as text.
 - A profile's rule letting a cell run that it should have asked a person
   about, or denied.
+- A tool call making `rsandbox mcp` run a cell wider than the one its
+  command line describes, or making it run anything at all where its
+  profile's rules need a person or deny the cell.
+- The server, or a hook, telling a model or a harness a value of the cell's
+  environment: what they say of the cell names each grant and each variable
+  by name, and no value.
+- A hook answering a shell call with anything but the command the harness
+  sent, wrapped in a cell with the hook's own grants; or answering a call
+  whose cell its profile needs a person for, or denies, with anything but a
+  question to a person or a refusal.
+- A launcher, or a cell, of `rsandbox mcp` outliving the server.
 
 ## What is not in scope
 
@@ -71,6 +82,14 @@ The interesting failures are the ones that break the promise quietly:
   `--time`, no `--pids` and a writable grant with no quota behind it. There
   are no limits on processor time or memory yet, as the README says; what a
   caller can bound, the README says how.
+- **A harness running a command outside rSandBox.** The hooks (`rsandbox
+  hook`) wrap a call of the harness's shell tool when they run. A hook that
+  fails to start, crashes or times out leaves the command bare, as both
+  Claude Code and Codex say of their hooks, and so do the calls a hook is not
+  made for. Where a command must never run outside a cell, the harness's
+  shell tool is denied and `rsandbox mcp` is the only way to run one. What a
+  harness keeps of its tool calls is the harness's own
+  ([docs/integrations.md](docs/integrations.md)).
 - **Findings that need an attacker who already controls the launcher's own
   process, its binary, or the account that starts it.**
 - **Docker, bubblewrap or another tool's behaviour** compared with rSandBox's.
@@ -82,7 +101,14 @@ surprising:
 
 - The suite has run on two kernels, both x86-64 in virtual machines: 6.18 in
   WSL2, and 7.0 on GitHub's runners. Other kernels and machines have been
-  compiled for, not run.
+  compiled for, not run. The tests added since 0.1.1 have run on 6.18 only;
+  they run on 7.0 with the next push.
+- **No agent harness was run against `rsandbox mcp` or the hooks.** They
+  were tested with a client of rSandBox's own that speaks each revision of
+  the Model Context Protocol, and with requests shaped as Claude Code and
+  Codex send them. What each harness does with an answer is as its
+  documentation says ([docs/integrations.md](docs/integrations.md) names the
+  pages and the days they were read). A report from any harness is welcome.
 - The network by grant rests on what each kernel's Landlock sees, which was
   measured on those two kernels only ([architecture](docs/architecture.md),
   section 11). A cell with a network grant that reaches a port it was not

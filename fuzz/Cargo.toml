@@ -58,6 +58,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "mcp"
+path = "fuzz_targets/mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hook"
+path = "fuzz_targets/hook.rs"
+test = false
+doc = false
+bench = false
+
 # Faster builds and a smaller instrumented program.
 [profile.dev]
 opt-level = 1

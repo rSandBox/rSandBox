@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"command":["sh","-c","echo"],"time":5,"cwd":"/tmp"}}}

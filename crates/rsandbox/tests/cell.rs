@@ -2134,6 +2134,70 @@ fn a_line_goes_to_a_file_and_tells_a_failure_too() {
 }
 
 #[test]
+fn a_line_tells_of_a_failure_after_the_launcher_forked() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("late-failure");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let one = |extra: &[String], command: &[&str]| {
+        run(&chain(&[
+            system(),
+            extra.to_vec(),
+            list(&["--result", &path, "--"]),
+            list(command),
+        ]))
+        .output()
+    };
+    // A directory the cell has not: nothing runs.
+    let ran = one(&list(&["--cwd", "/no/such/dir"]), &[BIN, "__check"]);
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    // A program that is not in the cell.
+    let ran = one(&[], &["/no/such/program"]);
+    assert_eq!(ran.code(), 127, "{}", ran.describe());
+    // A command that ends with such a number itself did run.
+    let ran = one(&[], &[BIN, "__check", "exit", "125"]);
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let held = text(&file);
+    let lines: Vec<serde_json::Value> = held
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{held}");
+    // The number the launcher ends with is the same; the line is not fooled
+    // by it, and says that nothing ran, and why.
+    for line in &lines[..2] {
+        assert_eq!(line["ended"], "failed", "{line}");
+        assert_eq!(line["code"], serde_json::Value::Null, "{line}");
+        assert_eq!(line["command_ms"], serde_json::Value::Null, "{line}");
+        assert!(
+            line["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{line}"
+        );
+    }
+    assert!(
+        lines[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is not a directory inside the cell")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot run '/no/such/program'")),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(lines[2]["ended"], "exit", "{}", lines[2]);
+    assert_eq!(lines[2]["code"], 125, "{}", lines[2]);
+    assert_eq!(lines[2]["error"], serde_json::Value::Null, "{}", lines[2]);
+}
+
+#[test]
 fn a_line_that_cannot_be_written_is_known_before_anything_runs() {
     if unavailable().is_some() {
         return;

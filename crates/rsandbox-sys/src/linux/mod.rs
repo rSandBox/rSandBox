@@ -1069,6 +1069,83 @@ pub fn own_descriptor(number: libc::c_int) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(number) })
 }
 
+/// Give the program that `command` starts a copy of the descriptor `from`, as
+/// its descriptor `number`: it stays open across the run of the program, which
+/// is what a caller's descriptor is for. The copy is made in the new process,
+/// after the standard streams are set and before the program is run. `from`
+/// itself is closed when `command` is, and the program never sees its number.
+/// The program takes the copy over as a caller's descriptor: by its number.
+pub fn give_descriptor(
+    command: &mut std::process::Command,
+    from: OwnedFd,
+    number: libc::c_int,
+) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let copied = move || {
+        let same = from.as_raw_fd() == number;
+        // SAFETY: `from` is an open descriptor, and `number` is a number
+        // no stream of the program holds. dup2 copies one onto the other;
+        // where the two are the same it changes nothing, and the
+        // descriptor keeps the mark that closes it at the run of the
+        // program, which fcntl then clears.
+        let done = unsafe {
+            if same {
+                libc::fcntl(number, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(from.as_raw_fd(), number)
+            }
+        };
+        if done < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs in the new process between the fork and the
+    // run of the program, where the other threads of this process are not
+    // and no lock may be taken. It makes one call, dup2 or fcntl, either of
+    // which is safe to make there, and touches nothing else: not even an
+    // error is made that would need memory.
+    unsafe { command.pre_exec(copied) };
+    Ok(())
+}
+
+/// Make the program that `command` starts end when the thread that starts it
+/// does, however that thread went: the kernel ends the program with `SIGKILL`
+/// the moment the thread is gone. A launcher started this way takes its cell
+/// with it, as a cell ends with its launcher, and nothing is left to run
+/// alone. The kernel clears the setting for the children of the program, so
+/// it binds the program alone.
+///
+/// The setting is made in the new process before the program is run, and is
+/// looked at once more against a thread that went in the moment between.
+pub fn ends_with_this_thread(command: &mut std::process::Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid reads one number of this process and changes nothing.
+    let starter = unsafe { libc::getpid() };
+    let tied = move || {
+        // SAFETY: PR_SET_PDEATHSIG takes a signal number, and nothing
+        // else is read or written.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The thread may have gone between the fork and the call: the
+        // setting was then never armed, and the program would start with
+        // no one to answer to. It starts no further.
+        // SAFETY: getppid reads one number.
+        if unsafe { libc::getppid() } != starter {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs in the new process between the fork and the
+    // run of the program, where the other threads of this process are not
+    // and no lock may be taken. It makes two calls, prctl and getppid,
+    // either of which is safe to make there, and touches nothing else: not
+    // even an error is made that would need memory.
+    unsafe { command.pre_exec(tied) };
+    Ok(())
+}
+
 /// Put the calling process into a session and a process group of its own, so
 /// that no terminal is its controlling terminal.
 pub fn start_own_session() -> io::Result<()> {

@@ -186,10 +186,13 @@ impl Line {
         self.signal = signal;
     }
 
-    /// Note that the cell could not be built, and why.
+    /// Note that nothing ran: the cell could not be built, or the command
+    /// could not start, and why. Nothing is then said of how long the command
+    /// took, as it never began.
     pub fn failed(&mut self, error: &str, began: u64, ended: u64) {
         self.ended = "failed".to_string();
         self.error = Some(error.to_string());
+        self.command_ms = None;
         self.total_ms = milliseconds(ended.saturating_sub(began));
     }
 }

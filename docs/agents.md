@@ -4,13 +4,15 @@ How rSandBox confines agents, and what is to be built on top of that for
 governance and logging. rSandBox is for Linux; nothing here is for any other
 system, and none of it has a graphical interface.
 
-Status, 17 December 2026. **Built and tested:** sections 2 and 3, the
+Status, 18 December 2026. **Built and tested:** sections 2 and 3, the
 enforcement, the network by port included; the reading of the posture of
-section 4; the record of section 5, its chain and its copy to journald; and
-the profiles and rules of section 6. **Designed, not built:** undo, the
-signature of a record, and sections 7 and 8. Each fact about Linux,
-NIST, OWASP or the law was taken from the primary source named in section 10 on
-that date; what is inference is marked as such.
+section 4; the record of section 5, its chain and its copy to journald; the
+profiles and rules of section 6; and the server and the hooks of section 9.
+**Designed, not built:** undo, the signature of a record, and sections 7
+and 8. Each fact about Linux, NIST, OWASP or the law was taken from the
+primary source named in section 11 on that date, and each fact about a
+harness from the page [integrations.md](integrations.md) names, with the
+day it was read; what is inference is marked as such.
 
 ## 1. The idea: the grant is the unit of authority
 
@@ -45,6 +47,7 @@ Each line is enforced by the kernel and covered by a test
 | A cell outliving its welcome | It ends with its command and with its launcher. A stop request reaches the command first; ten seconds, or a second request, end it. Nothing is left behind, zombies included. With `--time SECONDS`, it ends when the limit runs out. |
 | A caller not told what a call did | `--result`: one line of JSON on how the cell ended and what it held. `--record`: the same kept, chained line to line, without what was given to the cell. |
 | A caller not knowing what the host allows | `rsandbox doctor --json` reports what this kernel allows a confined process to do, and what it does not. |
+| A harness's own shell tool running a command with nothing around it | `rsandbox mcp` serves the cell to any harness with a client of the Model Context Protocol: where that shell tool is denied, the server's command line is the policy (section 9). The hooks wrap a shell call in a cell, and are no boundary. |
 
 This is the part OWASP leaves to "complementary controls": veritrail covers
 eight of the ten OWASP Top 10 for Agentic Applications (2026) and states that
@@ -77,7 +80,9 @@ Three properties follow from enforcement rather than from a check:
 
 * **Authority cannot grow.** A cell has its grants and nothing else. An agent
   that starts a sub-agent gives it a cell whose grants are a subset; the kernel
-  is what stops the subset from becoming a superset.
+  is what stops the subset from becoming a superset. Through the server it
+  cannot grow by protocol either: a tool call names a command and can make a
+  limit smaller, and nothing else (section 9).
 * **Authority ends.** When the launcher ends, the authority ends: there is no
   token to leak that outlives the cell.
 * **Authority is visible.** The grant list on the command line is the complete
@@ -293,21 +298,62 @@ They run concurrently because cells are independent: no shared memory, one
 channel each. They cooperate because each one's output is another's grant list
 and record.
 
-## 9. What is built first
+## 9. Every agent harness
+
+rSandBox is model-agnostic: the model never matters, only where the tool
+call executes does, and it can confine only a call that executes on a Linux
+machine the caller controls. What a vendor runs on its own machines is
+beyond anyone's reach but the vendor's. **Built:** two ways into a harness.
+[integrations.md](integrations.md) has the configuration of each as its
+vendor documents it, with the page and the day it was read, or says "not
+verified".
+
+| Way | What it is | What it holds |
+|---|---|---|
+| `rsandbox mcp` | A server on the harness's standard streams, by the Model Context Protocol, with the tools `run`, `plan` and `doctor` | The cell, where the harness's own shell tool is denied: the server's command line is then the policy, and nothing a model writes can widen it |
+| `rsandbox hook claude-code`, `rsandbox hook codex` | The request a harness makes before a shell call, answered with the same call in a cell | Convenience, and no boundary: both vendors say so of their hooks |
+| `rsandbox run` | The command line | The cell, wherever the tool is the caller's own code |
+
+Three properties follow from how the server is made
+([architecture](architecture.md), section 17):
+
+* **Authority cannot grow, by protocol.** The server's cell is read once,
+  before the first message, from its own command line, which the harness's
+  configuration holds. A tool call names a command, a directory of the cell
+  and a limit no longer than the server's own; anything else is refused
+  before any cell exists.
+* **The question goes to the harness, or the call is refused.** A profile's
+  rule that needs a person is put where the harness can ask one — Claude
+  Code, shown the command as it would run — and refuses the call where it
+  cannot, as the launcher does. No path lets a cell that needs a person run
+  without one.
+* **Nothing outlives the caller.** Every cell is a child of the server and
+  is tied to it: a harness that ends takes its cells with it. The record is
+  the server's own where its command line names one (`--record`), and holds
+  a line for every cell it ran, without what was given to it.
+
+No library speaks the protocol, and none is bound into a process: a cell is
+built between `fork` and `exec`, which is sound only in a process with one
+thread, so the server starts every cell as a child process. No agent
+harness was run against it here; what each does with an answer is as its
+pages say.
+
+## 10. What is built first
 
 [roadmap.md](roadmap.md) has the order. In one paragraph: the record, the
 posture and the profiles are built, because they make a cell legible to the
-tools that already exist; every agent platform is next, so that a harness has
-one way to call a cell; then the host's tools, tested in cells; then the
+tools that already exist; so is a way for every harness to call a cell, the
+server and the two hooks; next the host's tools, tested in cells; then the
 network by address and by name, on top of the network by port that is built,
-because a port is a coarse grant and no connection is recorded yet; then undo
-and the delegation check; then the agents, which are clients of all the
-former.
+because a port is a coarse grant and no connection is recorded yet; then
+undo and the delegation check; then the agents, which are clients of all
+the former.
 
-## 10. Sources
+## 11. Sources
 
 All opened on 2026-12-16; `journald.conf(5)` and the kernel's source at the
-tag `v6.18` on 2026-12-17.
+tag `v6.18` on 2026-12-17. The page of each agent harness, and the day it
+was read, are named in [integrations.md](integrations.md).
 
 * The author's tools: [agent-governance](https://github.com/rsh1k/agent-governance),
   [revoco](https://github.com/rsh1k/revoco), [veritrail](https://github.com/rsh1k/veritrail),

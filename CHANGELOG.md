@@ -90,6 +90,43 @@ may carry rules on a cell's posture: one that needs a person refuses the cell
 with exit code `3` unless `--approve` says a person approved it, and one that
 denies refuses it whatever anyone says.
 
+**A server for every agent harness.** `rsandbox mcp` speaks the Model
+Context Protocol on the standard streams, for any harness with a client of
+it: Claude Code, Codex CLI, the OpenAI Agents SDK, Gemini CLI, Google ADK,
+Qwen-Agent and the rest. Three tools: `run`, `plan` and `doctor`. The
+server's cell is its own command line; a tool call names a command and can
+make a limit smaller, and nothing more. Every cell is `rsandbox run`,
+started as a child of the server and tied to it, so that it ends however the
+server ends. Two revisions of the protocol are spoken: the newest, without a
+handshake, and the earlier ones from `initialize`. A call through the server
+costs about 0.5 ms more than the launcher started by hand. No dependency
+was added for any of it.
+
+**Hooks for Claude Code and Codex.** `rsandbox hook claude-code` and
+`rsandbox hook codex` answer the request a harness makes before a shell call
+with the same call in a cell. They are a convenience and no boundary, as
+both vendors say of their hooks: where a command must never run outside a
+cell, the harness's own shell tool is denied and the server is the way. A
+profile's rule that needs a person asks the person where the harness can be
+asked, and refuses the call where it cannot. No harness was run here;
+[docs/integrations.md](docs/integrations.md) says, for each, what was read
+and when.
+
+**Fixed.** When a cell failed after the launcher had forked — a directory
+of the cell that is not there, a program that cannot be run — the line about
+the cell said `exit` with code `125` or `127`, as if the command had run.
+The sentence comes back to the launcher on a pipe of the cell's own now, and
+the line says `failed`, with it.
+
+**One more credential is named.** `rsandbox plan` names `.claude.json` in a
+home directory it is granted: the account details of the Claude Code
+harness, and the servers it is told of.
+
+**The suite grows.** 177 tests, from 138: fifteen drive the server over
+pipes, in both revisions of the protocol, and ten feed each hook a request
+shaped as its harness sends one. Two more are fuzzed, the reader of the
+server and the hook: six targets, from four.
+
 **One more dependency.** `sha2`, for the digests of the chain: four direct
 dependencies, from three.
 

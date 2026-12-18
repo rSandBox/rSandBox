@@ -98,9 +98,10 @@ read under `cfg(debug_assertions)` and nowhere else. A release binary must have
 no way to open a lock.
 
 **`unsafe` lives in one crate.** `rsandbox-sys` is the only place a raw Linux
-call is made: one call per function, a `// SAFETY:` line on every block. Every
-other file carries `#![forbid(unsafe_code)]`; CI refuses an `unwrap` or an
-`expect`.
+call is made: one call per function, with the three exceptions that
+[docs/rust.md](docs/rust.md) names, and a `// SAFETY:` line on every block.
+Every other file carries `#![forbid(unsafe_code)]`; CI refuses an `unwrap` or
+an `expect`.
 
 **It fails closed, and says why.** A cell that cannot be built is not built,
 and the error is one sentence a person or a model can act on. No silent
@@ -133,6 +134,52 @@ same grants the cell is built from, and look at no link. A new kind of grant,
 or a new way for a cell to leave something behind, has to be read there too;
 otherwise `plan` says less than the cell can do, and a rule lets through what
 it should have asked a person about.
+
+**The server's cell is its command line.** `rsandbox mcp` reads its grants
+once, before the first message, and starts every cell from them:
+`rsandbox run <the server's grants> [--time t] [--cwd d] --result 3 --
+<the command>`. A tool call names `command`, `time` and `cwd`, and nothing
+else (`run_args`); `time` can only be made smaller. Anything else that a
+call can change is a widening of the cell: it does not go in, and a test
+says so (`nothing_a_call_names_widens_the_cell`).
+
+**No cell is built where there is more than one thread.** A cell is built
+between `fork` and `exec`, which is sound only in a process with one thread.
+The server has threads, so it builds nothing itself: it starts each cell as
+a child process, tied to the thread that started it
+(`sys::ends_with_this_thread`) and given the pipe its line comes on
+(`sys::give_descriptor`). Both run code between the fork and the `exec`,
+where no lock may be taken and nothing may be allocated; anything new there
+makes its calls and touches nothing else.
+
+**The server says no value.** Its instructions and its tool descriptions
+name each grant, and each variable of the environment, by key. Anything new
+that describes the cell to a client comes after that rule, and a test reads
+what it says (`the_tools_and_the_instructions_say_the_cell_and_no_more`).
+
+**Each revision of the protocol gets its own shape, and no other.** A
+request that carries the newest revision's version in `params._meta` is
+answered with `resultType` and the rest that revision adds; any other
+request is answered as the earlier revisions are, where `server/discover`
+is no method and none of those fields stand. A change to either is a change
+to a test (`two_protocols_are_served` in `mcp.rs`), and the `mcp` fuzz target
+checks the shape of every answer against the revision of its request.
+
+**A hook is no boundary, and fails closed.** For a call of the shell tool,
+`rsandbox hook` has three ways out: the same call in a cell, a question to a
+person where the harness can be asked, or a sentence that ends the call
+(exit 2). Whatever keeps it from answering is the third. Never add a path
+that exits 0 without an answer for such a call, and never one that lets a
+cell its profile needs a person for run where nobody can be asked. A harness
+that does not run the hook runs the command bare, which is why the server is
+the boundary and the hook is not; say so wherever the hook is documented.
+
+**A failure after the fork is news.** The launcher cannot see why a cell
+failed in the stage, in `init` or at the exec of the command. The sentence
+goes back over the pipe the launcher made (`fail(news, code, message)`), and
+the line of `--result` says `failed` with it. A new failure point after the
+fork calls `fail`: an `eprintln!` and an exit code alone report a command
+that never ran as one that did.
 
 **The table of system calls is generated.** Do not edit
 `crates/rsandbox-sys/src/linux/syscalls.rs` by hand; the header of
@@ -175,14 +222,32 @@ another system, or a graphical interface, is not a change to rSandBox.
   the Rust toolchain publishes for desktops and servers; run
   `cargo check --locked --all-targets --target <target>` yourself for any
   you suspect.
+* **The server and the hooks** are tested from `tests/mcp.rs` and
+  `tests/hook.rs`: a `Client` that drives the server over pipes, in either
+  revision of the protocol, and `hooked()`, which feeds a hook one request
+  and reads its exit, its output and its error. A change to what the server
+  answers is a change to a test there. A change to the protocol, or to what
+  a harness sends, is read in the specification or on the vendor's page
+  first, and the page and the day go into
+  [docs/integrations.md](docs/integrations.md).
 * **If your change could cost time**, measure it. A cell starts in about
   three milliseconds and the documents say so with numbers; a change that
   makes that slower needs a reason, and a new number.
-* **If your change reads what a caller gives**, the options or the text of a
-  file, fuzz it: a target in `fuzz/fuzz_targets/` that feeds it bytes and
+* **If your change reads what a caller gives** — the options, a message of
+  a client of the server, a request of a harness, or the text of a file —
+  fuzz it: a target in `fuzz/fuzz_targets/` that feeds it bytes and
   asserts what must hold of the result. A new module of the program is added
   to `fuzz/src/lib.rs` in the same commit; a test fails there if it is not.
-  The seeds of a target go in `fuzz/corpus/<target>/`.
+  The seeds of a target go in `fuzz/corpus/<target>/`, and a new target is
+  run over its seeds before it is let loose:
+
+  ```console
+  $ cd fuzz && cargo +nightly fuzz run NAME /var/tmp/corpus/NAME corpus/NAME -- -runs=0
+  ```
+
+  An oracle is code too, and the fuzzer checks it: the first run of the
+  server's target found its oracle reading the revision off the answer's
+  text, which never holds it. Whatever a run finds is kept as a seed.
 * **If your change adds an `unsafe` block**, `tools/unsafe-count.py` fails
   until the number in [docs/rust.md](docs/rust.md) moves with it. That is on
   purpose: the number is where the boundary is, and the reason belongs next
@@ -205,6 +270,10 @@ valuable things right now:
   is a security issue and belongs in [SECURITY.md](SECURITY.md). The network
   is held against what was measured on two kernels; another kernel may let
   something else past Landlock, as Fast Open does on 6.18.
+* **A report from an agent harness** that ran against `rsandbox mcp` or a
+  hook: Claude Code, Codex, Gemini CLI, or any other with a client of the
+  Model Context Protocol. None was run here, and [docs/integrations.md](docs/integrations.md)
+  says, for each, what its page promises and what was not tried.
 * **Packaging**, and an AppArmor profile for the systems that want one before
   they let a program create a user namespace.
 

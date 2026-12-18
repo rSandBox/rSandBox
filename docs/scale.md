@@ -164,8 +164,11 @@ else, the cgroup limit still in view, and a cell that runs.
 **Not measured here: a harness with its own sandbox switched off.** No agent
 harness is installed on this machine (Codex, Claude Code and Gemini CLI were
 looked for). What the vendors say of their own hooks and sandboxes is in
-[the roadmap](roadmap.md); a cell in place of a harness's sandbox is the
-plan's fourth step, and is to be measured there, with the harness.
+[the roadmap](roadmap.md) and in [integrations.md](integrations.md); what a
+call through `rsandbox mcp` costs is in
+[architecture](architecture.md#9-what-was-measured); a cell in place of a
+harness's sandbox is the plan's fourth step, and is to be measured there,
+with the harness.
 
 ## 6. What was not measured
 
@@ -176,3 +179,5 @@ plan's fourth step, and is to be measured there, with the harness.
 * The memory of cells that do work.
 * Cells started by many threads at once: one thread asked here.
 * The namespace quota reached for real.
+* Many cells asked through the server at once: its cost was measured one
+  call at a time.

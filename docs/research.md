@@ -98,8 +98,14 @@ What these ask for, and what rSandBox has or plans:
 7. Snapshot and rollback: what a cell could change is read from its grants
    (`rsandbox plan`, built); undo from a copy is designed (roadmap, phase 1).
 8. Identity below the agent's own process: the cell is the leaf of the delegation; the check is designed (roadmap, phase 3).
-9. A small memory-safe trusted base: one crate of raw calls, about 2,830
+9. A small memory-safe trusted base: one crate of raw calls, about 2,900
    hand-written lines, every `unsafe` justified in place.
+10. One way in for every harness, whatever the model: a server of the Model
+    Context Protocol on the standard streams, and a hook where a harness has
+    one (`rsandbox mcp`, `rsandbox hook`; built,
+    [integrations](integrations.md)). The page of each vendor was opened and
+    read on 2026-12-17 and 2026-12-18, and what it says of its own hooks is
+    that they are no enforcement boundary; none of the harnesses was run.
 
 ## 5. Other systems
 

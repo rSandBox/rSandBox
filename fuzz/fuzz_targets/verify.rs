@@ -23,7 +23,10 @@ fuzz_target!(|data: &[u8]| {
     // As many lines as the text holds, each naming a cell.
     let end = text.len().saturating_sub(usize::from(text.ends_with('\n')));
     let body = &text[..end];
-    assert_eq!(found.lines, body.split('\n').count() - usize::from(body.is_empty()));
+    assert_eq!(
+        found.lines,
+        body.split('\n').count() - usize::from(body.is_empty())
+    );
     assert_eq!(found.first_cell.is_some(), found.lines > 0, "{found:?}");
     assert_eq!(found.last_cell.is_some(), found.lines > 0, "{found:?}");
     if let Some(last) = found.last.as_deref() {

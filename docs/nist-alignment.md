@@ -3,8 +3,8 @@
 The owner's direction: "follow NIST guidelines for everything". This document
 maps each thing rSandBox does, or plans, to the NIST source that asks for it,
 and says which is which. rSandBox is for Linux; nothing here depends on any
-other system. Evidence gathered on 2026-12-16 and 2026-12-17; each provision
-quoted was read in the publication named.
+other system. Evidence gathered on 2026-12-16, 2026-12-17 and 2026-12-18; each
+provision quoted was read in the publication named.
 
 ## 1. How to read this
 
@@ -44,14 +44,15 @@ Status "built" means implemented and covered by the test-suite
 | A cell is the session's least privilege, given per run | [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf), tenet 3: access per session "with the least privileges needed"; tenet 4: dynamic policy, with "artifacts to authenticate automated tasks" | | built: grants per cell; the artifacts are designed (section 4) |
 | Agent-run code is confined | [SP 800-190](https://csrc.nist.gov/pubs/sp/800/190/final): seccomp profiles "constrain the system-level capabilities containers are allocated at runtime" | | built: the call filter, on top of two locks |
 | A cell can be stopped, and fails safe | AI 100-1 **MEASURE 2.6**: evaluated so that "it can fail safely"; **MANAGE 2.4**: mechanisms "to supersede, disengage, or deactivate AI systems that demonstrate performance or outcomes inconsistent with intended use"; AI 600-1 **GV-1.7-001**: "Protocols are put in place to ensure GAI systems are able to be deactivated when necessary." | | built: a stop request, a grace period, an end with the launcher |
-| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated | | built: 138 tests, each lock taken off in turn, every step broken in turn, 1,024 cells at once; continuous integration on a second kernel |
+| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated | | built: 177 tests on kernel 6.18, each lock taken off in turn, every step broken in turn, 1,024 cells at once; continuous integration runs them on a second kernel, 7.0, with the next push, where the 91 tests of 0.1.1 have run |
 | The threats are named | AI 600-1 **MS-2.7-001** lists "autonomous agents" among the threats to assess; **MEASURE 2.7**: security and resilience are evaluated and documented | | this document; [research](research.md) |
 | A cell ends, and is known to have ended | AI RMF **MANAGE 2.4**, as above | | built: `--time`, and one line about each cell with `--result` |
 | A record is kept of each cell, and says whether it is whole | **AU-2** EVENT LOGGING; **AU-3** CONTENT OF AUDIT RECORDS; **AU-12** AUDIT RECORD GENERATION; **AU-9** PROTECTION OF AUDIT INFORMATION | | built: `--record`, one line per cell, each chained to the one before it by its SHA-256; `rsandbox verify`; `--expect-last` as a witness for the newest lines ([architecture](architecture.md#15-the-record-of-a-cell)). Not built: a signature, which **AU-10** needs |
 | What was given to a cell is not left where others read it | **MEASURE 2.10**: privacy risk is examined and documented | | built: the record holds keyed digests in place of arguments and values (FIPS 198-1); the launcher writes over its own command line once it has read it, so the process table and journald do not keep it |
-| What a cell could change is read before it runs, and a person owns what leaves residue | AI 600-1 **MS-4.2-004**: "Monitor and document instances where human operators or other systems override the GAI's decisions"; **MANAGE 1.3** | | built: `rsandbox plan` says the posture from the grants; a profile's rules ask for a person, or deny; `--approve`, and the record says it was given |
+| What a cell could change is read before it runs, and a person owns what leaves residue | AI 600-1 **MS-4.2-004**: "Monitor and document instances where human operators or other systems override the GAI's decisions"; **MANAGE 1.3** | | built: `rsandbox plan` says the posture from the grants; a profile's rules ask for a person, or deny; `--approve`, and the record says it was given. A hook puts the question to the person where its harness can be asked, and refuses the call where it cannot ([integrations](integrations.md)) |
+| A harness calls a cell through a server whose cell is fixed before the first message | **AC-6** LEAST PRIVILEGE, "only the accesses 'necessary to accomplish assigned tasks'"; [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf), tenet 3: access per session "with the least privileges needed" | | built: `rsandbox mcp`; a tool call names a command and can make a limit smaller, and anything else is refused before any cell exists; every cell ends with the server that started it ([architecture](architecture.md#17-agent-harnesses-a-server-and-two-hooks)) |
 | What a machine can hold is known before it is asked | **SC-5(2)** CAPACITY, BANDWIDTH, AND REDUNDANCY (SP 800-53 Rev. 5, p. 296): "Managing capacity includes establishing selected capacities, quotas, partitioning, or load balancing" | | built: `rsandbox doctor` says which limit binds and how many cells it lets exist; a cell refused by a limit says which one; `--pids` and `--time` are the quotas on one cell |
-| The readers of the program are fuzzed | **SA-11(8)** DYNAMIC CODE ANALYSIS (Rev. 5, p. 279): "A type of dynamic analysis, known as fuzz testing, induces program failures by deliberately introducing malformed or random data into software programs." | | built: the option reader, the ceilings of `doctor`, the reader of a record and the profiles with their rules, on every pull request and every night, [rust.md](rust.md) section 7 |
+| The readers of the program are fuzzed | **SA-11(8)** DYNAMIC CODE ANALYSIS (Rev. 5, p. 279): "A type of dynamic analysis, known as fuzz testing, induces program failures by deliberately introducing malformed or random data into software programs." | | built: the option reader, the ceilings of `doctor`, the reader of a record, the profiles with their rules, the reader of the server's messages and the hook, on every pull request and every night, [rust.md](rust.md) section 7 |
 
 ## 3. The Secure Software Development Framework, practice by practice
 
@@ -91,10 +92,10 @@ done" is not dressed up.
 | **PW.1.2** "Track and maintain the software's security requirements, risks, and design decisions." | [architecture](architecture.md) for the decisions, [roadmap](roadmap.md) for what is not done and what went wrong, [research](research.md) for what was looked at | built |
 | **PW.2.1** "Have 1) a qualified person (or people) who are independent of the software development process 2) review the software design to confirm that it satisfies all of the security requirements and risk information" | The author is one person, working with a language model. No one independent has reviewed the design | **not done** |
 | **PW.4.4** "Verify that acquired commercial, open-source, and all other third-party software components comply with the requirements" | Four direct dependencies; `cargo-deny` checks licences and sources by hand before a release | partly: not in continuous integration, and no check against a database of known vulnerabilities |
-| **PW.5.1** "Follow all secure coding practices that are appropriate to the development languages and environment" | `#![forbid(unsafe_code)]` everywhere but one crate; each of its 101 blocks carries its reason; "Validate all inputs": the option reader, the reader of a record and the profiles are fuzzed; "Detect errors and handle them gracefully": every failure is a sentence and an exit code, with no `unwrap` in the launcher | built |
+| **PW.5.1** "Follow all secure coding practices that are appropriate to the development languages and environment" | `#![forbid(unsafe_code)]` everywhere but one crate; each of its 107 blocks carries its reason; "Validate all inputs": the option reader, the reader of a record, the profiles, the server's reader and the hook are fuzzed; "Detect errors and handle them gracefully": every failure is a sentence and an exit code, with no `unwrap` in the launcher | built |
 | **PW.6.2** "Determine which compiler, interpreter, and build tool features should be used and how the configuration should be implemented and use the approved configurations." | The configuration is the toolchain's default and is written down, with what it gives, read from the binary ([rust.md](rust.md), section 6): a position-independent executable, a stack that is not executable, read-only after relocation | partly: a stack protector, `_FORTIFY_SOURCE` and the marking of CET are not asked for |
 | **PW.7.2** "Perform the code review and/or code analysis based on the organization's secure coding standards" | `clippy` at `-D warnings`; the compile check over 35 targets; the count of `unsafe` blocks held by a tool | partly: one static analyzer, and review by one person |
-| **PW.8.2** "Scope the testing, design the tests, perform the testing, and document the results, including recording and tracing all discovered issues"; its example 5, "Use fuzz testing tools to find issues with input handling" | 138 tests on two kernels; each lock taken off in turn; every step of a cell stopped at in turn; the launcher killed at every step in turn; 1,024 cells at once; a record tried every way it could be changed; four readers fuzzed every night; the results in [architecture](architecture.md#9-what-was-measured) and [scale.md](scale.md) | built; issues are traced in the git history, not in a tracker |
+| **PW.8.2** "Scope the testing, design the tests, perform the testing, and document the results, including recording and tracing all discovered issues"; its example 5, "Use fuzz testing tools to find issues with input handling" | 177 tests, 91 of them on two kernels and the rest on one (6.18) until the next push; each lock taken off in turn; every step of a cell stopped at in turn; the launcher killed at every step in turn; 1,024 cells at once; a record tried every way it could be changed; the server driven over pipes and each hook fed a request; six readers fuzzed every night; the results in [architecture](architecture.md#9-what-was-measured) and [scale.md](scale.md) | built; issues are traced in the git history, not in a tracker |
 | **PW.9.1** "Define a secure baseline by determining how to configure each setting that has an effect on security or a security-related setting so that the default settings are secure and do not weaken the security functions provided by the platform, network infrastructure, or services." | The product's own defaults: an empty root, no network, nothing inherited, nothing writable unless granted; a cell that cannot be held safely is refused with a sentence | built |
 
 **Respond to vulnerabilities (RV)**
@@ -104,7 +105,7 @@ done" is not dressed up.
 | **RV.1.1** "Gather information from software acquirers, users, and public sources on potential vulnerabilities" | Private reporting in [SECURITY.md](../SECURITY.md), with an acknowledgement in 72 hours and an assessment in seven days | partly: nothing watches a vulnerability database for the dependencies |
 | **RV.1.3** "Have a policy that addresses vulnerability disclosure and remediation" | [SECURITY.md](../SECURITY.md): what is in scope, what to send, what happens next; a fix goes to `main` and into the next release | built |
 | **RV.2.2** "Plan and implement risk responses for vulnerabilities" | As above: times, credit, no bounty, supported versions | written; no report has been received, so it has not been run |
-| **RV.3.1** "Analyze identified vulnerabilities to determine their root causes" | No vulnerability has been reported. Two defects the author's own testing found on 2026-12-17 were traced to their cause and written down ([roadmap](roadmap.md), [changelog](../CHANGELOG.md)) | not yet exercised by a report |
+| **RV.3.1** "Analyze identified vulnerabilities to determine their root causes" | No vulnerability has been reported. Three defects the author's own testing found were traced to their cause and written down: two on 2026-12-17 ([roadmap](roadmap.md), [changelog](../CHANGELOG.md)), and one on 2026-12-18, a line about a cell that said a command had run when the cell had failed after the launcher forked ([changelog](../CHANGELOG.md)) | not yet exercised by a report |
 
 What this table says most plainly: the engineering practices are largely
 built, and the two that are not are the ones one person cannot do alone —
@@ -164,12 +165,17 @@ The last column says what is built of each, and where.
 ## 7. Privacy
 
 The owner's direction: "extreme use privacy". rSandBox's rules: a cell record
-holds digests in place of content; the command's output is never held; what
-was given to a cell is not left in the process table or in the journal; nothing
-is sent anywhere; there is no telemetry. The NIST sources behind the first two
+holds digests in place of content; the command's output goes to whoever
+started the cell, and to the harness through the server, and is stored by
+rSandBox nowhere; what
+was given to a cell is not left in the process table or in the journal; what
+the server says of its cell to a model names the variables of its environment
+by their keys alone; nothing is sent anywhere; there is no telemetry. The
+NIST sources behind the first two
 are in section 4; the law behind them is GDPR Article 5(1)(c), data "adequate,
 relevant and limited to what is necessary", and 5(1)(e), kept "no longer than
-is necessary". The record is built ([architecture](architecture.md#15-the-record-of-a-cell));
+is necessary". The record is built ([architecture](architecture.md#15-the-record-of-a-cell)),
+and so is the server ([integrations](integrations.md));
 a detailed mapping to the privacy control families is still to do.
 
 ## 8. What rSandBox cites

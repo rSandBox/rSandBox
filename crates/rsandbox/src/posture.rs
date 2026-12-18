@@ -172,24 +172,31 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// Why the cell did not run, when its profile saw to that: one sentence,
-    /// as it is said to whoever started it. `None` when nothing refuses it.
-    pub fn refusal(&self, verdict: Verdict, reason: Option<&str>) -> Option<String> {
+    /// The cell as a rule names it, and the reason of the rule as a sentence
+    /// goes on.
+    fn said_of(&self, reason: Option<&str>) -> (String, String) {
         let could = format!(
             "a cell that could {} ({})",
             self.posture.could(),
             self.posture.name()
         );
-        // A reason that ends a sentence is left as it ends; one that does not
-        // is ended here, so that the sentence never ends twice. It is said as
-        // the profile gives it.
         let because = match reason {
             None => String::new(),
+            // A reason that ends a sentence is left as it ends; one that does
+            // not is ended here, so that the sentence never ends twice. It is
+            // said as the profile gives it.
             Some(reason) => {
                 let ended = reason.trim_end().ends_with(['.', '!', '?']);
                 format!(": {reason}{}", if ended { "" } else { "." })
             }
         };
+        (could, because)
+    }
+
+    /// Why the cell did not run, when its profile saw to that: one sentence,
+    /// as it is said to whoever started it. `None` when nothing refuses it.
+    pub fn refusal(&self, verdict: Verdict, reason: Option<&str>) -> Option<String> {
+        let (could, because) = self.said_of(reason);
         match verdict {
             Verdict::Allow => None,
             Verdict::Deny => Some(format!("nothing ran. Its profile denies {could}{because}")),
@@ -202,6 +209,13 @@ impl Reading {
                  once one has"
             )),
         }
+    }
+
+    /// Why a person is asked to approve the cell, in the words of a harness
+    /// that asks them: what would run, and what the rule says of it.
+    pub fn asking(&self, reason: Option<&str>) -> String {
+        let (could, because) = self.said_of(reason);
+        format!("The command would run in {could}{because}")
     }
 }
 
@@ -357,7 +371,7 @@ fn sockets_under(root: &Path) -> (Vec<String>, bool) {
 }
 
 /// What a home directory keeps that acts for its user, by the path under it.
-const IN_A_HOME: [(&str, &str); 17] = [
+const IN_A_HOME: [(&str, &str); 18] = [
     (".ssh", "the keys that open other machines"),
     (".gnupg", "the keys that sign and decrypt"),
     (".aws", "the keys of Amazon Web Services"),
@@ -384,6 +398,10 @@ const IN_A_HOME: [(&str, &str); 17] = [
     (
         ".claude",
         "what the Claude Code harness keeps, its login included",
+    ),
+    (
+        ".claude.json",
+        "the account details of the Claude Code harness, and the servers it is told of",
     ),
     (".codex", "what the Codex harness keeps, its login included"),
     (
@@ -563,11 +581,27 @@ fn closed_by_name(path: &Path, root: &Path) -> bool {
         .any(|known| Path::new(known) == relative)
 }
 
-/// What `rsandbox plan` answers about the cell a spec would build.
-pub(crate) fn answer(spec: &Spec, plan: &Plan) -> io::Result<Answer> {
+/// What the grants say of the cell, and what its profile's rules say of that.
+pub(crate) fn judged(spec: &Spec, plan: &Plan) -> io::Result<(Reading, Verdict, Option<String>)> {
     let reading = read(plan)?;
     let (verdict, reason) = judge(&reading, &spec.rules, spec.approve);
-    Ok(Answer {
+    Ok((reading, verdict, reason))
+}
+
+/// What `rsandbox plan` answers about the cell a spec would build.
+pub(crate) fn answer(spec: &Spec, plan: &Plan) -> io::Result<Answer> {
+    let (reading, verdict, reason) = judged(spec, plan)?;
+    Ok(from_reading(spec, reading, verdict, reason))
+}
+
+/// The answer, from what the grants said and what the rules said of it.
+pub(crate) fn from_reading(
+    spec: &Spec,
+    reading: Reading,
+    verdict: Verdict,
+    reason: Option<String>,
+) -> Answer {
+    Answer {
         posture: reading.posture,
         changes: reading.changes,
         residue: reading.residue,
@@ -577,7 +611,7 @@ pub(crate) fn answer(spec: &Spec, plan: &Plan) -> io::Result<Answer> {
         profile: spec.profile.clone(),
         verdict,
         reason,
-    })
+    }
 }
 
 /// `rsandbox plan`: say what the cell could do, and whether its profile

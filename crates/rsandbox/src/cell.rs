@@ -458,8 +458,11 @@ fn wait_for_go(at: Point, file: &Path, directory: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Read the options of `rsandbox run` and the command after `--`.
-pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
+/// Read the options of a cell, as `rsandbox run`, `rsandbox mcp` and
+/// `rsandbox hook` are given them: up to `--`, or to the end of the
+/// arguments. The second of the pair is where a command starts, when one is
+/// given.
+pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String> {
     let mut spec = Spec {
         grants: Vec::new(),
         tmpfs: Vec::new(),
@@ -482,20 +485,7 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
     while let Some(arg) = args.get(index) {
         index += 1;
         if arg == "--" {
-            if index == args.len() {
-                return Err("no command given after --".to_string());
-            }
-            if args[index].is_empty() {
-                return Err("the command is empty".to_string());
-            }
-            if spec.send_journal && spec.record.is_none() {
-                return Err(
-                    "--send-journal needs --record: the line is sent to journald as \
-                            it is written to the record, and carries that record's chain"
-                        .to_string(),
-                );
-            }
-            return Ok((spec, args[index..].to_vec()));
+            return Ok((spec, Some(index)));
         }
         let (option, attached) = split_option(arg)?;
         let value = |index: &mut usize| -> Result<OsString, String> {
@@ -613,7 +603,51 @@ pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
             _ => return Err(format!("unknown option '{}'", option.to_string_lossy())),
         }
     }
-    Err("no command given; put -- before it".to_string())
+    Ok((spec, None))
+}
+
+/// Read the options of `rsandbox run` and the command after `--`.
+pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
+    let (spec, at) = options(args)?;
+    let Some(at) = at else {
+        return Err("no command given; put -- before it".to_string());
+    };
+    let Some(program) = args.get(at) else {
+        return Err("no command given after --".to_string());
+    };
+    if program.is_empty() {
+        return Err("the command is empty".to_string());
+    }
+    journal_needs_a_record(&spec)?;
+    Ok((spec, args[at..].to_vec()))
+}
+
+/// Read the grants of a cell whose command is named by something else: the
+/// server of `rsandbox mcp`, where a tool call names it, and a hook, where the
+/// harness does. A command among them is a mistake, and not a small one: it
+/// would name what runs where only a tool call may.
+pub fn grants(args: &[OsString]) -> Result<Spec, String> {
+    let (spec, at) = options(args)?;
+    if at.is_some() {
+        return Err(
+            "a command was given after --: the grants say what a cell holds, and a tool \
+             call names what runs in it"
+                .to_string(),
+        );
+    }
+    journal_needs_a_record(&spec)?;
+    Ok(spec)
+}
+
+fn journal_needs_a_record(spec: &Spec) -> Result<(), String> {
+    if spec.send_journal && spec.record.is_none() {
+        return Err(
+            "--send-journal needs --record: the line is sent to journald as it is written \
+             to the record, and carries that record's chain"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// `--option=value` carries its value; a short option takes the next argument.
@@ -964,14 +998,15 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     sys::signal::unblock(&sys::SUPERVISOR_SIGNALS)?;
     let launcher = sys::process_id();
     // The cell's `init` says on this pipe, in one number of the kernel's
-    // clock, when the command starts.
-    let (clock_read, clock_write) = sys::pipe()?;
+    // clock, when the command starts; and whichever process of the chain
+    // cannot go on says there why, so that the line about the cell says it.
+    let (news_read, news_write) = sys::pipe()?;
     let stage = match sys::fork().map_err(said_fork)? {
-        sys::Fork::Child => stage(plan, command, launcher, clock_write),
+        sys::Fork::Child => stage(plan, command, launcher, news_write),
         sys::Fork::Parent(stage) => stage,
     };
     // Only the chain holds the other end from now on: the pipe ends with it.
-    drop(clock_write);
+    drop(news_write);
     if let Some(seconds) = plan.time_limit {
         sys::signal::alarm_after(seconds);
     }
@@ -1002,13 +1037,23 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     // Whatever alarm is still pending has nothing left to end here.
     sys::signal::alarm_after(0);
     let ended = now();
-    let command_at = read_clock(clock_read);
+    let news = read_news(news_read);
     sys::signal::restore(&caught);
-    let command_at = command_at?;
+    let (command_at, failure) = news?;
     line.timed(began, command_at, ended);
     if timed_out.get() {
         line.ended_in("time-limit", None, None);
         return Ok(End::TimedOut);
+    }
+    if let Some(why) = failure {
+        // Nothing ran, whatever number the chain ended with: the cell could
+        // not be built, or the command could not start, and that number is
+        // not a command's.
+        line.failed(&why, began, ended);
+        return Ok(match watched.end {
+            sys::Exit::Code(code) => End::Code(code as u8),
+            sys::Exit::Signal(signal) => End::BySignal(signal),
+        });
     }
     match watched.end {
         sys::Exit::Signal(signal) => {
@@ -1042,23 +1087,25 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     }
 }
 
-/// The moment the command started, as the cell's `init` wrote it. `None`
-/// when nothing came: the command never started, or the clock was not read.
-fn read_clock(clock: OwnedFd) -> io::Result<Option<u64>> {
-    let mut clock = std::fs::File::from(clock);
-    let mut bytes = [0u8; 8];
-    let mut held = 0;
-    loop {
-        let read = clock.read(&mut bytes[held..])?;
-        if read == 0 {
-            return Ok(None);
-        }
-        held += read;
-        if held == bytes.len() {
-            return Ok(Some(u64::from_le_bytes(bytes)));
-        }
-    }
+/// What the chain said on the launcher's pipe: the moment the command
+/// started, in the kernel's clock, where it did; and why it could not, where
+/// a process of the chain gave up. `None` for the moment when nothing came:
+/// the command never started.
+fn read_news(news: OwnedFd) -> io::Result<(Option<u64>, Option<String>)> {
+    let mut news = std::fs::File::from(news);
+    let mut said = Vec::new();
+    news.read_to_end(&mut said)?;
+    let started =
+        (said.len() >= 8).then(|| u64::from_le_bytes(said[..8].try_into().unwrap_or([0; 8])));
+    let failure = (said.len() > 8 && said[8] == FAILED)
+        .then(|| String::from_utf8_lossy(&said[9..]).into_owned());
+    Ok((started, failure))
 }
+
+/// The mark of a failure on the launcher's pipe, before the sentence of it.
+const FAILED: u8 = b'F';
+/// The most of a sentence that is carried: a line stays a line.
+const SAID_AT_MOST: usize = 4096;
 
 /// What became of a wait.
 #[derive(Debug)]
@@ -1138,16 +1185,25 @@ fn said_fork(error: io::Error) -> io::Error {
 }
 
 /// Forked from the launcher: build the root, then look after the cell's `init`.
-/// `clock` is the launcher's other end of the pipe the `init` writes the
-/// command's start on.
-fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, clock: OwnedFd) -> ! {
+/// `news` is the launcher's end of the pipe the `init` writes the command's
+/// start on, and a process of the chain why it gave up.
+fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, news: OwnedFd) -> ! {
+    let mut news = std::fs::File::from(news);
     // First thing: on the launcher's pipe, this process would drain the bytes
     // that wake the launcher, and the launcher those that wake this process.
     if let Err(error) = sys::signal::renew() {
-        fail(BUILD_FAILED, &format!("cannot start the cell: {error}"));
+        fail(
+            &mut news,
+            BUILD_FAILED,
+            &format!("cannot start the cell: {error}"),
+        );
     }
     if let Err(error) = build(plan, launcher) {
-        fail(BUILD_FAILED, &format!("cannot build the cell: {error}"));
+        fail(
+            &mut news,
+            BUILD_FAILED,
+            &format!("cannot build the cell: {error}"),
+        );
     }
     // Attached, and of no use to any process from here on.
     plan.release();
@@ -1155,12 +1211,24 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, clock: O
         .and_then(|(alive_read, alive_write)| Ok((sys::pipe()?, alive_read, alive_write)));
     let ((report_read, report_write), alive_read, alive_write) = match pipes {
         Ok(pipes) => pipes,
-        Err(error) => fail(BUILD_FAILED, &format!("cannot start the cell: {error}")),
+        Err(error) => fail(
+            &mut news,
+            BUILD_FAILED,
+            &format!("cannot start the cell: {error}"),
+        ),
     };
     let init = match sys::fork() {
-        Ok(sys::Fork::Child) => init(plan, command, alive_read, alive_write, report_write, clock),
+        Ok(sys::Fork::Child) => init(
+            plan,
+            command,
+            alive_read,
+            alive_write,
+            report_write,
+            &mut news,
+        ),
         Ok(sys::Fork::Parent(init)) => init,
         Err(error) => fail(
+            &mut news,
             BUILD_FAILED,
             &format!("cannot start the cell: {}", said_fork(error)),
         ),
@@ -1181,7 +1249,11 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, clock: O
         || false,
     ) {
         Ok(watched) => watched.end,
-        Err(error) => fail(BUILD_FAILED, &format!("cannot wait for the cell: {error}")),
+        Err(error) => fail(
+            &mut news,
+            BUILD_FAILED,
+            &format!("cannot wait for the cell: {error}"),
+        ),
     };
     drop(alive_write);
     let mut last = [0u8; 1];
@@ -1212,27 +1284,37 @@ fn init(
     alive: OwnedFd,
     alive_write: OwnedFd,
     report: OwnedFd,
-    clock: OwnedFd,
+    news: &mut std::fs::File,
 ) -> ! {
     if let Err(error) = sys::signal::renew() {
-        fail(BUILD_FAILED, &format!("cannot start the cell: {error}"));
+        fail(
+            news,
+            BUILD_FAILED,
+            &format!("cannot start the cell: {error}"),
+        );
     }
     // From now on only the stage process holds the write end, so the pipe
     // ends exactly when that process does.
     drop(alive_write);
     if let Err(error) = prepare(plan, &alive) {
-        fail(BUILD_FAILED, &format!("cannot start the cell: {error}"));
+        fail(
+            news,
+            BUILD_FAILED,
+            &format!("cannot start the cell: {error}"),
+        );
     }
     drop(alive);
     // The command starts now, as the launcher measures the building by it.
-    // Said before the fork, and the descriptor closed with it: the command
-    // inherits nothing of it.
+    // Said before the fork. The pipe closes itself when the command is run:
+    // the command inherits nothing of it, while the process about to run it
+    // can still say why it could not.
     let started = now();
-    let _ = std::fs::File::from(clock).write_all(&started.to_le_bytes());
+    let _ = news.write_all(&started.to_le_bytes());
     let payload = match sys::fork() {
-        Ok(sys::Fork::Child) => payload(plan, command),
+        Ok(sys::Fork::Child) => payload(plan, command, news),
         Ok(sys::Fork::Parent(payload)) => payload,
         Err(error) => fail(
+            news,
             BUILD_FAILED,
             &format!("cannot start the command: {}", said_fork(error)),
         ),
@@ -1269,6 +1351,7 @@ fn init(
     ) {
         Ok(watched) => watched.end,
         Err(error) => fail(
+            news,
             BUILD_FAILED,
             &format!("cannot wait for the command: {error}"),
         ),
@@ -1536,12 +1619,13 @@ fn landlock(plan: &Plan) -> io::Result<()> {
 }
 
 /// Forked from `init`: become the command. Never returns.
-fn payload(plan: &Plan, command: &[OsString]) -> ! {
+fn payload(plan: &Plan, command: &[OsString], news: &mut std::fs::File) -> ! {
     let (program, arguments) = (&command[0], &command[1..]);
     let directory =
         test_point(Point::CommandDirectory).and_then(|()| std::env::set_current_dir(&plan.cwd));
     if let Err(error) = directory {
         fail(
+            news,
             BUILD_FAILED,
             &format!(
                 "--cwd '{}' is not a directory inside the cell: {error}",
@@ -1554,7 +1638,7 @@ fn payload(plan: &Plan, command: &[OsString]) -> ! {
         .and_then(|()| test_point(Point::CloseInherited))
         // Close everything but the standard streams: nothing of the launcher's
         // crosses into the cell.
-        .and_then(|()| close_inherited())
+        .and_then(|()| close_inherited(news))
         // What a shell hands a program: every signal let through, and a pipe
         // that is broken ending the write instead of the program.
         // An ordinary program again, not one hidden from its own kind: a crash
@@ -1566,16 +1650,17 @@ fn payload(plan: &Plan, command: &[OsString]) -> ! {
         .and_then(|()| sys::signal::set_default(sys::SIGPIPE));
     if let Err(error) = ready {
         fail(
+            news,
             BUILD_FAILED,
             &format!("cannot prepare the command: {error}"),
         );
     }
     if let Err(error) = test_point(Point::Find) {
-        fail(BUILD_FAILED, &error.to_string());
+        fail(news, BUILD_FAILED, &error.to_string());
     }
     let program = match find(program, &plan.env) {
         Ok(program) => program,
-        Err(error) => fail(NOT_FOUND, &error.to_string()),
+        Err(error) => fail(news, NOT_FOUND, &error.to_string()),
     };
     // On success this process is gone; on failure the error says why.
     let error = std::process::Command::new(&program)
@@ -1596,6 +1681,7 @@ fn payload(plan: &Plan, command: &[OsString]) -> ! {
         "The command must be inside one of the granted paths"
     };
     fail(
+        news,
         NOT_FOUND,
         &format!("cannot run '{}': {error}. {help}", program.display()),
     )
@@ -1622,13 +1708,17 @@ fn limit_processes(plan: &Plan) -> io::Result<()> {
 }
 
 /// Close everything but the standard streams: nothing of the launcher's
-/// crosses into the cell.
-fn close_inherited() -> io::Result<()> {
+/// crosses into the cell. The pipe to the launcher stays open until the
+/// command is run, and closes itself then: the command inherits nothing of
+/// it, while the process about to run the command can still say why it
+/// could not.
+fn close_inherited(kept: &std::fs::File) -> io::Result<()> {
+    let kept = kept.as_raw_fd();
     let mut inherited = Vec::new();
     for entry in std::fs::read_dir("/proc/self/fd")? {
         let entry = entry?;
         if let Ok(number) = entry.file_name().to_string_lossy().parse::<i32>() {
-            if number > 2 {
+            if number > 2 && number != kept {
                 inherited.push(number);
             }
         }
@@ -1674,7 +1764,14 @@ fn executable(path: &Path) -> bool {
         .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
 }
 
-fn fail(code: i32, message: &str) -> ! {
+/// Give up, from a process of the chain: say why on the launcher's pipe, for
+/// the line about the cell; say it on the error output, for whoever reads
+/// that; and end with `code`. Never returns.
+fn fail(news: &mut std::fs::File, code: i32, message: &str) -> ! {
+    let mut said = vec![FAILED];
+    let most = message.len().min(SAID_AT_MOST);
+    said.extend_from_slice(&message.as_bytes()[..most]);
+    let _ = news.write_all(&said);
     eprintln!("rsandbox: {message}");
     sys::exit_now(code)
 }

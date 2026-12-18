@@ -64,7 +64,10 @@ fuzz_target!(|data: &[u8]| {
     // A record and its key are files of the host, named as the caller wrote
     // them: absolute or from where the launcher stands, but never nothing.
     for file in spec.record.iter().chain(spec.record_key.iter()) {
-        assert!(!file.as_os_str().is_empty(), "a record with no name: {file:?}");
+        assert!(
+            !file.as_os_str().is_empty(),
+            "a record with no name: {file:?}"
+        );
     }
     if let Some(network) = &spec.network {
         assert!(

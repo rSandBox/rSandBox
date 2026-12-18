@@ -3,13 +3,14 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-Status on 17 December 2026: phase 0 is done, and so is the first part of
+Status on 18 December 2026: phase 0 is done, and so is the first part of
 phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0,
 and released as version 0.1.0. In the source, tested here on 6.18 and not
 released: step 1 below, the wall-clock limit of phase 5, the capacity of a
 machine in `rsandbox doctor` ([scale.md](scale.md)), and the hardening of the
-suite that section "By port" below tells of; and step 2, phase 1 whole but
-undo and the signature of a record. Each phase says what would show that it
+suite that section "By port" below tells of; step 2, phase 1 whole but undo
+and the signature of a record; and step 3, every agent platform
+([integrations.md](integrations.md)). Each phase says what would show that it
 is finished.
 
 The plan from here, agreed with the owner on 17 December 2026, is one release
@@ -17,7 +18,7 @@ at the end of five steps, and nothing pushed before all five are done: (1)
 what the source held before phase 1; (2) phase 1, a cell that can be read;
 (3) every agent platform, through a stdio server of rSandBox's own and two
 hooks; (4) the host's tools, as tested recipes and profiles; (5) the network
-by name, through a gate in the launcher. Steps 1 and 2 are in the source.
+by name, through a gate in the launcher. Steps 1, 2 and 3 are in the source.
 
 ## Phase 0: the cell (done)
 
@@ -61,7 +62,7 @@ witness; and `plan` agrees with what the suite shows a cell can change. It
 is: each of the four is a test, and `plan` is checked against what the other
 tests show a cell can change and reach.
 
-## Every agent platform (step 3, to do)
+## Every agent platform (step 3, done in the source)
 
 rSandBox stays model-agnostic: the model never matters, only where the tool
 call executes does, and rSandBox can confine only a call that executes on a
@@ -70,11 +71,16 @@ Linux machine the caller controls. Three adapters, strongest first:
 * `rsandbox mcp`: a server on the standard streams, with the tools `run`,
   `plan` and `doctor`, for every harness that has an MCP client. It enforces
   where the harness's own shell tool is denied and this is the only way to
-  run a command.
+  run a command. **Built:** the cell is the server's own command line, read
+  once before the first message; a tool call names a command and can make a
+  limit smaller. Two revisions of the protocol are spoken, the newest
+  without a handshake.
 * `rsandbox hook claude-code` and `rsandbox hook codex`: they read the
   request a harness makes before a tool call, and answer with the same call
   wrapped in a cell. Convenience, and no boundary: both vendors say that a
-  hook which does not run leaves the command bare.
+  hook which does not run leaves the command bare. **Built:** a profile's
+  rule that needs a person is put to the person where the harness can be
+  asked, and refuses the call where it cannot.
 * The command line, wherever the tool is the caller's own code.
 
 Not planned: in-process bindings for a language. A cell is built between
@@ -85,7 +91,11 @@ as the MCP specification has it.
 Finished when: a test client drives the server over pipes; each hook is fed
 a request shaped as its harness sends one, and its answer is checked field by
 field; and one document of integrations has a row per platform, each naming
-the vendor page checked and the date, or saying "not verified".
+the vendor page checked and the date, or saying "not verified". It is:
+fifteen tests drive the server and ten the hooks, and
+[integrations.md](integrations.md) has a row per platform. Not done, and said
+there: no agent harness was run against the server on this machine; what
+each does with an answer is as its pages say.
 
 ## Phase 2: network by grant
 

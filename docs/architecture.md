@@ -3,11 +3,11 @@
 How a cell is built, what holds it, and what it does not defend against.
 rSandBox is for Linux; there is no code for any other system.
 
-Status: 17 December 2026. Everything in sections 3 to 8, 12, 15 and 16 is
-implemented and tested. Section 9 gives the measurements with their method;
-section 10 states the threat model; section 11 lists the kernel facts the
-design relies on, each one measured here (kernel 6.18 in WSL2, or 7.0 on
-GitHub's runners) or read in the kernel's source.
+Status: 18 December 2026. Everything in sections 3 to 8, 12 and 15 to 17
+is implemented and tested. Section 9 gives the measurements with their
+method; section 10 states the threat model; section 11 lists the kernel
+facts the design relies on, each one measured here (kernel 6.18 in WSL2, or
+7.0 on GitHub's runners) or read in the kernel's source.
 
 ## 1. The idea
 
@@ -78,7 +78,11 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
    with the usage and exit code 2. Then the launcher writes over the strings
    of its own arguments (section 15), so that neither the process table nor
    a journal keeps what was given to the cell. It cannot be done before they
-   are read.
+   are read. The launcher also makes a pipe for the news of the cell, which
+   the stage and `init` inherit: `init` writes on it the moment it starts
+   the command, and whichever process of the cell fails after the fork
+   writes its sentence there before it ends, so that the launcher's line
+   about the cell says `failed`, with it (step 27).
 2. **Resolve the host paths.** Each grant's source is canonicalised. The whole
    host filesystem cannot be granted; a place cannot be granted twice, be both
    a grant and a tmpfs, or be a tmpfs twice; nothing can be mounted over the
@@ -193,8 +197,11 @@ says so (section 16).
     the locks that were closed. Where there is a record, the line carries
     the digest of the cell's line in it, and whether the whole line or a
     shortened one went to journald. A cell that could not be built has a
-    line too, with the sentence that says why. The place the line goes to
-    is opened before anything is built, so that a line that cannot be
+    line too, with the sentence that says why. So has one that failed after
+    the launcher forked — a step of the stage, of `init`, or the exec of the
+    command — with the sentence that came back on the pipe of the cell, and
+    with no code and no time for a command: nothing ran. The place the line
+    goes to is opened before anything is built, so that a line that cannot be
     written is known before anything runs, and whatever goes wrong after
     that is written into the line; nothing of it goes to the command's
     streams.
@@ -448,7 +455,9 @@ there but without the loader or libraries it needs; `128 + n` when the command
 was killed by signal `n`; `124` when the time limit ended the cell; `3` when
 the profile's rules need a person to approve the cell and none has, or deny
 it: nothing ran, and the sentence says which and why (section 16); `2` for a
-mistake in the options.
+mistake in the options. In the cases of `125` and `127` the line about the
+cell says `failed`, with the sentence, whether the cell failed before the
+fork or after it: it never says that a command ran.
 
 A reader that goes away ends the writing quietly: `rsandbox doctor | head`
 exits as any program of the shell does, by `SIGPIPE`, and prints no panic.
@@ -547,6 +556,15 @@ stay for journald (section 15). A profile from a file added 0.10 ms, and
 `/etc` granted. The built-in `build` added 0.45 to 0.5 ms and `shell` 0.6 to
 0.85 ms, each over a cell granted `/usr` and `/etc` by hand.
 
+**What a call through the server costs**, release build, the same machine,
+on 2026-12-18: cells of `true` granted `/usr` and `/etc`, 200 at a time and
+five rounds, the launcher started by hand and through `rsandbox mcp` in
+turns that alternate, so that drift in the machine hits both. By hand 3.95
+to 4.89 ms a cell, through the server 4.55 to 5.33 ms a call, over four
+runs: the server adds 0.3 to 0.9 ms a call, about half a millisecond, which
+is the launcher's line read back, the end of two streams kept, and the
+answer written (section 17).
+
 ## 10. Threat model
 
 **Held against:**
@@ -573,6 +591,13 @@ stay for journald (section 15). A profile from a file added 0.10 ms, and
   for any process.
 * **A cell that would read or change what is said of it.** Its line and its
   record are written by the launcher, from outside the cell.
+* **A tool call that would widen its cell.** The cell of `rsandbox mcp` is
+  fixed by the command line the server was started with; a call names a
+  command, a directory of the cell and a limit no longer than the server's
+  own, and anything else is refused before any cell exists (section 17).
+* **A cell that would outlive the server that started it.** Every launcher
+  is tied to the thread that started it, and ends, with its cell, however
+  the server went, killed included.
 
 **Not held against:**
 
@@ -590,8 +615,13 @@ stay for journald (section 15). A profile from a file added 0.10 ms, and
   it does not prevent it, and the lines are not signed. Whoever keeps the
   record keeps the digest of its last line somewhere else.
 * **What the caller keeps.** The history of the shell, the log a harness
-  keeps of its tool calls, and the environment the launcher itself was
-  started with.
+  keeps of its tool calls and of what it was answered, and the environment
+  the launcher itself was started with.
+* **A harness that runs a command outside rSandBox.** A hook that does not
+  run, fails or times out leaves the command bare, as both vendors say of
+  theirs, and so does a call the hook is not made for. What holds is the
+  cell once the command is in it, and the server where the harness's own
+  shell tool is denied (section 17).
 * **The standard streams.** They are passed as they are.
 * **The launcher's own resources.** A cell has no limit on processor time or
   memory yet.
@@ -777,10 +807,11 @@ source.
 
 ## 13. How it is tested
 
-138 tests, run in debug and in release builds, on kernel 6.18 and through
-continuous integration on kernel 7.0:
+177 tests, run in debug and in release builds and one at a time, on kernel
+6.18. Continuous integration runs them on kernel 7.0 with the first push;
+until then it has run the 91 tests of 0.1.1 there, and not the rest:
 
-* **80 cell tests** start the real `rsandbox` and look at the cell from within,
+* **81 cell tests** start the real `rsandbox` and look at the cell from within,
   through `rsandbox __check NAME`, a program of checks that report what
   they find: what the root holds, what can be read and written, what can be
   made, what is refused, the network of the cell's own and the host's by
@@ -818,6 +849,30 @@ continuous integration on kernel 7.0:
   tests show the cell can change and reach; **a profile** adds its grants
   to the cell, and its rules ask for a person (exit `3`) until `--approve`
   says one approved.
+* **A line says `failed` when nothing ran.** A cell that fails after the
+  launcher forked — at a directory of the cell that is not there, at a
+  program that cannot be run — ends `125` and `127` as before, and its line
+  says `failed`, with the sentence, and no code and no time for a command.
+* **The server is driven over pipes, as a harness drives it** (15 tests). A
+  client of the suite's own speaks both revisions of the protocol, and each
+  answer is checked in the shape of its own; a command runs in the cell and
+  its line comes back; a call names nothing that widens the cell; only the
+  end of what a command writes comes back; a request asked to stop is
+  answered by nothing; a client that goes away ends every cell; a launcher
+  ends with the server however the server went, killed with `SIGKILL`
+  included; too much waiting is refused, and nothing more runs; as many
+  cells run at once as the server was asked for; the server shows no more of
+  its command line than its name; a server whose grants are wrong, or whose
+  cell its profile does not let run, serves nothing.
+* **Each hook answers as its harness expects** (10 tests). A shell call
+  comes back as the same call inside a cell, and the wrapped command runs
+  there and comes whole; a call that is not the shell tool's is left alone;
+  a call that names no command ends the call; where a profile needs a
+  person, Claude Code is asked and shown the command as it would run, and
+  Codex is refused; a cell its profile denies is wrapped for neither; what
+  the hook cannot wrap, it refuses; a call's timeout makes the limit of the
+  cell smaller; the shell is the one the harness names; a request that is
+  no request ends the call.
 * **Nothing leaks**: after 40 cells and after 1,344, the directory of the
   anchor is as it was, no mount is in the caller's table, and no process of
   a cell is left.
@@ -830,17 +885,20 @@ continuous integration on kernel 7.0:
   missing, and every test behind such a gate returned without testing: on
   every kernel, in every run. The gates parse the report now, and a host that
   cannot run cells is a failure in continuous integration, not a skip.
-* **58 unit tests** cover the option reader, the mount order, the ceilings of
+* **71 unit tests** cover the option reader, the mount order, the ceilings of
   `doctor`, the line about a cell, the record (its keyed digest against RFC
   4231, the last line read from the end of a file, a file that is no record,
   what journald takes, the key made once and kept, and that the record holds
   no content), the reader of a record, the profiles and the sentence of a
-  refusal, the doctor's report, the filter's generated program (interpreted
+  refusal, the doctor's report, the server's reading of a message, what it
+  says of its cell, and the end of a stream it keeps, the hook's answer and
+  the command it wraps, the filter's generated program (interpreted
   instruction by instruction, sockets and Fast Open included), the signal
   sets, the command line hidden, and the raw calls.
-* **The option reader, the ceilings, the reader of a record and the profiles
-  with their rules are fuzzed** ([rust.md](rust.md), section 7): on every
-  pull request, and every night with the address sanitizer.
+* **The option reader, the ceilings, the reader of a record, the profiles
+  with their rules, the server's reader and the hook are fuzzed**
+  ([rust.md](rust.md), section 7): on every pull request, and every night
+  with the address sanitizer.
 * `rustfmt` and `clippy -D warnings` in both profiles; `forbid(unsafe_code)`
   everywhere but the crate of raw calls, where every block carries its reason,
   and the count of them is held.
@@ -968,7 +1026,11 @@ to the end of them, and never beyond: the environment it was started with is
 the caller's. From then on `/proc/<pid>/cmdline` shows the title and empty
 strings, for the launcher and for every process it starts, as they are
 forked after. `rsandbox plan` and `rsandbox digest` do the same, with their
-own names.
+own names, and so do `rsandbox mcp` and `rsandbox hook`, before the first
+message is read and before any call is answered: the grants of a server, or
+of a hook, may hold what no other process should read, as a variable of the
+cell's environment does. Every launcher the server starts hides its own
+command line in turn, as any launcher does.
 
 It cannot be done before the options are read, so for those few milliseconds
 the arguments are in the process table as those of any process. Where the
@@ -1015,7 +1077,8 @@ The answer also names what the cell could reach that acts for this user
   `.aws`, `.azure`, `.config/gcloud`, `.kube`, `.docker/config.json`,
   `.config/containers/auth.json`, `.cargo/credentials.toml`, `.netrc`,
   `.npmrc`, `.pypirc`, `.git-credentials`, `.config/gh`, `.claude`, `.codex`,
-  `.gemini`;
+  `.gemini`, and beside them `.claude.json`, the account details of the
+  Claude Code harness and the servers it is told of;
 * files named `.env` or `.env.something` at the top of every directory
   granted, and in the directories one level below one the cell may write to.
   Examples of such a file are left out: `.env.example`, `.env.sample`,
@@ -1085,3 +1148,123 @@ after the grants are resolved, so that a grant that cannot be built is said
 first. `--approve` is the caller's word that a person approved, and the line
 of the cell says that it was given (`approved`); who that person was,
 rSandBox is not told, and does not know.
+
+## 17. Agent harnesses: a server and two hooks
+
+A harness runs each tool call as a program, on a Linux machine. rSandBox
+goes where that program is started, in two ways; which holds and which is a
+convenience is said of each. [integrations.md](integrations.md) has the
+configuration of each harness as its vendor documents it.
+
+### The server
+
+**`rsandbox mcp [--at-once N] [GRANTS...]`** speaks the Model Context
+Protocol on the standard streams: one message of JSON on each line. No
+library speaks it for rSandBox; the reader and the writer are its own, over
+`serde_json`.
+
+* **The cell is the command line.** The grants, the profile and the record
+  of the server are read once, before the first message, as `rsandbox run`
+  reads them and as `rsandbox plan` judges them. A cell that cannot be
+  built, or that its profile does not let run, ends the server at its start
+  with exit `2` and the sentence: nothing is served. `--result` is refused
+  among the grants, because the line about the cell is the answer to a call.
+  `--at-once` is read as the first argument and nowhere else.
+* **A tool call names little.** `run` takes `command` (an array of strings,
+  the program first), `time` (seconds, at most the server's own `--time`)
+  and `cwd` (an absolute path, inside the cell). Any other field is refused
+  with the JSON-RPC error `-32602`, before any cell exists. `plan` answers
+  with what `rsandbox plan` says of the server's own cell, and `doctor` with
+  what `rsandbox doctor --json` says.
+* **The server builds no cell.** Each cell is the program's own `run`,
+  started as a child with the server's grants, the call's `--time` and
+  `--cwd`, and `--result 3`; its standard input is closed and its two
+  streams are piped. A cell is built between `fork` and `exec`, which is
+  sound only in a process with one thread. The server has threads — as many
+  as cells may run at once (`--at-once`, 4 by default and 64 at the most) —
+  and each waits on a cell, with two more to read what the cell writes.
+* **The answer is the line, and the end of the streams.** The line of
+  `--result` comes to the server on a descriptor of its own, so that nothing
+  a command writes can stand in for it. With it come `stdout`, `stderr`,
+  `stdout_cut` and `stderr_cut`: the last 64 KiB of each stream is kept,
+  where a failure says why, and the bytes cut before them are counted. The
+  answer has `isError: true` where the cell did not end by its command
+  exiting with `0`, and the sentence where the cell could not be built.
+* **A launcher ends with the server, however the server went.** Each is
+  asked, between the fork and its `exec`, to be killed the moment the thread
+  that started it is gone, and is checked against a thread that went in the
+  moment between ([rust.md](rust.md), section 2). When the harness closes
+  the server's input, every cell is asked to stop, twice, which makes the
+  request final, and is killed if two seconds are not enough; the server
+  ends once none is left, with exit `0`. A cell that has not answered by
+  then is answered by nothing.
+* **A request asked to stop is answered by nothing.**
+  `notifications/cancelled` with the id of a request takes it from the
+  queue, or ends its cell, and nothing more is said of it. At most 64 calls
+  wait for a cell, and one more is answered at once, as an error that says
+  so.
+* **Two revisions of the protocol.** A request whose `params._meta` carries
+  the version `2026-07-28` and the client's capabilities is served as that
+  revision has it, with no handshake: results say `resultType: "complete"`,
+  `server/discover` and `tools/list` say the tools are good for an hour and
+  are private to the client, and `ping` is no method. Any other request is
+  served as the earlier revisions are, from `initialize`: that echoes the
+  version asked for where it is one of `2025-11-25`, `2025-06-18`,
+  `2025-03-26` and `2024-11-05`, and `2025-11-25` otherwise. A version
+  spoken by neither is refused with `-32022`, which names the ones that are.
+  What the newest revision adds is served to a client of it and to no
+  other: `server/discover` is no method where `initialize` opens, and
+  `resultType`, `ttlMs` and `cacheScope` stand in none of the answers to
+  the earlier ones.
+* **What is not a message is an error, not a crash.** A line that is no
+  JSON is `-32700`; a message that is no object, or whose id is neither a
+  string nor a number, `-32600`; a method there is no answer to,
+  `-32601`. A line longer than 1 MiB is `-32600`, and skipped to its end; a
+  line with nothing in it is no message. A message with no method is a
+  response, and nothing is said of it.
+* **No value is said.** The server's instructions, and the description of
+  `run`, say what the cell holds — each grant, the tmpfs directories, the
+  device files, the network, where a command starts and how long it may
+  live — and the variables of its environment by their keys alone. The
+  server hides its own command line as the launcher does (section 15).
+
+The server is one process, and no daemon: it starts with the harness and
+ends with it. What a harness does with an answer is the harness's own; none
+was run against it here ([integrations.md](integrations.md)).
+
+### The hooks
+
+**`rsandbox hook claude-code|codex [--approve] [GRANTS...]`** reads one
+request of the harness from its standard input, up to 1 MiB, and answers on
+its standard output. It acts on a call of the tool the harness calls `Bash`
+(`tool_name`) whose `tool_input.command` is one string; any other tool is
+left alone, and nothing is printed. It needs `--env PATH=…`, because a
+program is looked up in the cell's `PATH` and never in the harness's.
+
+* **What is answered.** The same call, its `command` replaced by
+  `'<rsandbox>' run '<each grant>' [--time N] -- '<shell>' -c '<command>'`,
+  where the program, each grant, the shell and the command are each one word
+  in single quotes. The shell is the last word of the harness's `SHELL`, and
+  `sh` where it names none; `N` is the limit the call asked for, within the
+  hook's own. The grants are the hook's own command line, which the
+  harness's configuration holds and the model has no say in. Claude Code
+  and Codex are both answered with `permissionDecision: "allow"` and the
+  input as changed (`updatedInput`).
+* **A person, where there is one to ask.** Where a profile's rule needs a
+  person and `--approve` was not given, Claude Code is answered with
+  `permissionDecision: "ask"`, and shown the command as it would run, the
+  cell around it: approving that runs it, and nothing else. Codex cannot be
+  asked from a hook, so the call is refused there, with the sentence, until
+  the hook is started with `--approve`. A rule that denies refuses every
+  call, on both.
+* **It fails closed.** Whatever keeps the hook from an answer ends the call:
+  exit `2` and the sentence on the standard error, which both pages name as
+  a way to block a call. The cell is read once, before any call, as
+  `rsandbox plan` reads it, and one that cannot be built is said then.
+* **It is no boundary.** A hook that does not run — its path is wrong, it
+  crashes, it takes too long, the harness skips it because it was changed
+  and not trusted again — leaves the command bare, and so does a call it is
+  not made for. Both vendors say so of their hooks
+  ([integrations.md](integrations.md)). What holds is the cell, once the
+  command is in it; where a command must never run bare, the harness's
+  shell tool is denied and the server is the only way to run one.

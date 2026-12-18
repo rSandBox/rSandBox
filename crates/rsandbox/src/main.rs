@@ -16,6 +16,8 @@ mod capacity;
 mod cell;
 mod check;
 mod doctor;
+mod hook;
+mod mcp;
 mod notice;
 mod platform;
 mod posture;
@@ -71,6 +73,20 @@ fn main() -> ExitCode {
         Some("plan") => posture::show(&args[1..]),
         Some("verify") => verify::show(&args[1..]),
         Some("digest") => digest(&args[1..]),
+        Some("mcp") => mcp::run(&args[1..]),
+        Some("hook") => match text(1) {
+            Some(harness @ ("claude-code" | "codex")) => hook::run(harness, &args[2..]),
+            Some(other) => {
+                eprintln!(
+                    "rsandbox hook: '{other}' is no harness: claude-code or codex\n\n{USAGE}"
+                );
+                ExitCode::from(2)
+            }
+            None => {
+                eprintln!("rsandbox hook: name the harness: claude-code or codex\n\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         Some(other) => {
             eprintln!("rsandbox: unknown command '{other}'\n\n{USAGE}");
             ExitCode::from(2)
