@@ -3,7 +3,7 @@
 How a cell is built, what holds it, and what it does not defend against.
 rSandBox is for Linux; there is no code for any other system.
 
-Status: 18 December 2026. Everything in sections 3 to 8, 12 and 15 to 17
+Status: 18 December 2026. Everything in sections 3 to 8, 12 and 15 to 18
 is implemented and tested. Section 9 gives the measurements with their
 method; section 10 states the threat model; section 11 lists the kernel
 facts the design relies on, each one measured here (kernel 6.18 in WSL2, or
@@ -374,7 +374,8 @@ others:
   listens on every address, on a port of the kernel's choosing. So `listen`
   is refused without `--listen`. With `--listen` this remains: a socket that
   was never bound can still listen, on a port the kernel picks. No filter can
-  see whether a socket was bound.
+  see whether a socket was bound. A browser that has the network needs
+  `--listen` (section 18), and so has this.
 * **A send with the flag of Fast Open starts a connection without `connect`.**
   On kernel 6.18, a cell granted one port reached another this way, while
   `connect` to it was refused. So `sendto`, `sendmsg` and `sendmmsg` are
@@ -611,6 +612,10 @@ answer written (section 17).
 * **What the kernel lets past a network grant.** With `--listen`, a socket
   that was never bound can listen on a port the kernel picks. The tables of a
   shared network are readable from the cell's `/proc/net`.
+* **A browser on one lock.** In a cell a browser runs without its own
+  sandbox, on the cell's alone: it is confined, and so is every renderer it
+  forks, but not one from another. A cell that has the network and runs a
+  browser has `--listen`, and with it the limit above (section 18).
 * **Whoever can write the record.** The chain shows that a line was changed;
   it does not prevent it, and the lines are not signed. Whoever keeps the
   record keeps the digest of its last line somewhere else.
@@ -807,7 +812,7 @@ source.
 
 ## 13. How it is tested
 
-177 tests, run in debug and in release builds and one at a time, on kernel
+187 tests, run in debug and in release builds and one at a time, on kernel
 6.18. Continuous integration runs them on kernel 7.0 with the first push;
 until then it has run the 91 tests of 0.1.1 there, and not the rest:
 
@@ -895,6 +900,13 @@ until then it has run the 91 tests of 0.1.1 there, and not the rest:
   the command it wraps, the filter's generated program (interpreted
   instruction by instruction, sockets and Fast Open included), the signal
   sets, the command line hidden, and the raw calls.
+* **10 tests run the recipes of the host's tools** ([tools.md](tools.md),
+  `tests/tools.rs`): a shell, gcc, cargo offline, pip and npm offline,
+  Chromium headless with and without the network grant, Firefox, a screen
+  of Xvfb's, and a device by name — each in a cell where the host has the
+  tool, and said and returned where it has it not.
+  `RSANDBOX_REQUIRE_TOOLS=1` makes a missing tool a failure. None of them
+  sends anything to the network.
 * **The option reader, the ceilings, the reader of a record, the profiles
   with their rules, the server's reader and the hook are fuzzed**
   ([rust.md](rust.md), section 7): on every pull request, and every night
@@ -1106,19 +1118,28 @@ Reading the posture costs about 0.2 ms with `/usr` and `/etc` granted
 A profile is a named set of grants to start from, so that a policy is one
 word on a command line: `--profile NAME` for a built-in one, `--profile FILE`
 for a JSON file of the same shape. Whatever else is said on the command line
-adds to it. Three are built in, each a reviewed list:
+adds to it. Six are built in, each a reviewed list — three for work, and
+three for the host's tools (section 18):
 
 | Profile | Grants | Bounds |
 |---|---|---|
 | `shell` | `/usr`, `/etc`, an empty `/tmp`, a `PATH`, `HOME=/tmp` | 256 processes |
 | `build` | the same, and an empty `/var/tmp` | 1,024 processes, one hour |
 | `workspace` | as `build` | 512 processes, ten minutes |
+| `browser` | as `build`, and the cache of the system's fonts where it has one | 512 processes, ten minutes |
+| `desktop` | as `browser`, and `DISPLAY=:99` | 512 processes, an hour |
+| `device` | `/usr`, `/etc`, an empty `/tmp` and `/var/tmp`, a `PATH`, `HOME=/tmp` | 512 processes |
 
 Where a system keeps `/bin`, `/sbin`, `/lib` and `/lib64` as directories of
 their own they are granted too (`ro_if_there`); where it keeps them as links
 into `/usr`, or has them not, they are passed over, as a cell that has `/usr`
-has them by the link the builder keeps. `HOME=/tmp` is a directory of the
-cell's own: **no profile grants a home directory, a socket, or the network.**
+has them by the link the builder keeps. `ro_if_there` serves as well for what
+one system has and another has not, or keeps in a place of its own: the cache
+of the system's fonts, `/var/cache/fontconfig` on most, which `browser` and
+`desktop` grant — without it a program that draws text reads every font of
+the system again at each start (section 18). `HOME=/tmp` is a directory of
+the cell's own: **no profile grants a home directory, a socket, the network,
+or a device.**
 
 A profile file is JSON with the fields `description`, `ro`, `ro_if_there`,
 `rw`, `tmpfs`, `env`, `pids`, `nodev`, `time` and `rules`. Paths are absolute
@@ -1268,3 +1289,57 @@ program is looked up in the cell's `PATH` and never in the harness's.
   ([integrations.md](integrations.md)). What holds is the cell, once the
   command is in it; where a command must never run bare, the harness's
   shell tool is denied and the server is the only way to run one.
+
+## 18. The host's tools in cells
+
+An agent's tools are the host's. [tools.md](tools.md) has a recipe for each,
+and each recipe is a test in `tests/tools.rs`, run in a cell where the host
+has the tool. What building them showed, each by measurement or by reading
+the tool's own code:
+
+* **A browser runs on the cell's sandbox alone.** Chromium's sandbox is a
+  namespace of the kernel or a setuid helper, and a cell gives neither: it
+  refuses a nested namespace (`clone` with one, `EPERM`) and no privilege
+  rises in it. So `--no-sandbox` is in the recipe, and it is one lock where
+  Chromium alone would give two: the cell confines the browser and every
+  renderer it forks alike, and does not separate those from each other.
+  Firefox says as much of itself — `Sandbox: CanCreateUserNamespace() clone()
+  failure: EPERM` — and runs with no switch.
+* **A browser that has the network needs `--listen`.** At its start Chromium
+  binds `/tmp/org.chromium.Chromium.XXXXXX/SingletonSocket` and calls
+  `listen` on it, so that one browser serves a profile. A failed `bind` it
+  takes in its stride; a failed `listen` it does not: the instruction after
+  the test is `int3`, and it dies with no word (traced in a cell: exit
+  133). With the network granted, the filter answers `listen` with `EPERM`
+  unless `--listen` names a port (section 6). So the recipe grants one, any
+  port, and with it has the limit of `--listen` that section states.
+* **The cache of the system's fonts.** A cell has an empty `HOME` and no
+  `/var`: fontconfig found no cache in it and scanned every font of the
+  system at each browser start, under its lock. Traced: one `futex` wait of
+  635 ms on the browser's first thread, from code beside `FcFontMatch`;
+  bare, the longest was 1 ms. With `/var/cache/fontconfig` granted
+  read-only a start went from 1,101 ms to 329 ms. So `browser` and `desktop`
+  grant it, by `ro_if_there`.
+* **npm has no read-only cache.** Every lookup in its cache begins with
+  `cacache.index.compact`, a write, and one that fails is caught and taken
+  for a miss (make-fetch-happen 16.0.1, `lib/cache/entry.js`, `find`).
+  Granted for writing, the cache would let a cell re-label what it holds,
+  which a later install on the host would trust. So no cache of the host is
+  granted to npm: it installs a tarball of the workspace. cargo reads the
+  registry of the host read-only, with a `CARGO_HOME` of the cell's own for
+  what it writes; pip wants none, with `--no-index` and a directory of
+  wheels granted read-only.
+* **An npm that is not the system's own is run as `node` on its
+  `npm-cli.js`.** Its `bin/npm` is written for the Node.js installer and
+  finds npm only beside `node`.
+* **A group of the user's still counts in a cell.** The cell maps one user
+  id and refuses `setgroups`, but a file the user may open through a
+  supplementary group — `/dev/kvm`, `root:kvm` and mode 660 here — opens in
+  the cell too. A device is granted by its name for that reason, never a
+  directory of devices, and the `device` profile asks a person.
+* **A tmpfs holds 64 MB** (section 4), and no option asks for more: a long
+  browser session keeps its profile in the workspace.
+
+What a cell costs these tools is in [tools.md](tools.md): 0 to 4 ms for a
+program, and nothing that can be seen for a browser, once the cache of the
+fonts is in the cell.

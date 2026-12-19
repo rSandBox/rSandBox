@@ -42,7 +42,7 @@ Each line is enforced by the kernel and covered by a test
 |---|---|
 | Unexpected code execution: a tool call runs something it should not | It runs inside the cell or not at all. Whatever it runs finds nothing beyond the grants, cannot mount, cannot make a namespace, cannot load kernel code. |
 | A cell gaining privileges | `no_new_privs` is set before anything runs: an exec can never raise privileges. The cell's processes are the launcher's user, mapped to itself and nobody else. |
-| A cell reaching other agents, services or the host | No network unless it is granted: none but its own loopback. With `--net PORTS`, those TCP ports and no others, by no call; with `--listen PORTS`, only those ports listened on; no datagram without `--udp`; no netlink, no other socket; the user's abstract Unix sockets out of reach. None of the host's processes visible or signalable. Sockets inside a read-only grant closed. |
+| A cell reaching other agents, services or the host | No network unless it is granted: none but its own loopback. With `--net PORTS`, those TCP ports and no others, by no call; with `--listen PORTS`, those TCP ports bound and listened on, and `listen` refused wherever the network is shared without that grant (a socket never bound can still listen on a port the kernel picks: a limit, in the README); no datagram without `--udp`; no netlink, no other socket; the user's abstract Unix sockets out of reach. None of the host's processes visible or signalable. Sockets inside a read-only grant closed. |
 | A cell rummaging through the launcher | It inherits the standard streams and nothing else: no descriptors, no environment, no signal mask, no dumpable mark. The cell's own first process is hidden from it. |
 | A cell outliving its welcome | It ends with its command and with its launcher. A stop request reaches the command first; ten seconds, or a second request, end it. Nothing is left behind, zombies included. With `--time SECONDS`, it ends when the limit runs out. |
 | A caller not told what a call did | `--result`: one line of JSON on how the cell ended and what it held. `--record`: the same kept, chained line to line, without what was given to the cell. |
@@ -72,7 +72,7 @@ host makes for the cell: a later part of the roadmap.
 | a device granted by itself | may use that device | a tool of its own | one `location` |
 | a socket granted by itself | may reach that listener | a tool of its own | one `location` |
 | `--net PORTS` | may connect to those TCP ports, and to no others | `actions={"connect"}`, once per port | the port as `location` |
-| `--listen PORTS` | may listen on those TCP ports | `actions={"listen"}`, once per port | |
+| `--listen PORTS` | may bind and listen on those TCP ports | `actions={"listen"}`, once per port | |
 | `--udp` | may send and receive datagrams on any port | an unconstrained `connect` over UDP | none: the kernel has no rule for UDP ports yet |
 | `--pids N`, `--nodev`, `--env` | bounds and the rest of the scope | `constraints` | attributes |
 
@@ -217,9 +217,10 @@ The names in the record today are rSandBox's own.
 ## 6. Policy
 
 Grants on a command line are complete but long. **Built:** a profile that
-names them once, `--profile shell`, `build` or `workspace`, or a JSON file of
-the same shape; and rules that read the posture of section 4. This is the
-built-in `build`, as its file holds it, its description cut:
+names them once — `--profile shell`, `build` or `workspace`; `browser`,
+`desktop` or `device` for the host's tools ([tools.md](tools.md)) — or a JSON
+file of the same shape; and rules that read the posture of section 4. This is
+the built-in `build`, as its file holds it, its description cut:
 
 ```json
 {
@@ -246,8 +247,9 @@ person, with no way to ask one, refuses: exit code 3 and one sentence, and
 nothing runs. An agent-first tool has no dialog to pop up; the harness that
 called it is where the question goes, and `--approve` is its word that a
 person answered. A rule with the effect `deny` refuses whatever anyone says.
-No built-in profile grants a home directory, a socket or the network: a
-caller that needs one names it, and the rule then asks for a person.
+No built-in profile grants a home directory, a socket, the network or a
+device: a caller that needs one names it, and the rule then asks for a
+person.
 
 ## 7. Identity and delegation
 

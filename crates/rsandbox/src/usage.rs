@@ -54,7 +54,8 @@ GRANTS:
     --udp                        UDP datagrams, to and from any port. What the system
                                  resolver needs to resolve a name
     --profile NAME | FILE        start from a profile's grants and add the rest: a
-                                 built-in one (shell, build, workspace) or a JSON
+                                 built-in one (shell, build, workspace, or browser,
+                                 desktop or device for the host's tools) or a JSON
                                  file of the same shape
     --approve                    a person approved what the profile asks a person to
                                  approve. Without it such a cell is refused: nothing

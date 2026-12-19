@@ -346,13 +346,17 @@ needs is said on the command line, and adds to the profile's grants.
 | `shell` | a shell with the system's programs, in a directory granted beside it | 256 processes |
 | `build` | what compiles and tests, with room under `/tmp` and `/var/tmp` | 1,024 processes, one hour |
 | `workspace` | an agent's turn of work in a directory granted for writing | 512 processes, ten minutes |
+| `browser` | a browser without a display, or any program that draws text | 512 processes, ten minutes |
+| `desktop` | a program that needs a display: Xvfb gives it one of the cell's own | 512 processes, an hour |
+| `device` | a program that uses a device granted beside it, by name | 512 processes |
 
-All three grant `/usr` and `/etc` to read, an empty `/tmp`, a `PATH`, and
+All six grant `/usr` and `/etc` to read, an empty `/tmp`, a `PATH`, and
 `HOME=/tmp`: a directory of the cell's own, not any user's home. Where the
 system keeps `/bin`, `/sbin`, `/lib` and `/lib64` as directories they are
 granted too; where it keeps them as links into `/usr`, the cell has them as
-links. **No profile grants a home directory, a socket, or the network:** a
-caller that needs one names it itself.
+links. `browser` and `desktop` grant as well the cache of the system's
+fonts, where the system has it. **No profile grants a home directory, a
+socket, the network, or a device:** a caller that needs one names it itself.
 
 ```console
 $ rsandbox run --profile shell --rw "$PWD=/work" --cwd /work -- sh -c 'echo "home is $HOME"; pwd'
@@ -395,7 +399,8 @@ never runs. A profile file is JSON, so no parser was written for it:
 The fields are `description`; `ro`, `rw` and `tmpfs` (absolute paths, with
 `SRC=DEST` as on the command line, and nothing expanded: no `~`, no
 variable); `ro_if_there` for directories a system may keep as links into
-`/usr`, or not have; `env`; `pids`, `time` and `nodev`, which stand in for the
+`/usr`, or not have, or keep somewhere of its own, as the cache of its fonts;
+`env`; `pids`, `time` and `nodev`, which stand in for the
 options of those names where the command line names none; and `rules`. A rule
 has an `effect` (`allow`, `require_approval` or `deny`), the `posture` values
 it is for (every one where left out), the kinds of `residue` it is for
@@ -404,6 +409,32 @@ person, or denies, must give. Of the rules that are for a cell, one that
 denies is found first, wherever it stands; then one that needs a person,
 unless a person approved. A field that is misspelt makes the file no profile,
 rather than a profile that quietly grants nothing.
+
+## The host's tools
+
+An agent's tools are the host's, and [docs/tools.md](docs/tools.md) has a
+recipe for each: a shell and a build; cargo, pip and npm with no network; a
+browser without a display; a screen of the cell's own; a device by name.
+Each recipe is a test of the suite, run where the host has the tool. What
+the recipes found:
+
+* **A browser that has the network needs `--listen` as well.** Chromium
+  listens on a socket of its own at its start, and dies without a word when
+  a cell refuses it. So a browser with the network carries the limit of
+  `--listen` told under [Limits, stated plainly](#limits-stated-plainly).
+* **Without the cache of the system's fonts, a browser reads every font
+  again at each start:** 1,101 ms here, where 329 ms do with it. The
+  `browser` and `desktop` profiles grant it.
+* **npm cannot read a cache it cannot write.** None of the host's is shared
+  with it; what it installs is a tarball of the workspace.
+* **A tmpfs of a cell holds 64 MB.** A long session keeps its browser
+  profile in the workspace.
+
+```console
+$ rsandbox run --profile build --rw "$PWD=/work" --cwd /work -- sh -c 'printf "pear\napple\n" | sort -u | tr a-z A-Z'
+APPLE
+PEAR
+```
 
 ## Agent harnesses: a server and two hooks
 
@@ -511,7 +542,7 @@ Qwen-Agent, and what was not verified.
 | `--time SECONDS` | the longest the cell may live; the exit is `124` when the limit ended it |
 | `--result FD`, `--result FILE` | one line of JSON about the cell when it ends, on a descriptor from 2 up or appended to a file |
 | `--record FILE`, `--record-key FILE`, `--send-journal` | keep each cell's line in a record, under a key of this user's; send a copy to journald |
-| `--profile NAME`, `--profile FILE` | a named set of grants to start from: `shell`, `build`, `workspace`, or a JSON file |
+| `--profile NAME`, `--profile FILE` | a named set of grants to start from: `shell`, `build`, `workspace`, `browser`, `desktop`, `device`, or a JSON file |
 | `--approve` | a person approved a cell that its profile's rules want a person for |
 
 Rules, so that a grant means one thing:
@@ -699,7 +730,8 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 * **With `--listen`, the ports are exact only for sockets that were bound.** A
   socket that was never bound can still listen, on a port the kernel picks:
   Landlock has no rule for `listen`, and no filter can see whether a socket
-  was bound.
+  was bound. A browser that has the network needs `--listen`, and so has
+  this.
 * **A cell that shares the network can read its tables.** `/proc/net/tcp`,
   `/proc/net/unix` and the rest show the host's sockets: addresses, ports,
   the paths of its Unix sockets. No kernel lets a procfs hide `net` yet.
@@ -765,6 +797,11 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 * **`--send-journal` is a copy with journald's own rules.** It drops what
   passes its rate limit, keeps no datagram longer than 4,096 bytes, and a
   launcher that ends at once may be noted by its id and name only.
+* **A tmpfs of a cell holds 64 MB**, and `/dev/shm` as much, with no option
+  for more. A program that needs more room writes to the workspace.
+* **The recipes for the host's tools ran on one machine**: x86-64, kernel
+  6.18, in WSL2. What was not run there is said in
+  [docs/tools.md](docs/tools.md).
 
 ## Contributing
 
@@ -792,12 +829,13 @@ tools/syscalls.py      generates the tables from kernel headers
 tools/release.sh       builds, tests on the binary, and packs a release
 tools/licences.py      writes the notices of third-party code
 tools/unsafe-count.py  counts the `unsafe` blocks and holds the count
-docs/                  architecture, agents, integrations, roadmap, research, NIST, Rust, scale
+docs/                  architecture, agents, integrations, tools, roadmap, research,
+                       NIST, Rust, scale
 CHANGELOG.md           what each release holds
 ```
 
-About 19,100 lines of hand-written Rust, 5,100 of them the test-suite, and
-550 more in the fuzzer; a 540-line generator, and one generated table of 1,400
+About 19,700 lines of hand-written Rust, 6,300 of them the test-suite, and
+600 more in the fuzzer; a 540-line generator, and one generated table of 1,400
 lines. Four direct dependencies: `libc`, `serde`, `serde_json` and `sha2`. The
 static binary each release ships is about 1.5 MB for the source as it stands
 (0.9 MB for 0.1.1). [NOTICE](NOTICE) covers

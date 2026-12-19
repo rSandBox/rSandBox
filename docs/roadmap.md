@@ -9,16 +9,17 @@ and released as version 0.1.0. In the source, tested here on 6.18 and not
 released: step 1 below, the wall-clock limit of phase 5, the capacity of a
 machine in `rsandbox doctor` ([scale.md](scale.md)), and the hardening of the
 suite that section "By port" below tells of; step 2, phase 1 whole but undo
-and the signature of a record; and step 3, every agent platform
-([integrations.md](integrations.md)). Each phase says what would show that it
-is finished.
+and the signature of a record; step 3, every agent platform
+([integrations.md](integrations.md)); and step 4, the host's tools
+([tools.md](tools.md)). Each phase says what would show that it is finished.
 
 The plan from here, agreed with the owner on 17 December 2026, is one release
 at the end of five steps, and nothing pushed before all five are done: (1)
 what the source held before phase 1; (2) phase 1, a cell that can be read;
 (3) every agent platform, through a stdio server of rSandBox's own and two
 hooks; (4) the host's tools, as tested recipes and profiles; (5) the network
-by name, through a gate in the launcher. Steps 1, 2 and 3 are in the source.
+by name, through a gate in the launcher. Steps 1, 2, 3 and 4 are in the
+source.
 
 ## Phase 0: the cell (done)
 
@@ -50,11 +51,11 @@ Make a cell legible to the tools that already govern agents.
 * **To do:** a copy of each writable grant taken before the command starts,
   and `rsandbox undo CELL` to put it back, drilled on a copy before it is
   reported as held.
-* **Done, in the source:** profiles, `--profile shell`, `build`, `workspace`
-  or a JSON file of the same shape, and rules on posture; exit code 3 when a
-  rule would need a person and there is none to ask.
-* **To do:** the signature of each line of a record; and the browser, desktop
-  and device profiles, with the recipes of the section on the host's tools.
+* **Done, in the source:** profiles, `--profile shell`, `build`, `workspace`,
+  `browser`, `desktop` or `device`, or a JSON file of the same shape, and
+  rules on posture; exit code 3 when a rule would need a person and there is
+  none to ask.
+* **To do:** the signature of each line of a record.
 
 Finished when: a cell's record can be verified after an edit, a reorder and an
 interior deletion, and the truncation of its newest line is caught by a
@@ -111,8 +112,10 @@ Landlock and the call filter hold it to its grants together
 ([architecture](architecture.md), section 6).
 
 * `--net PORTS`: TCP connections to those ports, and to no others, by no call.
-* `--listen PORTS`: those TCP ports bound and listened on; nothing else
-  listens.
+* `--listen PORTS`: those TCP ports bound and listened on; without the grant,
+  `listen` is refused. One socket is not held by it: a socket that was never
+  bound can still listen, on a port the kernel picks (the README's "Limits,
+  stated plainly").
 * `--udp`: datagrams to and from every port.
 * No other socket: not netlink, not a packet socket; the user's abstract Unix
   sockets stay closed.
@@ -161,25 +164,33 @@ and the record holds every connection.
 When the kernel's rules for UDP ports reach a release (Landlock ABI 10), `--udp`
 takes ports as `--net` does.
 
-## The host's tools (step 4, to do)
+## The host's tools (step 4, done in the source, on one machine)
 
 An agent's tools are the host's: a shell and a build, a browser, a desktop, a
-device, a package. Each becomes a recipe tested in a cell, or marked
-unverified where this machine cannot run it, and a profile that carries it.
-No profile grants a home directory, the host's display socket or the network:
-the caller names those.
+device, a package. Each is a recipe run in a cell from a test, and a profile
+carries it: `browser`, `desktop` and `device`, beside `shell`, `build` and
+`workspace`. No profile grants a home directory, a socket, the network or a
+device: the caller names those. [tools.md](tools.md) has each recipe, what it
+was found to need, what it costs, and what could not be run here.
 
 * **Shell and build.** bash and the coreutils; `cargo build`, `pip install`
-  and `npm install` into the workspace or a prefix of the cell's own; caches
-  granted read-only by name.
-* **Browsers.** Headless Chromium or Playwright with `--no-sandbox`, because
-  the cell refuses it a nested namespace and the cell is the sandbox: one lock
-  where Chromium alone would give two. Fonts, certificates, a writable
-  profile in tmpfs.
-* **Desktop.** Never the host's display: Xvfb inside the cell, with xdotool
-  and scrot, a private screen for a computer-use agent.
-* **Devices.** Device nodes by name (a GPU's render node, a camera, ALSA),
-  never a whole `/dev`.
+  and `npm install` into the workspace or a prefix of the cell's own, with no
+  network. A cache is granted read-only where the tool can read one it cannot
+  write: cargo's registry can, and npm's cannot, so none of the host's is
+  shared with it.
+* **Browsers.** Headless Chromium with `--no-sandbox`, because the cell
+  refuses it a nested namespace and the cell is the sandbox: one lock where
+  Chromium alone would give two. Firefox runs as it comes. The fonts and
+  their cache, and the certificates, where the system keeps them; an empty
+  profile under `/tmp`. With the network, `--listen` too: a browser listens
+  on a socket of its own at its start, and with the grant comes the limit
+  above.
+* **Desktop.** Never the host's display: Xvfb inside the cell, and a
+  screenshot read back into the workspace. xdotool and scrot were not run
+  here.
+* **Devices.** Device nodes by name, never a whole `/dev`; a cell that names
+  one is approved by a person. Run with `/dev/kvm`; a GPU's render node, a
+  camera and an ALSA control were not on this machine to run.
 * **Packages.** A prefix of the user's own inside the cell, with no new
   kernel surface; an install script runs inside the cell or not at all. A
   throwaway copy of a base tree before the run comes after, and overlayfs
@@ -188,7 +199,11 @@ the caller names those.
 
 Finished when: each recipe runs in a cell from a test and says what it
 grants; the profile that carries it is built in; and what could not be run
-here says so.
+here says so. It is, for every tool this machine has: ten tests, skipped one
+by one where a tool is not there, and failures with
+`RSANDBOX_REQUIRE_TOOLS=1`. What remains is said in [tools.md](tools.md):
+the tools not on this machine, Playwright and Puppeteer, and a second kernel,
+which only continuous integration can give.
 
 ## Phase 3: who asked for this cell
 

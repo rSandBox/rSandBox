@@ -10,9 +10,14 @@
 //! (`--profile /path/to/it.json`).
 //!
 //! What no built-in profile grants: the home directory of any user, a socket
-//! of the host, the network. A caller that needs one names it itself, and
-//! the profile's rules then ask for a person, for a cell that reaches a
-//! socket, a device or the network leaves residue.
+//! of the host, the network, a device. A caller that needs one names it
+//! itself, and the profile's rules then ask for a person, for a cell that
+//! reaches a socket, a device or the network leaves residue.
+//!
+//! The profiles of the host's tools (`browser`, `desktop`, `device`) carry
+//! what the recipes in [tools.md](../../docs/tools.md) were found to need,
+//! and no more. Each recipe is a test of the suite, run where the host has
+//! the tool; what was not run is said there.
 //!
 //! A path in a profile is absolute, as on the command line, and nothing in
 //! one is expanded: no `~`, no variable.
@@ -24,12 +29,16 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
-/// The built-in profiles, by name and as they are written.
+/// The built-in profiles, by name and as they are written: three for work,
+/// and three for the host's tools.
 pub fn built_in() -> &'static [(&'static str, &'static str)] {
     &[
         ("shell", include_str!("../profiles/shell.json")),
         ("build", include_str!("../profiles/build.json")),
         ("workspace", include_str!("../profiles/workspace.json")),
+        ("browser", include_str!("../profiles/browser.json")),
+        ("desktop", include_str!("../profiles/desktop.json")),
+        ("device", include_str!("../profiles/device.json")),
     ]
 }
 
@@ -44,10 +53,12 @@ pub struct Profile {
     #[serde(default)]
     pub ro: Vec<String>,
     /// Paths the cell may read where the system keeps them as directories,
-    /// and that are passed over where it has them not, or keeps them as
-    /// links into `/usr`: the loader of one architecture lives where another
-    /// has nothing, and a merged system has `/bin` inside `/usr`. A cell
-    /// that has `/usr` has those by the link the cell builder makes.
+    /// and that are passed over where the system has them not, or keeps them
+    /// as links into `/usr`. The loader of one architecture lives where
+    /// another has nothing; a merged system has `/bin` inside `/usr`; and the
+    /// cache of the system's fonts, which a program that draws text reads on
+    /// every start, is under `/var/cache` where the system has one. A cell
+    /// that has `/usr` has such a link by the cell builder.
     #[serde(default)]
     pub ro_if_there: Vec<String>,
     /// Paths the cell may change.
@@ -276,14 +287,23 @@ mod tests {
             assert!(spec.network.is_none());
             assert!(spec.max_processes > 0, "{name} bounds the processes");
             // Every path is a system directory, granted for reading: no
-            // home of any user, no socket, nothing to change.
+            // home of any user, no socket, nothing to change. The one that
+            // is not under /usr or /etc is the cache of the system's fonts.
             for grant in &spec.grants {
                 let source = grant.source.display().to_string();
                 assert!(!grant.writable, "{name}: {source}");
                 assert!(
-                    ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64"]
-                        .iter()
-                        .any(|root| Path::new(&source).starts_with(root)),
+                    [
+                        "/usr",
+                        "/etc",
+                        "/bin",
+                        "/sbin",
+                        "/lib",
+                        "/lib64",
+                        "/var/cache/fontconfig"
+                    ]
+                    .iter()
+                    .any(|root| Path::new(&source).starts_with(root)),
                     "{name} grants {source}"
                 );
             }
@@ -310,11 +330,9 @@ mod tests {
 
     #[test]
     fn what_is_not_a_profile_says_so() {
-        assert!(
-            load("no-such-profile")
-                .unwrap_err()
-                .contains("is neither a built-in profile (shell, build, workspace)")
-        );
+        assert!(load("no-such-profile").unwrap_err().contains(
+            "is neither a built-in profile (shell, build, workspace, browser, desktop, device)"
+        ));
         let path = std::env::temp_dir().join(format!(
             "rsandbox-profile-mistake-{}.json",
             std::process::id()

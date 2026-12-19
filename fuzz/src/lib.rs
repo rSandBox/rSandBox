@@ -70,4 +70,24 @@ mod declared {
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );
     }
+
+    /// Each built-in profile is a seed of the `profile` target, as its file
+    /// holds it: a profile the program ships is where every run starts.
+    #[test]
+    fn every_built_in_profile_is_a_seed() {
+        for (name, text) in super::profiles::built_in() {
+            let seed = std::fs::read(format!(
+                "{}/corpus/profile/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|why| {
+                panic!("the built-in profile {name} is not a seed of the `profile` target: {why}")
+            });
+            assert_eq!(
+                String::from_utf8_lossy(&seed),
+                *text,
+                "the seed of the built-in profile {name} is not its file"
+            );
+        }
+    }
 }

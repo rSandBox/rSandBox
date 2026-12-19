@@ -14,7 +14,10 @@ release. The cell tests
 need a kernel that lets an ordinary user create a user namespace; where the
 host does not, they say so and skip, and `rsandbox doctor` says why. The tests
 of the network by grant need Landlock ABI version 6 as well, and say why they
-return where there is none.
+return where there is none. The tests of the host's tools (`tests/tools.rs`)
+run each recipe where the tool is on the host and say why they return where
+it is not; with `RSANDBOX_REQUIRE_TOOLS=1` a tool that is missing fails the
+run, so set it on a machine known to have them.
 
 ```console
 $ cargo build
@@ -135,6 +138,16 @@ or a new way for a cell to leave something behind, has to be read there too;
 otherwise `plan` says less than the cell can do, and a rule lets through what
 it should have asked a person about.
 
+**A profile is what its file says.** Each built-in profile is a JSON file in
+`crates/rsandbox/profiles/`, read as any file of a profile is; a unit test
+reads each back and holds it to what a profile may hold
+(`every_built_in_profile_reads_and_grants_no_more_than_it_says`). A copy of
+each is a seed of the `profile` target in `fuzz/corpus/profile/`, and a test
+of the fuzz crate fails when a profile ships without its seed, or with one
+that is not its file. What a tool of the host was found to need goes into the
+file, where a reader of the profile sees it
+([docs/tools.md](docs/tools.md)).
+
 **The server's cell is its command line.** `rsandbox mcp` reads its grants
 once, before the first message, and starts every cell from them:
 `rsandbox run <the server's grants> [--time t] [--cwd d] --result 3 --
@@ -230,6 +243,13 @@ another system, or a graphical interface, is not a change to rSandBox.
   a harness sends, is read in the specification or on the vendor's page
   first, and the page and the day go into
   [docs/integrations.md](docs/integrations.md).
+* **The host's tools** are tested from `tests/tools.rs`: each recipe of
+  [docs/tools.md](docs/tools.md) is run in a cell as that document writes it,
+  through `Cell::profile(name, dir)`, and `tool(what, names)` finds a tool by
+  any of its names or says that it is missing. A change to a recipe is a
+  change to its test and to the document, whose console blocks are run as
+  written before a release. A tool that will not run in a cell is a finding
+  for that document, not a reason to widen a profile.
 * **If your change could cost time**, measure it. A cell starts in about
   three milliseconds and the documents say so with numbers; a change that
   makes that slower needs a reason, and a new number.
@@ -274,6 +294,12 @@ valuable things right now:
   hook: Claude Code, Codex, Gemini CLI, or any other with a client of the
   Model Context Protocol. None was run here, and [docs/integrations.md](docs/integrations.md)
   says, for each, what its page promises and what was not tried.
+* **A report from a machine that has the tools this one had not**: xdotool
+  and scrot, a GPU's render node, a camera, an ALSA control, Playwright or
+  Puppeteer, or an npm the system's places keep.
+  [docs/tools.md](docs/tools.md) lists what was not run; run
+  `RSANDBOX_REQUIRE_TOOLS=1 cargo test --test tools` there and report what
+  passed, with `rsandbox doctor` output and `uname -a`.
 * **Packaging**, and an AppArmor profile for the systems that want one before
   they let a program create a user namespace.
 

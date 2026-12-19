@@ -27,11 +27,12 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 10,525, with 50 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox` | 10,556, with 50 unit tests | none: `#![forbid(unsafe_code)]` in every file |
 | `rsandbox-sys` | 2,908 hand-written, with 21 unit tests, and 1,377 generated | 107 blocks, each with a `// SAFETY:` comment |
 | `tests/cell.rs` | 3,764, 81 tests | none |
-| `tests/mcp.rs`, `tests/hook.rs` | 890 and 458, 15 and 10 tests | none |
-| `fuzz/` | 545, six targets | none |
+| `tests/mcp.rs`, `tests/hook.rs` | 901 and 458, 15 and 10 tests | none |
+| `tests/tools.rs` | 1,149, 10 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
+| `fuzz/` | 624, six targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (three do not, and are named below), says in its
@@ -245,13 +246,15 @@ The check is in continuous integration now, over the whole list.
 * `cargo-deny` (`deny.toml`): licences compatible with AGPL-3.0-or-later only,
   no wildcard dependencies, no unknown sources.
 * Release profile defaults. Built against glibc and stripped, the binary is
-  1,416,488 bytes, dynamically linked (1,188,608 for 0.1.1); what each
+  1,420,072 bytes, dynamically linked (1,188,608 for 0.1.1); what each
   release ships is the static musl binary, its symbols stripped by
   `tools/release.sh`: 869,192 bytes for
   0.1.0, 877,240 for 0.1.1, 1,290,968 for the source of 2026-12-17, which
   reads JSON (profiles, records) and digests (SHA-256), none of which 0.1.1
-  did, and 1,524,480 for that of 2026-12-18, which adds the server, with its
-  threads, and the hooks. With thin LTO and one codegen unit the source of
+  did, 1,524,480 for that of 2026-12-18, which adds the server, with its
+  threads, and the hooks, and 1,528,576 for that of 2026-12-19, which adds
+  the three profiles of the host's tools. With thin LTO and one codegen unit
+  the source of
   2026-12-17 builds 1,213,144 bytes; the profile was left at the toolchain's
   defaults, and the six per cent were not taken, as nothing was measured of
   what LTO does to the start of a cell. The release
@@ -259,8 +262,9 @@ The check is in continuous integration now, over the whole list.
   name: 0.1.0 with 1.100.1. Two runs of the workflow, on two runners and
   from the commit of 0.1.0, built byte-identical tarballs.
 * **The hardening of the binary is the toolchain's, and nothing is set by
-  hand.** Read with `readelf` from the static musl binary on 2026-12-17 and
-  again on 2026-12-18, with the server in it, the same: a
+  hand.** Read with `readelf` from the static musl binary on 2026-12-17,
+  again on 2026-12-18, with the server in it, and on 2026-12-19, with the
+  profiles of the host's tools in it, the same: a
   position-independent executable (ELF type `DYN`), a stack that is not
   executable (`GNU_STACK` is `RW`), and a segment made read-only after
   relocation (`GNU_RELRO`). Not there: a stack protector and the checks of
@@ -285,9 +289,13 @@ drift; a test fails when a module of the program is missing there.
 | `parse` | the options of `rsandbox run`, as the arguments with a NUL between them | no input panics the launcher; what is read is a cell that makes sense: a command, the paths that have to be absolute, a limit of at least a second, port lists in order |
 | `capacity` | the limits of `rsandbox doctor`, eight bytes each | the tightest first, the one that binds is the first, none says it lets fewer cells through |
 | `verify` | a record: any bytes, and records seeded with a whole one, a broken line and a cut-off end | no input panics the reader; a record it finds whole has as many lines as the text holds, each naming a cell and following the one before; the digest it says is last is the SHA-256 of the bytes of the last line, and as a witness it is satisfied; a witness that names another digest is never satisfied |
-| `profile` | a profile: any bytes, and the three built-in ones, one with a mistake, one with a rule that denies and one that asks for a person | whatever is read as a profile has rules a profile may hold; judged over every posture and every kind of residue, its rules decide the same way every time: a cell is denied where a rule for it denies, asked for a person where one asks and nobody approved, and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
+| `profile` | a profile: any bytes, and the six built-in ones, one with a mistake, one with a rule that denies and one that asks for a person | whatever is read as a profile has rules a profile may hold; judged over every posture and every kind of residue, its rules decide the same way every time: a cell is denied where a rule for it denies, asked for a person where one asks and nobody approved, and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
 | `mcp` | one message of a client of the server, as any bytes, and lines seeded with a whole request of each revision | no input panics the server's reader; the answer is one message on one line: an error by one of five codes (a version not spoken says which ones are), or a result in the shape of its own revision and no other; a job is answered in the protocol its request was in, and never is `initialize` the newest one |
 | `hook` | one request of a harness before a tool call, as any bytes, over four cells (a plain one, one that needs a person, one that denies) and both harnesses | no input panics the hook; the answer is one of three: nothing, where the call is not the shell tool's; the same command wrapped in the grants of the hook, with the shell and nothing else changed; or one sentence, with no line break in it, that ends the call. A cell its profile denies is never answered with a command, and one that needs a person is simply allowed by no harness, and asked of only one that can be asked |
+
+Each built-in profile is a seed of the `profile` target, as its file holds
+it, and a test of the fuzz crate fails when a profile ships without its seed
+or with one that is not its file.
 
 On every pull request each target runs for half a minute, so that none can
 rot. Every night each runs for fifteen minutes with the address sanitizer

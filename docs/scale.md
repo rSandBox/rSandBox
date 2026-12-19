@@ -27,6 +27,10 @@ The memory was read as the drop in the kernel's available memory while
 proportional set size of their 4,096 processes was 252 KiB a cell. A real
 command costs what the command costs; nothing above depends on it.
 
+What a cell adds to the host's own tools — a compiler, a package manager, a
+browser, a screen of Xvfb's — is measured in [tools.md](tools.md), under
+"What a cell costs them": no more than the few milliseconds of the building.
+
 ## 2. How many cells a machine holds
 
 The kernel publishes a limit for each thing a cell takes, and `rsandbox doctor`
@@ -166,9 +170,10 @@ harness is installed on this machine (Codex, Claude Code and Gemini CLI were
 looked for). What the vendors say of their own hooks and sandboxes is in
 [the roadmap](roadmap.md) and in [integrations.md](integrations.md); what a
 call through `rsandbox mcp` costs is in
-[architecture](architecture.md#9-what-was-measured); a cell in place of a
-harness's sandbox is the plan's fourth step, and is to be measured there,
-with the harness.
+[architecture](architecture.md#9-what-was-measured); a browser or another
+tool of the host in a cell is the plan's fourth step, done as far as this
+machine's tools go in [tools.md](tools.md). A harness running in one is to be
+measured with the harness.
 
 ## 6. What was not measured
 
@@ -181,3 +186,6 @@ with the harness.
 * The namespace quota reached for real.
 * Many cells asked through the server at once: its cost was measured one
   call at a time.
+* The host's tools on another machine, and those this one has not
+  ([tools.md](tools.md) says which): what a browser costs in a cell was
+  measured on one browser of each of two, here.

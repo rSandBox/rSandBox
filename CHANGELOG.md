@@ -85,10 +85,10 @@ in, a session bus, and files named like `.env`.
 
 **Profiles.** `--profile shell`, `build` or `workspace` is a reviewed set of
 grants to start from, and `--profile FILE` reads a JSON file of the same
-shape. No profile grants a home directory, a socket or the network. A profile
-may carry rules on a cell's posture: one that needs a person refuses the cell
-with exit code `3` unless `--approve` says a person approved it, and one that
-denies refuses it whatever anyone says.
+shape. No profile grants a home directory, a socket, the network or a
+device. A profile may carry rules on a cell's posture: one that needs a
+person refuses the cell with exit code `3` unless `--approve` says a person
+approved it, and one that denies refuses it whatever anyone says.
 
 **A server for every agent harness.** `rsandbox mcp` speaks the Model
 Context Protocol on the standard streams, for any harness with a client of
@@ -126,6 +126,27 @@ harness, and the servers it is told of.
 pipes, in both revisions of the protocol, and ten feed each hook a request
 shaped as its harness sends one. Two more are fuzzed, the reader of the
 server and the hook: six targets, from four.
+
+**The host's tools in cells.** Three more profiles — `browser`, `desktop` and
+`device` — carry what the recipes of [docs/tools.md](docs/tools.md) were
+found to need: a shell and a build; cargo, pip and npm with no network and no
+directory of any user's; a browser without a display; a screen of the cell's
+own; a device by name. Each recipe is a test, run where the host has the
+tool, and what could not be run here is said there. What they found:
+
+* A browser that has the network needs `--listen`: it listens on a socket of
+  its own at its start, and dies without a word when a cell refuses it.
+* Without the cache of the system's fonts a browser reads every font again
+  at each start — 1,101 ms here, against 329 with it — so `browser` and
+  `desktop` grant it where the system has it.
+* npm cannot read a cache it cannot write, so none of the host's is shared
+  with it: what it installs is a tarball of the workspace.
+* A group of the user's still counts in a cell: a device the group may open,
+  the cell opens when it is granted.
+
+**The suite grows again.** 187 tests, from 177: ten run the recipes in cells.
+`RSANDBOX_REQUIRE_TOOLS=1` makes a tool the host has not a failure, on a
+machine known to have them.
 
 **One more dependency.** `sha2`, for the digests of the chain: four direct
 dependencies, from three.

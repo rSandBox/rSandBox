@@ -1,0 +1,22 @@
+{
+  "description": "A program that uses a device granted beside it by name: a camera, the render node of a GPU, an ALSA control. The system's programs, and never a whole /dev. What a device does leaves residue, so a person approves the cell.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "pids": 512,
+  "rules": [
+    {
+      "effect": "allow",
+      "posture": ["nothing-to-undo", "file-reversible"]
+    },
+    {
+      "effect": "require_approval",
+      "posture": ["has-residue"],
+      "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that."
+    }
+  ]
+}

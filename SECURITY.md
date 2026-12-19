@@ -78,6 +78,13 @@ The interesting failures are the ones that break the promise quietly:
   for the few milliseconds before its options are read. `rsandbox plan` is a
   look at names, not a search. These are in the README under "Limits,
   stated plainly". Improving them is a pull request, not a vulnerability.
+- **A browser in a cell on the cell's sandbox alone.** Chromium is started
+  there with `--no-sandbox`, because the cell refuses it a namespace of its
+  own: the cell confines the browser and every renderer it forks as one, and
+  does not separate them from each other, as Chromium's own sandbox would
+  ([docs/tools.md](docs/tools.md)). A browser with the network has `--listen`
+  with it, and the limit above. A renderer that stays inside the cell has done
+  what every program in a cell may.
 - **A cell using up the host's resources** when its caller gave it no
   `--time`, no `--pids` and a writable grant with no quota behind it. There
   are no limits on processor time or memory yet, as the README says; what a
@@ -113,6 +120,12 @@ surprising:
   measured on those two kernels only ([architecture](docs/architecture.md),
   section 11). A cell with a network grant that reaches a port it was not
   granted, or listens without `--listen`, on any kernel is a vulnerability.
+- **The recipes for the host's tools ran on one machine**: x86-64 on kernel
+  6.18, with the tools a Kali Linux has ([docs/tools.md](docs/tools.md)). The
+  profiles `browser`, `desktop` and `device` carry what those tools needed
+  there, and a browser is the largest program a cell has been tested with.
+  What was not run is listed in that document; a report from a machine that
+  has those tools is welcome, as is one of a tool that will not run in a cell.
 - The path that lets the kernel itself close the sockets of a read-only grant
   needs Landlock ABI 9 (Linux 7.1). It is written from the kernel's
   documentation and has not been run on such a kernel. If you have one, please
