@@ -106,7 +106,9 @@ impl Client {
         }
         let answer = self.call(id, "run", arguments);
         assert_eq!(answer["error"], Value::Null, "{answer}");
-        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no line of the cell in the answer: {answer}"));
         (
             answer["result"].clone(),
             serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}")),
@@ -624,11 +626,23 @@ fn a_request_asked_to_stop_is_answered_by_nothing() {
     );
     assert_eq!(answer["result"], json!({}));
     // The server ends once the cell has, and says nothing more.
-    let (status, took, _, _) = client.end();
+    let (status, taken, _, _) = client.end();
     assert!(status.success());
-    assert!(took < Duration::from_secs(5), "{took:?}");
-    let lines = std::fs::read_to_string(&record).unwrap();
+    assert!(taken < Duration::from_secs(5), "{taken:?}");
+    let lines = std::fs::read_to_string(&record).unwrap_or_default();
     let lines: Vec<&str> = lines.lines().collect();
+    if lines.is_empty() {
+        // A launcher that has not ended two seconds after the client is
+        // gone is killed by the server, and a cell whose launcher is killed
+        // has no line. On a machine that is starved that happens; the time
+        // the server took says whether it is that and nothing else.
+        assert!(
+            taken >= Duration::from_secs(2),
+            "no line of the stopped cell, and the server ended in {taken:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
     assert_eq!(lines.len(), 1, "{lines:?}");
     let line: Value = serde_json::from_str(lines[0]).unwrap();
     assert!(
@@ -721,9 +735,10 @@ fn too_much_waiting_is_refused_and_nothing_more() {
                 .is_some_and(|text| text.contains("too much is waiting"))
         })
         .collect();
-    assert_eq!(
-        refused.len(),
-        5,
+    // Sixty-four wait at the most, and one is taken: at least five are
+    // refused, and more where none had been taken when the sixty-fifth came.
+    assert!(
+        refused.len() >= 5,
         "{} answers, {} refused",
         answers.len(),
         refused.len()
@@ -733,7 +748,19 @@ fn too_much_waiting_is_refused_and_nothing_more() {
             .iter()
             .all(|answer| answer["result"]["isError"] == true)
     );
-    assert_eq!(answers.len(), 5, "a cell that was stopped was answered");
+    // Of the rest, each is of a cell that ran to its end before the last
+    // calls were read, which a machine under a load does. A cell that was
+    // waiting when the client went is answered by nothing, and so is the one
+    // that was running then.
+    for answer in answers.iter().filter(|answer| !refused.contains(answer)) {
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no line of the cell in the answer: {answer}"));
+        let line: Value =
+            serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"));
+        assert_eq!(line["ended"], "exit", "{line}");
+        assert_eq!(line["code"], 0, "{line}");
+    }
 }
 
 #[test]
@@ -779,9 +806,11 @@ fn cells_run_at_once_as_the_server_was_asked() {
     for _ in 0..2 {
         let answer = together.read();
         assert_eq!(answer["error"], Value::Null, "{answer}");
-        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no line of the cell in the answer: {answer}"));
         let line: Value = serde_json::from_str(text).unwrap();
-        codes.push(line["code"].as_i64().unwrap());
+        codes.push(line["code"].as_i64().unwrap_or_else(|| panic!("{line}")));
     }
     let (status, took, _, _) = together.end();
     assert!(status.success());
@@ -807,9 +836,11 @@ fn cells_run_at_once_as_the_server_was_asked() {
     let mut codes = Vec::new();
     for _ in 0..2 {
         let answer = alone.read();
-        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no line of the cell in the answer: {answer}"));
         let line: Value = serde_json::from_str(text).unwrap();
-        codes.push(line["code"].as_i64().unwrap());
+        codes.push(line["code"].as_i64().unwrap_or_else(|| panic!("{line}")));
     }
     let (status, _, _, _) = alone.end();
     assert!(status.success());

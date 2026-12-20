@@ -27,15 +27,16 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 10,556, with 50 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 2,908 hand-written, with 21 unit tests, and 1,377 generated | 107 blocks, each with a `// SAFETY:` comment |
+| `rsandbox` | 17,974, with 106 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 3,367 hand-written, with 24 unit tests, and 1,377 generated | 121 blocks, each with a `// SAFETY:` comment |
 | `tests/cell.rs` | 3,764, 81 tests | none |
-| `tests/mcp.rs`, `tests/hook.rs` | 901 and 458, 15 and 10 tests | none |
-| `tests/tools.rs` | 1,149, 10 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
-| `fuzz/` | 624, six targets | none |
+| `tests/gate.rs` | 1,598, 15 tests: the gate, from the outside | none |
+| `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
+| `tests/tools.rs` | 1,491, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
+| `fuzz/` | 1,058, seven targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
-function wraps one call (three do not, and are named below), says in its
+function wraps one call (four do not, and are named below), says in its
 documentation what the kernel does, and carries its justification on the
 block:
 
@@ -110,6 +111,31 @@ moved with them. With them, a launcher ends with the server however the
 server went, killed included, and its cell with it; a test kills the server
 with `SIGKILL` and finds none of its cells left.
 
+**The fourteen blocks the gate needed, and why each call is made.** The gate
+of a cell (`--reach`) listens in the cell's network namespace and connects
+from the launcher's, and three things are done there that the standard
+library does not. A stream pair of the Unix family whose ends close at
+`exec` is the channel the listeners come over: `socketpair`, and the two
+descriptors made owned (`pair`, three blocks). A listener is handed over
+that pair in a message of its own, by the stage to the launcher, as `sendmsg`
+with a control message (`hand_over`: a zeroed message header, the header of
+the control message written in the buffer, and the call: three blocks), and
+taken there (`take_over`: a zeroed header, `recvmsg`, and the descriptor read
+out of the control message: three blocks). A connection is started without
+waiting, on a socket made with `SOCK_NONBLOCK`, so that the launcher's one
+wait sees to every connection at once (`start_connection`: `socket`,
+`connect`, and `close` where it did not start: three blocks;
+`why_not_connected`: `getsockopt` for `SO_ERROR`, one block). The address is
+put in the form the calls take in three more blocks, which stood in `mod.rs`
+before and are counted there no longer: a zeroed `sockaddr_storage`, and its
+casting to the record of either version of the internet protocol. One block
+more is in `signal.rs`: `poll`, in `wait_with`, which waits for every
+descriptor the gate has at once. Fourteen more, then, and the table says
+121. `start_connection` is the fourth function in the crate that is not one
+call. A unit test hands two listeners over a pair and reads their ports at
+the other end; the scenes drive the gate itself, which is where every one of
+these calls is made from, with nothing unsafe in it.
+
 **The lints that hold it.** Workspace-wide: `unsafe_code = "forbid"`,
 `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`,
 `unwrap_used = "warn"`, `expect_used = "warn"`; in the crate of raw calls,
@@ -125,7 +151,9 @@ The ratchet found something on its first run: the table said 88 and the
 sources had 89, two blocks on one line having been counted once by hand. On
 2026-12-17, after the record was built, it found the table four short again,
 and on 2026-12-18, after the server was built, six short. This is why the
-table says 107, and the two paragraphs above say what the ten are for.
+table said 107. On 2026-12-19, after the gate was built, it said fourteen
+more than that, each with its reason: the paragraph above says what they
+are for, and the table says 121.
 
 ## 3. The playbook, as practised
 
@@ -237,11 +265,29 @@ the request number passed to `ioctl` is an `int` with musl and an `unsigned
 long` with glibc, so `libc::SIOCGIFFLAGS` had to be cast to `libc::Ioctl`.
 The check is in continuous integration now, over the whole list.
 
+It had to be learned twice. The gate came in a day of changes to the raw
+calls, and each was checked on this machine alone; the static binary, which
+is what a release ships, was built at the end of the day and did not
+compile. The lengths of a message header and of the header of a control
+message are of one width with glibc and of another with musl, and eight
+lines of the gate's took them for one. Each is a cast to the width of the
+place now, which is neither. Every target is checked after each change to a
+raw call, and not only when a stage is done.
+
 ## 6. Toolchain
 
 * Stable Rust, edition 2024, `rust-version = "1.85"`; built and measured with
   1.97.1 here. Continuous integration, and so every release, builds with the
   stable of that day, which the release notes name: 1.100.1 on 2026-12-17.
+* **The oldest Rust the project builds with is checked, not only said.**
+  `rust-version = "1.85"` was not true on 2026-12-19: since the record was
+  built, four conditions of the kind Rust 1.88 added had been written, one
+  in the tests before it and three in the program, and nothing had compiled
+  the source with 1.85. They are written as they were before 1.88; the
+  workspace and the fuzz crate are compiled with Rust 1.85.0, every target,
+  before each stage is committed; and continuous integration installs
+  1.85.0 and does the same, so that the next one is found by a machine and
+  not by hand.
 * `rustfmt`, and `clippy` with `-D warnings`, in both profiles.
 * `cargo-deny` (`deny.toml`): licences compatible with AGPL-3.0-or-later only,
   no wildcard dependencies, no unknown sources.
@@ -252,8 +298,9 @@ The check is in continuous integration now, over the whole list.
   0.1.0, 877,240 for 0.1.1, 1,290,968 for the source of 2026-12-17, which
   reads JSON (profiles, records) and digests (SHA-256), none of which 0.1.1
   did, 1,524,480 for that of 2026-12-18, which adds the server, with its
-  threads, and the hooks, and 1,528,576 for that of 2026-12-19, which adds
-  the three profiles of the host's tools. With thin LTO and one codegen unit
+  threads, and the hooks, 1,528,576 for that of 2026-12-19, which adds
+  the three profiles of the host's tools, and 1,741,568 bytes for that of the
+  same day with the gate in it. With thin LTO and one codegen unit
   the source of
   2026-12-17 builds 1,213,144 bytes; the profile was left at the toolchain's
   defaults, and the six per cent were not taken, as nothing was measured of
@@ -264,7 +311,7 @@ The check is in continuous integration now, over the whole list.
 * **The hardening of the binary is the toolchain's, and nothing is set by
   hand.** Read with `readelf` from the static musl binary on 2026-12-17,
   again on 2026-12-18, with the server in it, and on 2026-12-19, with the
-  profiles of the host's tools in it, the same: a
+  profiles of the host's tools in it and once more with the gate, the same: a
   position-independent executable (ELF type `DYN`), a stack that is not
   executable (`GNU_STACK` is `RW`), and a segment made read-only after
   relocation (`GNU_RELRO`). Not there: a stack protector and the checks of
@@ -292,6 +339,7 @@ drift; a test fails when a module of the program is missing there.
 | `profile` | a profile: any bytes, and the six built-in ones, one with a mistake, one with a rule that denies and one that asks for a person | whatever is read as a profile has rules a profile may hold; judged over every posture and every kind of residue, its rules decide the same way every time: a cell is denied where a rule for it denies, asked for a person where one asks and nobody approved, and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
 | `mcp` | one message of a client of the server, as any bytes, and lines seeded with a whole request of each revision | no input panics the server's reader; the answer is one message on one line: an error by one of five codes (a version not spoken says which ones are), or a result in the shape of its own revision and no other; a job is answered in the protocol its request was in, and never is `initialize` the newest one |
 | `hook` | one request of a harness before a tool call, as any bytes, over four cells (a plain one, one that needs a person, one that denies) and both harnesses | no input panics the hook; the answer is one of three: nothing, where the call is not the shell tool's; the same command wrapped in the grants of the hook, with the shell and nothing else changed; or one sentence, with no line break in it, that ends the call. A cell its profile denies is never answered with a command, and one that needs a person is simply allowed by no harness, and asked of only one that can be asked |
+| `gate` | what a caller says with `--reach` and what a cell says to the gate: any bytes, and 75 seeds. The first byte says which reader the rest is for | no input panics the gate's readers; a rule read whole is said as it was spelled and grants what it says and nothing else; an address is on the public internet exactly where tables of the target's own, the IANA registries', say it is, whatever way it is written; a reader that says a request is whole says so of it and of whatever is added after it, and waits for its beginnings, every one of a short head; a request carried as it is goes on with a first line in the form a server takes from one of its own, its fields as they came, and a body read past one way only; `Host` is the place the request asks for |
 
 Each built-in profile is a seed of the `profile` target, as its file holds
 it, and a test of the fuzz crate fails when a profile ships without its seed
@@ -339,6 +387,31 @@ allowance. A target is run over its seeds before it is let loose now
 (`-runs=0`). The run after, the same way, took 1,512,656 inputs on `mcp`
 and 2,615,368 on `hook`, in ninety seconds each, and none of the six found
 anything.
+
+The seventh target, `gate`, came with the gate on 2026-12-19. Its tables of
+what is not on the public internet are written again in the target, from the
+IANA registries, and not shared with the gate. A first run by hand took
+77,859 inputs in six minutes and found nothing in the gate, and two faults
+in the oracle's own tables, where a prefix had been typed wrong twice. When
+the head of a request came to be read whole, with its fields, the fuzzer
+stopped three times in its first seconds, each time on a claim of the
+oracle's that was not true: that the head it reads is the tail of the bytes
+it was given, where its first line is shorter by the address taken out; and
+that a first line ends within 128 bytes, where a path may be as long as the
+head. A fourth went down sixty thousand inputs into a later run: that no
+`://` is in the first line carried to the server, where a query is the
+program's own and may hold an address. A fifth was the gate's own, found in
+a corpus of the first runs of the day: a rule written as an address of the
+fourth version with a full stop at the end was read as a name, since an
+address is read without the stop and a name with one; said as the record
+says it, it read back as an address. Such an address is that address now,
+in a rule as in a request. Each is a seed now. One input was
+called slow: the oracle looked at every beginning of a head that is read
+whole, to see that the gate waits for it, and under the sanitizer that
+grows with the square of the head (a head of 8 KiB takes a second). It is
+the oracle's own doing, and not the gate's: it looks at every beginning of
+a short head now, one in sixty-five of a long one, and the last four.
+The last run before the stage was committed took 371,182 inputs in seven minutes under the sanitizer, 881 a second on a machine that was carrying the work of another, with no input slower than a second, and found nothing; the corpus it grew, 3,279 units, is kept from run to run.
 That a fuzzer finds nothing in minutes says little; the nightly run is where
 it is meant to add up.
 
@@ -355,6 +428,10 @@ shapes the kernel writes.
 * `cargo-deny` is run by hand before a release, not in continuous
   integration, and nothing checks the dependencies against a database of
   known vulnerabilities.
+* The gate reads requests and not answers: a request sent for another place
+  before the answer to the one before it came moves the connection there,
+  and that answer is lost. Nothing sound can come of the two
+  ([architecture](architecture.md), section 6).
 
 ## 9. Sources
 

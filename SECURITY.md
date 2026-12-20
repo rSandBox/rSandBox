@@ -60,9 +60,17 @@ The interesting failures are the ones that break the promise quietly:
   whose cell its profile needs a person for, or denies, with anything but a
   question to a person or a refusal.
 - A launcher, or a cell, of `rsandbox mcp` outliving the server.
+- A cell that reaches through a gate (`--reach`) reaching what no rule names:
+  by address, by name, by what a name resolves to, through any of the three
+  ways a program asks a proxy, through a lookup of a name it was not
+  granted, or without asking the gate at all. Or the gate carrying a byte of
+  what went across into a record, a line of `--result`, or the journal.
 
 ## What is not in scope
 
+- **A gate that reads inside TLS**, and so one that holds a cell to a
+  single name on an address a shared server serves only over plain HTTP: a
+  rule names an address ([README](README.md), "Limits, stated plainly").
 - **An exploit of the Linux kernel itself.** The kernel is shared with the
   host. A cell was never meant to survive one.
 - **What the launcher's caller hands over on purpose.** A writable grant is
@@ -139,6 +147,14 @@ surprising:
   sender's command line, and that it keeps that command line as plain text.
   Another version may behave differently, and a difference would show as a
   line missing its sender, or as arguments in the journal.
+- **The gate has run on one machine**: x86-64 on kernel 6.18, in WSL2, with
+  `curl`, `pip`, `npm`, Python's `urllib` and the suite's own programs as
+  its clients. The
+  table of what is not on the public internet is the IANA registries' as
+  read on 19 December 2026: a name that resolves to an address outside it is
+  reached, as any public address is. What a gate costs was measured with
+  the machine loaded ([docs/scale.md](docs/scale.md)). A report from a
+  program that will not reach through the gate is welcome.
 
 ## Supported versions
 

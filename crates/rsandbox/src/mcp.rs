@@ -816,12 +816,12 @@ fn run_args(server: &Server, arguments: Option<&Value>) -> Result<RunArgs, Strin
                 .and_then(|seconds| u32::try_from(seconds).ok())
                 .filter(|seconds| *seconds >= 1)
                 .ok_or("'time' is a whole number of seconds from 1")?;
-            if let Some(most) = server.spec.time_limit
-                && seconds > most
-            {
-                return Err(format!(
-                    "'time' is at most {most}, the limit of this server's cell"
-                ));
+            if let Some(most) = server.spec.time_limit {
+                if seconds > most {
+                    return Err(format!(
+                        "'time' is at most {most}, the limit of this server's cell"
+                    ));
+                }
             }
             Some(seconds)
         }

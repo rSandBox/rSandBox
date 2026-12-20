@@ -10,6 +10,7 @@
 //! The numbers of the calls are in [`syscalls`], one row per machine
 //! architecture, generated from the kernel's own tables.
 
+pub mod gate;
 pub mod landlock;
 pub mod seccomp;
 pub mod signal;
@@ -134,6 +135,10 @@ pub const ENOSPC: i32 = libc::ENOSPC;
 pub const EAGAIN: i32 = libc::EAGAIN;
 /// `ENOMEM`: out of memory.
 pub const ENOMEM: i32 = libc::ENOMEM;
+/// `EMFILE`: this process holds all the descriptors it may.
+pub const EMFILE: i32 = libc::EMFILE;
+/// `ENFILE`: the system holds all the descriptors it may.
+pub const ENFILE: i32 = libc::ENFILE;
 /// `SIGTERM`: the signal that asks a process to end.
 pub const SIGTERM: libc::c_int = libc::SIGTERM;
 /// `SIGINT`: what Ctrl-C sends.
@@ -454,38 +459,7 @@ pub enum FastOpen {
 /// socket that was never connected. Where nothing refuses the call, the kernel
 /// starts a connection to `address`. Says what the call answered.
 pub fn fast_open(socket: &OwnedFd, address: SocketAddr, way: FastOpen) -> io::Result<usize> {
-    // SAFETY: a zeroed `sockaddr_storage` is a valid value for the kernel to read.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let length = match address {
-        SocketAddr::V4(four) => {
-            // SAFETY: a `sockaddr_in` fits in a `sockaddr_storage` and is
-            // written here field by field.
-            let sin = unsafe {
-                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>()
-            };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = address.port().to_be();
-            sin.sin_addr = libc::in_addr {
-                s_addr: u32::from_ne_bytes(four.ip().octets()),
-            };
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
-        }
-        SocketAddr::V6(six) => {
-            // SAFETY: a `sockaddr_in6` fits in a `sockaddr_storage` and is
-            // written here field by field.
-            let sin = unsafe {
-                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
-            };
-            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin.sin6_port = address.port().to_be();
-            sin.sin6_addr = libc::in6_addr {
-                s6_addr: six.ip().octets(),
-            };
-            sin.sin6_flowinfo = six.flowinfo();
-            sin.sin6_scope_id = six.scope_id();
-            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
-        }
-    };
+    let (_, mut storage, length) = gate::raw_address(&address);
     let byte = b"x";
     let mut vector = libc::iovec {
         iov_base: byte.as_ptr() as *mut libc::c_void,

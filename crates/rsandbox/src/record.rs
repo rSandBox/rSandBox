@@ -29,6 +29,10 @@
 //! drops what passes its rate limit, without a word to the sender. Journald
 //! notes the sender's command line too; by then the launcher's says nothing
 //! of the command, which [`sys::hide_command_line`] saw to.
+//!
+//! Where a cell reaches through a gate, each connection its program makes is
+//! a line of its own, kept as the connection ends: [`Connection`]. The lines
+//! of the connections come before the line about the cell, in the same chain.
 
 use crate::notice::Line;
 use rsandbox_sys::linux as sys;
@@ -41,8 +45,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// The shape of a line, so that a reader knows what it holds. A reader
-/// refuses a line of a later shape.
-pub const SCHEMA: u32 = 1;
+/// refuses a line of a later shape. The line about a cell has shape
+/// [`CELL`], 1. The line about a connection through a cell's gate has shape
+/// 2, the latest: a reader of a version before the gate refuses it, rather
+/// than saying whole of a record whose lines it does not know.
+pub const SCHEMA: u32 = 2;
+
+/// The shape of the line about a cell.
+pub const CELL: u32 = 1;
 
 /// Where journald takes what programs send it.
 const JOURNAL: &str = "/run/systemd/journal/socket";
@@ -352,7 +362,7 @@ impl Entry {
     ) -> Self {
         let (started, ended_at) = between;
         Self {
-            schema: SCHEMA,
+            schema: CELL,
             launcher,
             program: command
                 .first()
@@ -380,12 +390,134 @@ impl Entry {
 
     /// The line as it is written, and its digest.
     pub fn line(&self) -> io::Result<(String, String)> {
-        let text = serde_json::to_string(self)
-            .map_err(|error| io::Error::other(format!("cannot put the record in JSON: {error}")))?;
-        debug_assert!(!text.contains('\n'));
-        let digest = digest(text.as_bytes());
-        Ok((text, digest))
+        as_line(self)
     }
+}
+
+/// One line of the record about one connection a program of a cell made
+/// through its gate: what was asked for, what was reached, how much went
+/// across, and how it ended. As everywhere in the record, never what went
+/// across. The name asked for is kept as it was spelled: the rules of the
+/// gate name it too, and a line that digested it would say nothing of where
+/// the cell reached.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Connection {
+    /// The shape of the line: [`SCHEMA`].
+    pub schema: u32,
+    /// `connection`: what tells the line from the one about a cell.
+    pub kind: String,
+    /// The cell whose program made the connection.
+    pub cell: String,
+    /// The SHA-256 of the line before this one; `None` for the first line
+    /// of a file.
+    pub prev: Option<String>,
+    /// When the connection ended.
+    pub at: Moment,
+    /// How the program asked: `socks`, `connect` or `http`.
+    pub via: String,
+    /// What was asked for, as it was asked: `HOST:PORT`, a name or an
+    /// address, whatever came of it.
+    pub asked: Option<String>,
+    /// The name asked for, when it asked by name.
+    pub name: Option<String>,
+    /// The port asked for, when one was.
+    pub port: Option<u16>,
+    /// The address that was reached, when one was.
+    pub address: Option<String>,
+    /// `closed`, `refused`, `failed`, `cut` (the cell ended with it open),
+    /// or `moved`: the program asked for another place on the same
+    /// connection, and the gate let go of this one for that request.
+    pub ended: String,
+    /// Why it was refused, or why it failed.
+    pub why: Option<String>,
+    /// How long it was open.
+    pub ms: u64,
+    /// What went from the cell to the other side.
+    pub sent: u64,
+    /// What came the other way.
+    pub received: u64,
+    /// How many requests of the web the gate read on it: `0` on a tunnel.
+    pub requests: u64,
+}
+
+impl Connection {
+    /// The line about a connection that ended, kept for the cell `kept` is
+    /// for, following the line whose digest is `prev`.
+    pub fn new(
+        kept: &Connections,
+        ended: &crate::gate::Ended,
+        prev: Option<String>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            schema: SCHEMA,
+            kind: String::from("connection"),
+            cell: kept.cell.clone(),
+            prev,
+            at: now()?,
+            via: ended.via.said().to_string(),
+            asked: ended.asked.clone(),
+            name: ended.name.clone(),
+            port: ended.port,
+            address: ended.reached.map(|reached| reached.to_string()),
+            ended: ended.ended.to_string(),
+            why: ended.why.clone(),
+            ms: ended.ms,
+            sent: ended.sent,
+            received: ended.received,
+            requests: ended.requests,
+        })
+    }
+
+    /// The line as it is written, and its digest.
+    pub fn line(&self) -> io::Result<(String, String)> {
+        as_line(self)
+    }
+}
+
+/// The record of one cell's connections: where the line about each is kept,
+/// and whether it goes to journald as well.
+#[derive(Debug, Clone)]
+pub struct Connections {
+    path: PathBuf,
+    cell: String,
+    journal: bool,
+}
+
+impl Connections {
+    /// The connections of the cell `cell`, kept in the record at `path`, and
+    /// in journald as well where `journal` says so.
+    pub fn of(path: &Path, cell: &str, journal: bool) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            cell: cell.to_string(),
+            journal,
+        }
+    }
+
+    /// Keep the line about one connection: in the record, in one write, and
+    /// in journald where that was asked. The record is held for as long as
+    /// the one line takes.
+    pub fn keep(&self, ended: &crate::gate::Ended) -> io::Result<Appended> {
+        let appended = Record::open(&self.path)?.append_following(|prev| {
+            Connection::new(self, ended, prev)?
+                .line()
+                .map(|(text, _)| text)
+        })?;
+        if self.journal {
+            send_to_journal_while_alive(&appended.text)?;
+        }
+        Ok(appended)
+    }
+}
+
+/// A line of the record as it is written, and its digest: one object of JSON,
+/// on one line.
+fn as_line<T: Serialize>(line: &T) -> io::Result<(String, String)> {
+    let text = serde_json::to_string(line)
+        .map_err(|error| io::Error::other(format!("cannot put the record in JSON: {error}")))?;
+    debug_assert!(!text.contains('\n'));
+    let digest = digest(text.as_bytes());
+    Ok((text, digest))
 }
 
 /// The kind of digest an argument is given, for `rsandbox digest`, so that
@@ -469,16 +601,37 @@ impl Record {
     }
 
     /// Append the entry and let go of the record.
-    pub fn append(mut self, entry: &Entry) -> io::Result<Appended> {
-        let (text, digest) = entry.line()?;
+    pub fn append(self, entry: &Entry) -> io::Result<Appended> {
+        let (text, _) = entry.line()?;
+        self.write(&text)
+    }
+
+    /// Append a line that follows the last one, and let go of the record.
+    /// `make` is given the digest of the last line, `None` where the record
+    /// holds none yet, and gives the line.
+    pub fn append_following(
+        mut self,
+        make: impl FnOnce(Option<String>) -> io::Result<String>,
+    ) -> io::Result<Appended> {
+        let prev = self.last()?;
+        let text = make(prev)?;
+        self.write(&text)
+    }
+
+    fn write(mut self, text: &str) -> io::Result<Appended> {
+        debug_assert!(!text.contains('\n'));
         // In one write, with its end: a line is in the record whole, or not
         // at all, whatever ends the launcher.
-        let mut line = text.clone().into_bytes();
+        let mut line = text.as_bytes().to_vec();
         line.push(b'\n');
         self.file
             .write_all(&line)
             .map_err(|error| said(&self.path, error))?;
-        Ok(Appended { text, digest })
+        let digest = digest(text.as_bytes());
+        Ok(Appended {
+            text: text.to_string(),
+            digest,
+        })
     }
 }
 
@@ -582,6 +735,21 @@ const STAY_FOR_JOURNAL: std::time::Duration = std::time::Duration::from_millis(5
 /// [`JOURNAL_LINE_MAX`], nor any beyond its rate limit: this says that the
 /// datagram was handed over, and no more.
 pub fn send_to_journal(line: &str) -> io::Result<()> {
+    give_to_journal(line)?;
+    std::thread::sleep(STAY_FOR_JOURNAL);
+    Ok(())
+}
+
+/// The same, without the stay: for a line sent while its sender goes on
+/// living, as each connection's is. Journald finds the sender when it gets
+/// round to the datagram, and the sender is there to be found.
+pub fn send_to_journal_while_alive(line: &str) -> io::Result<()> {
+    give_to_journal(line)
+}
+
+/// Hand the line to journald as one datagram, in the format it takes from
+/// programs.
+fn give_to_journal(line: &str) -> io::Result<()> {
     let said =
         |error: io::Error| io::Error::other(format!("cannot send the line to journald: {error}"));
     if line.len() > JOURNAL_LINE_MAX {
@@ -601,7 +769,6 @@ pub fn send_to_journal(line: &str) -> io::Result<()> {
     let socket = std::os::unix::net::UnixDatagram::unbound().map_err(said)?;
     socket.connect(JOURNAL).map_err(said)?;
     socket.send(datagram.as_bytes()).map_err(said)?;
-    std::thread::sleep(STAY_FOR_JOURNAL);
     Ok(())
 }
 

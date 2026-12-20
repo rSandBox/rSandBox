@@ -227,13 +227,13 @@ pub fn show(args: &[OsString]) -> ExitCode {
     let Some(file) = file else {
         return usage("the record to read is needed, as rsandbox verify FILE".to_string());
     };
-    if let Some(expected) = &expected
-        && !is_digest(expected)
-    {
-        return usage(format!(
-            "--expect-last takes the digest of a line, 64 digits of hexadecimal, not \
-             '{expected}'"
-        ));
+    if let Some(expected) = &expected {
+        if !is_digest(expected) {
+            return usage(format!(
+                "--expect-last takes the digest of a line, 64 digits of hexadecimal, not \
+                 '{expected}'"
+            ));
+        }
     }
     let read = std::fs::read_to_string(&file).map_err(|error| Fault::Unreadable {
         why: format!("cannot read the record '{file}': {error}"),

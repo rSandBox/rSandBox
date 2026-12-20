@@ -26,6 +26,9 @@ $ cargo test --release
 $ cargo fmt --all --check
 $ cargo clippy --locked --all-targets -- -D warnings
 $ cargo clippy --locked --release --all-targets -- -D warnings
+$ rustup toolchain install 1.85.0 --profile minimal --no-self-update
+$ cargo +1.85.0 check --locked --all-targets             # the oldest Rust the project builds with
+$ cargo +1.85.0 check --locked --manifest-path fuzz/Cargo.toml --all-targets
 $ cargo test --locked --manifest-path fuzz/Cargo.toml   # the fuzz crate builds the program by path
 $ python3 -I tools/unsafe-count.py                      # the count of `unsafe` blocks is held
 ```

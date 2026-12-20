@@ -309,7 +309,7 @@ pub(crate) fn read(plan: &Plan) -> io::Result<Reading> {
             }
         }
     }
-    if plan.network.is_some() {
+    if plan.network.is_some() || plan.gate.is_some() {
         reading.residue.push("network");
     }
     reading.residue.sort_unstable();
@@ -518,13 +518,13 @@ fn credentials_reached(plan: &Plan) -> Vec<Credential> {
 fn files_of_secrets(plan: &Plan) -> Vec<Credential> {
     let mut found = Vec::new();
     let mut note = |entry: &std::fs::DirEntry| {
-        if let Some(name) = entry.file_name().to_str()
-            && named_like_secrets(name)
-        {
-            found.push(Credential {
-                path: entry.path().display().to_string(),
-                what: "a file named like a store of environment secrets".to_string(),
-            });
+        if let Some(name) = entry.file_name().to_str() {
+            if named_like_secrets(name) {
+                found.push(Credential {
+                    path: entry.path().display().to_string(),
+                    what: "a file named like a store of environment secrets".to_string(),
+                });
+            }
         }
     };
     for grant in &plan.grants {

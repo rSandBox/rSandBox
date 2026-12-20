@@ -148,6 +148,121 @@ tool, and what could not be run here is said there. What they found:
 `RSANDBOX_REQUIRE_TOOLS=1` makes a tool the host has not a failure, on a
 machine known to have them.
 
+**The network by name, through a gate.** `--reach RULE` names destinations,
+a domain with everything under it or a range of addresses, with a port or
+without, and the cell keeps a network of its own: it cannot send a packet
+anywhere by itself, and asks a gate in the launcher for every connection.
+The gate speaks as a proxy does, over HTTP in absolute form, `CONNECT` and
+the fifth version of the protocol named after socks, so that a program which
+finds `HTTP_PROXY` in its environment needs no change; under TLS it carries
+bytes it does not read. A name is looked at before it is looked up, an
+address needs a rule for its range, and what a granted name resolves to is
+reached only where it is on the public internet or its range is granted too.
+The cell's `/proc/net` shows none of the host's sockets. Needs Linux 6.12
+and both locks; not with `--net`, `--listen` or `--udp`.
+
+**A line for every connection.** With `--reach` and `--record`, each
+connection is a line (`schema` 2) on the same chain: how it was asked, the
+name and the port, the address reached, how it ended (`closed`, `refused`,
+`failed` or `cut`), why, how long, and how many bytes each way; never what
+went across. `--send-journal` copies each to journald. A gate that cannot
+keep a line closes itself and the cell is ended, with the exit `125`.
+
+**Found by hand, after fourteen tests in cells had passed.** `pip` and `npm`
+were tried through the gate against a registry of the suite's own, over
+plain HTTP, and both failed. A program that keeps a connection sends its
+second request in the form a proxy is asked in, and the gate had read only
+the first request of a connection: every request after it went on unread,
+not rewritten, so that servers which take only their own form answered
+nothing; not judged by the rules; not in the record. The gate reads a
+connection of the web that the program keeps request by request now, as it
+read the first; `Host` has to be the place the request asks for; a request
+for another place that a rule names moves the connection, and the line of
+the place it left says `moved`; and each line says how many requests it
+read. It is a test of the tools now, with `pip`, `npm` and Python's
+`urllib` as the clients, and a test in cells; fifteen scenes drive it in
+process.
+
+**Found by reading the gate once more, after all of that was green.** A
+request for another place on a kept connection whose move could not happen
+at once (all was not given to the place before, or that place was not
+reached yet) waited; but what came after its head in the same reading went
+on being read as the next request, so that a body was refused as a head
+that was not one, or taken for a request. It waits with the request now
+and goes on after the move, and the program's side is not read while it
+waits. A request that waited was made even after the other side had ended
+the connection and the program was told so, and one that waited when the
+time ran out was dropped with no line: both are refused now, each with a
+line of its own under its own address, and the place before has its line
+as one that closed. The time a request on a kept connection had began
+again with every byte of it, so that one said a byte at a time was never
+refused; it is counted from the first byte, as it is for a first request.
+And one scene of the places depended on how fast the machine is: it held
+every clock by hand and expires the places by hand now.
+
+**Read a second time, and found.** The gate took a line of a request as
+ended by a line feed alone, where the protocol writes a carriage return
+before it, and servers read that differently: what the gate took for one
+head, another could take for two. Every line of a head, of a chunk and of a
+trailer has to end as the protocol writes one now, and a byte below a space
+is in a line only as a tab; else the connection is ended. A request that
+asked to upgrade the connection made a tunnel of it before any answer came,
+whatever the server would say: on a connection the server never switched,
+what the program sent went on unread, with no request judged and no `Host`
+looked at. The tunnel begins with the server's `101` now, and the first
+line of the answer is read as the protocol writes it; on any other answer
+the connection is read as requests again. The loopback was known to the
+gate by two of its spellings only, so that a rule reaching it as the
+address of the sixth version mapped to the fourth, or as one written under
+the well-known prefix of translation, left the programs told in `NO_PROXY`
+to leave it alone. And the static binary had not been built since the gate
+came, and did not build: the widths of a message header's control data are
+glibc's under glibc and musl's under musl. They are cast to the width of
+the place now, which is neither; and every target is checked after each
+change to a raw call, and not only when a stage is done.
+
+**Found by the fuzzer, and by the checks of the documentation.** In a
+corpus of the day's first runs was a rule written as an address of the
+fourth version with a full stop at the end. It was read as a name, since an
+address is read without the stop and a name is read with one; and said as
+the record says it, without the stop, it read back as an address: the line
+about a cell did not re-read as the grant it had enforced. Such an address
+is that address now, in a rule as in a request. The fuzzer's oracle also
+claimed that no `://` is in the first line a server is given; a query is
+the program's own and may hold one, and the claim is gone. And the README's
+blocks of the gate were not as a reader could follow them: the server was
+read on the line after it was started, and a refusal was on the error
+stream where the block shows it as output. And three tests of the server
+failed when the suite was run under a load of twenty on four processors:
+one counted on a thread's waking before a sixty-fifth call came, and two on
+a starved launcher ending before the server's two seconds were up. What
+each may promise is written in it now; the server was as it should be, in
+a hundred runs under the load with every answer written down.
+
+**Found while the gate was built.** The line of a connection said `closed`
+when the time limit ended the cell: a program that is killed lets go of its
+sockets as one that closes them does, and the gate could not tell the two
+apart. The launcher tells the gate the cell is being ended now, before the
+stop is passed on, and the line says `cut`. The table of what is not on the
+public internet was read again against the IANA registries: it lacked
+`2001::/23` as a whole, `5f00::/16`, `100:0:0:1::/64` and `192.88.99.0/24`,
+and an address of the sixth version that carries one of the fourth was
+judged as the one it carries by one caller only. The method of a request
+went on to the server without being looked at; it has to be written as a
+method is now.
+
+**Corrected.** The program said it built with Rust 1.85, and since the
+record was built it had not: four conditions of the kind Rust 1.88 added
+were written, one in the tests before it and three in the program. They are
+written as they were before 1.88, and everything, the fuzz crate included,
+is compiled with Rust 1.85.0 to say so.
+
+**The suite grows once more.** 262 tests, from 187: fifteen run
+the gate in cells, one test of the tools has `pip`, `npm` and Python's
+`urllib` install and fetch through it, and the gate's rules, names,
+addresses and readers are a seventh target of the fuzzer. **Measured:** what a gate costs is in
+[docs/scale.md](docs/scale.md).
+
 **One more dependency.** `sha2`, for the digests of the chain: four direct
 dependencies, from three.
 

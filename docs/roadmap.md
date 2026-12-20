@@ -3,23 +3,25 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-Status on 18 December 2026: phase 0 is done, and so is the first part of
+Status on 19 December 2026: phase 0 is done, and so is the first part of
 phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0,
 and released as version 0.1.0. In the source, tested here on 6.18 and not
 released: step 1 below, the wall-clock limit of phase 5, the capacity of a
 machine in `rsandbox doctor` ([scale.md](scale.md)), and the hardening of the
 suite that section "By port" below tells of; step 2, phase 1 whole but undo
 and the signature of a record; step 3, every agent platform
-([integrations.md](integrations.md)); and step 4, the host's tools
-([tools.md](tools.md)). Each phase says what would show that it is finished.
+([integrations.md](integrations.md)); step 4, the host's tools
+([tools.md](tools.md)); and step 5, the network by name through a gate
+([architecture](architecture.md), section 6). Each phase says what would
+show that it is finished.
 
 The plan from here, agreed with the owner on 17 December 2026, is one release
 at the end of five steps, and nothing pushed before all five are done: (1)
 what the source held before phase 1; (2) phase 1, a cell that can be read;
 (3) every agent platform, through a stdio server of rSandBox's own and two
 hooks; (4) the host's tools, as tested recipes and profiles; (5) the network
-by name, through a gate in the launcher. Steps 1, 2, 3 and 4 are in the
-source.
+by name, through a gate in the launcher. All five are in the source, as of
+19 December 2026.
 
 ## Phase 0: the cell (done)
 
@@ -140,7 +142,7 @@ at all fails the run instead of skipping; and the ten ran on 6.18 the same
 day. What the suite says of the network on 7.0 is therefore: nothing yet. It
 will say it with the first run of continuous integration after this change.
 
-### By address, by name, and on the record (to do: step 5)
+### By address, by name, and on the record (step 5, done in the source, on one machine)
 
 A grant is a port, not an address, and the tables of the network are readable
 from the cell. Both need a network the cell cannot see:
@@ -160,6 +162,16 @@ from the cell. Both need a network the cell cannot see:
 Finished when: a cell with a network grant reaches exactly the destinations
 allowed, and nothing else; its `/proc/net` shows none of the host's sockets;
 and the record holds every connection.
+ It is: each is a test of `tests/gate.rs`. A cell reaches what its rules
+name, by address and by name, and nothing else, by every way a program asks
+a proxy and without asking the gate at all; its own table of sockets holds
+the gate's listeners and none of the host's; and every connection is a
+line, whole under `rsandbox verify`, with a copy in journald. `curl`,
+`pip`, `npm` and Python's `urllib`, which know nothing of rSandBox, reached
+through the gate from cells: `pip` and `npm` from a registry of the suite's
+own, and by hand from pypi.org and from registry.npmjs.org. Not done,
+and said in the README's "Limits, stated plainly": a rule names an address,
+not what a shared server serves, and no datagram is carried.
 
 When the kernel's rules for UDP ports reach a release (Landlock ABI 10), `--udp`
 takes ports as `--net` does.

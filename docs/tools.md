@@ -122,7 +122,11 @@ both shape the recipe:
   `lib/cache/entry.js`, `find`). Granted for writing, it would let a cell
   re-label what the cache holds, which a later install on the host would
   trust. The packages that are not on the machine need the network: by port
-  today, and by name once the gate is built.
+  (`--net 443`), or by name through the gate (`--reach pypi.org:443`, or
+  `--reach registry.npmjs.org:443`), which a package manager is told of as
+  any program is, by `HTTPS_PROXY`
+  ([README](../README.md#the-network-by-name-through-a-gate)). None of the
+  blocks below reaches either way; the last one in this section does.
 
 ```console
 $ TREE=$(ls -d "$HOME"/.cache/node/corepack/npm/*/ | tail -1); TREE=${TREE%/}
@@ -147,6 +151,40 @@ the package says 42
 
 Into a prefix of the cell's own, which ends with the cell: `npm install -g
 --prefix /tmp/prefix`.
+
+**Through the gate.** A package manager reaches its registry as any program
+reaches anything once it is in a cell with `--reach`: told of the gate by
+`HTTPS_PROXY`, which the environment of the cell names by itself. What it
+needs beyond that is what any program needs in a cell:
+
+* **The certificates of the host**, for TLS. Every profile grants them with
+  `/etc`; a cell built grant by grant needs `--ro /etc/ssl/certs` or the
+  like. Without them pip ends with `FileNotFoundError` before it asks for
+  anything.
+* **A cache of the cell's own**: `/tmp` of a profile, which is `HOME` there,
+  and which npm is given by `--cache`.
+* **A person's approval**, for a profile asks that of any cell with the
+  network: `--approve`.
+
+Each block was run by hand on 2026-12-19. The test of the suite runs the
+same clients against a registry of its own, on the loopback, with a wheel
+that pip builds and a tarball that npm packs.
+
+```console
+$ rsandbox run --profile build --approve --reach pypi.org:443 --reach files.pythonhosted.org:443 \
+    --rw "$PWD=/work" --cwd /work -- \
+    python3 -m pip download --quiet --no-cache-dir --disable-pip-version-check --no-deps --dest /work/dl six==1.17.0
+$ ls dl
+six-1.17.0-py2.py3-none-any.whl
+$ TREE=$(ls -d "$HOME"/.cache/node/corepack/npm/*/ | tail -1); TREE=${TREE%/}
+$ mkdir -p by-name && printf '{ "name": "work", "version": "1.0.0", "private": true }\n' > by-name/package.json
+$ rsandbox run --profile build --approve --reach registry.npmjs.org:443 --rw "$PWD/by-name=/work/project" --cwd /work/project \
+    --tmpfs /tmp/npm-cache --ro "$TREE" --env PATH=/usr/bin:/bin -- \
+    node "$TREE/bin/npm-cli.js" install --cache /tmp/npm-cache --ignore-scripts --no-audit --no-fund --loglevel=error ms@2.1.3 | cut -d' ' -f1-3 | grep .
+added 1 package
+$ ls by-name/node_modules
+ms
+```
 
 ## Browsers
 
@@ -222,7 +260,8 @@ tools of the system draw on it and read it back.
 ```console
 $ printf '%s\n' 'Xvfb $DISPLAY -screen 0 1024x768x24 -ac -nolisten tcp 2>/dev/null &' \
     'for i in $(seq 1 50); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done' \
-    'xmessage -geometry +80+80 "a window of the cell" & sleep 2' \
+    'xmessage -geometry +80+80 "a window of the cell" &' \
+    'for i in $(seq 1 50); do xwininfo -root -tree | grep -q "\"xmessage\"" && break; sleep 0.1; done' \
     'xwininfo -root -tree | grep -c "\"xmessage\""' \
     'echo "DISPLAY is $DISPLAY, and /tmp/.X11-unix holds $(ls /tmp/.X11-unix)"' \
     'import -window root /work/screen.png' > desktop.sh

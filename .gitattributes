@@ -1,2 +1,5 @@
 # Keep every text file LF in every checkout; this tree is built on Linux (and on WSL).
 * text=auto eol=lf
+# A seed of the fuzzer is an input, byte for byte: some hold the line endings
+# of the protocol on purpose, and are not text to be made LF.
+fuzz/corpus/** -text

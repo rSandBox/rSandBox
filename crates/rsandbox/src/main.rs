@@ -16,6 +16,7 @@ mod capacity;
 mod cell;
 mod check;
 mod doctor;
+mod gate;
 mod hook;
 mod mcp;
 mod notice;
@@ -57,6 +58,9 @@ fn main() -> ExitCode {
         Some("__probe") => probe::child(text(1), text(2)),
         // Internal: checks the test-suite runs inside a cell.
         Some("__check") => check::run(&args[1..]),
+        // Internal: the program the launcher starts to have one name resolved
+        // for a cell's gate.
+        Some("__resolve") => gate::resolve(),
         // Internal: the steps a test can break a cell at, one name per line.
         Some("__points") => {
             for point in cell::Point::ALL {
@@ -152,6 +156,11 @@ fn run(args: &[OsString]) -> ExitCode {
                 // of the cell, so not 125.
                 eprintln!("rsandbox: {said}");
                 ExitCode::from(3)
+            } else if said.starts_with(gate::CLOSED_ITSELF) {
+                // The cell was built, and was ended: its connections could
+                // not be kept, and it was not left reaching for nothing.
+                eprintln!("rsandbox: {said}");
+                ExitCode::from(125)
             } else if said.starts_with("cannot write the line about the cell")
                 || said.starts_with("cannot write the record of the cell")
             {

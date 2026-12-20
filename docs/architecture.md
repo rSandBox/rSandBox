@@ -3,7 +3,7 @@
 How a cell is built, what holds it, and what it does not defend against.
 rSandBox is for Linux; there is no code for any other system.
 
-Status: 18 December 2026. Everything in sections 3 to 8, 12 and 15 to 18
+Status: 19 December 2026. Everything in sections 3 to 8, 12 and 15 to 18
 is implemented and tested. Section 9 gives the measurements with their
 method; section 10 states the threat model; section 11 lists the kernel
 facts the design relies on, each one measured here (kernel 6.18 in WSL2, or
@@ -43,8 +43,8 @@ every mistake is named in a sentence; nothing is left behind when a cell ends.
 
 Non-goals: Windows and macOS (there are no features for either); a graphical
 interface; images; a daemon; an interface, an address or a route of a cell's
-own; a rule by address or by name (section 6 says what a network grant is);
-defending against an exploit of the kernel itself.
+own; a gate that reads inside TLS; defending against an exploit of the
+kernel itself.
 
 ## 3. The process tree
 
@@ -55,7 +55,8 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 * **The launcher** is the `rsandbox` process the caller started. It reads the
   options and hides its own command line, makes the cell's id, resolves the
   host paths, forks the stage, passes stop requests on, keeps the time limit,
-  waits, and reports the end with its exit code, with one line about the cell
+  sees to the gate where the cell has one (section 6), waits, and reports
+  the end with its exit code, with one line about the cell
   where `--result` asked for one, and with a line in the record where
   `--record` asked for one. Everything it reports is written from outside the
   cell, which can neither read it nor change it.
@@ -78,11 +79,12 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
    with the usage and exit code 2. Then the launcher writes over the strings
    of its own arguments (section 15), so that neither the process table nor
    a journal keeps what was given to the cell. It cannot be done before they
-   are read. The launcher also makes a pipe for the news of the cell, which
-   the stage and `init` inherit: `init` writes on it the moment it starts
+   are read. The launcher also makes a pipe for the news of the cell — and,
+   where the cell reaches through a gate, the pair the gate's listeners will
+   come over — which the stage and `init` inherit: `init` writes on it the moment it starts
    the command, and whichever process of the cell fails after the fork
    writes its sentence there before it ends, so that the launcher's line
-   about the cell says `failed`, with it (step 27).
+   about the cell says `failed`, with it (step 28).
 2. **Resolve the host paths.** Each grant's source is canonicalised. The whole
    host filesystem cannot be granted; a place cannot be granted twice, be both
    a grant and a tmpfs, or be a tmpfs twice; nothing can be mounted over the
@@ -115,6 +117,10 @@ says so (section 16).
    cell. **The network namespace is not entered where the network is granted**:
    the cell then shares the host's, and two locks hold it to its ports
    (section 6).
+
+A cell that reaches through a gate (`--reach`) keeps a network of its own
+and has one way out: the gate, in the launcher, which holds it to its rules,
+connects for it and carries the bytes (section 6).
 7. **Map the launcher's user and group to themselves**, and nobody else.
 8. **Name the cell.** The cell's id, 64 hexadecimal digits from 256 bits of
    the kernel's randomness, is set as the hostname of the cell's UTS
@@ -131,60 +137,63 @@ says so (section 16).
     path's place from now on. The stage learns here what each grant is: a
     directory, a device file, a socket, or another file.
 12. **Bring up the cell's loopback**, where the cell has a network of its own.
-13. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
+13. **Open the gate**, where the cell reaches through one (section 6): bind
+    its two listeners on the loopback just brought up, and hand them to the
+    launcher over the pair it made in step 1.
+14. **Mount the empty root** over the anchor: a tmpfs of 16 MB, `nosuid`,
     `nodev`, and make two directories in it, `proc` and `.host`.
-14. **Change root.** `pivot_root` puts the empty root in place and parks the
+15. **Change root.** `pivot_root` puts the empty root in place and parks the
     host's root at `/.host`.
-15. **Attach the grants, in mount order**, from the descriptors the stage holds:
+16. **Attach the grants, in mount order**, from the descriptors the stage holds:
     a bind mount for each, recursive for a directory, so that mounts the host
     has under it come along and are locked with it. A read-only grant is made
     read-only with `mount_setattr`, all of its mounts at once (Linux 5.12; on
     older kernels the one mount, and a read-only grant with mounts under it is
     refused).
-16. **Close the sockets of a directory granted read-only** (section 6).
-17. **Mount the tmpfs directories**: 64 MB each, `nosuid`, `nodev`, mode 1777.
-18. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
+17. **Close the sockets of a directory granted read-only** (section 6).
+18. **Mount the tmpfs directories**: 64 MB each, `nosuid`, `nodev`, mode 1777.
+19. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
     from the host, a `devpts` of the cell's own, the links programs expect
     around them, and a `/dev/shm` of its own.
-19. **Let go of every descriptor the stage held.** Once the grants are attached
+20. **Let go of every descriptor the stage held.** Once the grants are attached
     they are of no use to anyone, and no process of the cell may hold one:
     through `/proc`, a process's descriptors are files of its own. The host's
-    root stays where it is parked until `init` has mounted `/proc` (step 20).
+    root stays where it is parked until `init` has mounted `/proc` (step 21).
 
 ### In `init`
 
-20. **Mount `/proc`** of the cell's PID namespace, `nosuid`, `nodev`, `noexec`,
+21. **Mount `/proc`** of the cell's PID namespace, `nosuid`, `nodev`, `noexec`,
     while the host's `/proc` is still in view and asked for as that one was
     mounted: read-only if it is, with its way of updating access times. The
     kernel insists on both (section 11, fact 10). Then let go of the host's
     root and remove the place it waited at. If the kernel still refuses, the
     message names what is mounted under the host's `/proc`.
-21. **Start a session of its own.** No controlling terminal, ever.
-22. **Hide itself.** `init` is marked as not dumpable, so that nothing in the
+22. **Start a session of its own.** No controlling terminal, ever.
+23. **Hide itself.** `init` is marked as not dumpable, so that nothing in the
     cell may look at it through `/proc`: not its descriptors, not its program,
     not its memory.
-23. **Close the locks**: no new privileges on exec, then Landlock, then the
+24. **Close the locks**: no new privileges on exec, then Landlock, then the
     seccomp filter.
 
 ### In the command
 
-24. **Change to the directory given**, close everything but the standard
+25. **Change to the directory given**, close everything but the standard
     streams, set the process limit, and be an ordinary process again: dumpable,
     so that a crash dumps core and what it starts may look at it; every signal
     let through, as a shell hands a program; a broken pipe ends the write, not
     the program.
-25. **Look the program up in the cell's PATH**, and exec it with the environment
+26. **Look the program up in the cell's PATH**, and exec it with the environment
     given and nothing more.
 
 ### After the command
 
-26. **The record takes its line**, where `--record` asked for one (section
+27. **The record takes its line**, where `--record` asked for one (section
     15): the launcher holds the record alone, reads the digest of its last
     line, and writes the cell's line in one write, with that digest in it.
     Where `--send-journal` was given, a copy of the line goes to journald. A
     launcher that is killed before this writes nothing.
 
-27. **A line about the cell** is written, where `--result` asked for one: one
+28. **A line about the cell** is written, where `--result` asked for one: one
     line of JSON, in one write, to a descriptor the caller opened
     (`--result 3`) or appended to a file (`--result FILE`). It says how the
     cell ended (`exit`, `signal`, `stopped`, `killed`, `time-limit` or
@@ -420,11 +429,184 @@ What a network grant does not give, stated:
   (`subset=pid`) leaves six entries in all of `/proc`, `/proc/cpuinfo` and
   `/proc/meminfo` gone with it. A network whose tables the cell cannot read
   needs a namespace of the cell's own and a gate that connects for it, which
-  is the next step of the roadmap.
+  is `--reach`, below.
 * **The sixth version of the internet protocol** is held by port the same way
   as the fourth (measured on 6.18 and 7.0).
 
 Sharing the network costs 0.1 to 0.2 ms at start-up (section 9).
+
+### The network by name, through a gate
+
+A port is a blunt grant, and a cell that shares the network reads its tables.
+`--reach RULE` gives the cell a network of its own again, and one way out: a
+**gate** in the launcher. The cell cannot send a packet anywhere by itself:
+its namespace has a loopback and nothing else. The gate listens on that
+loopback, and the cell's programs find it as any program finds a proxy:
+`HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, in both cases, are
+`http://127.0.0.1:PORT`, with the port drawn from the cell's id. `--reach`
+cannot be given with `--net`, `--listen` or `--udp`, and `--env` cannot name
+one of those variables or `NO_PROXY`: the gate is the cell's proxy, and
+nothing else is said of one.
+
+**How it is built** (step 13). The launcher makes a socket pair before it
+forks the stage. The stage, which is inside the cell's network namespace for
+as long as the cell is built, brings up the loopback, binds the gate's two
+listeners there, on `127.0.0.1` and on `::1`, and hands each to the launcher
+over the pair, in a message of its own. A socket belongs to the namespace it
+was made in, whoever holds its descriptor (section 11, fact 26): the
+launcher takes the cell's connections on them from its own. The stage then
+lets go of them, before `init` is forked: no process of the cell holds one,
+for through `/proc` a process's descriptors are files of its own. The
+launcher reads its end of the pair without waiting, so that its wait never
+stands still. The gate runs in that wait, over the same `poll` as the
+signals: no thread and no daemon.
+
+**It needs both locks.** The cell keeps the call filter of a cell with no
+network, and Landlock's scope over the user's abstract Unix sockets. That
+scope needs ABI 6 (Linux 6.12), and a cell is built with a gate only where
+Landlock and the filter are both on: a service of the host's that listens
+on an abstract socket could otherwise be made to reach the network for the
+cell, as it could for a cell with no network on a kernel before ABI 6. A
+kernel without it refuses `--reach` in a sentence, and so does a build with
+one lock taken off.
+
+**What it speaks.** Three ways of asking, as the programs of a cell would
+ask any proxy:
+
+| What the program asks | What the gate does |
+|---|---|
+| `GET http://host:port/path HTTP/1.1`, a request in absolute form | carries it: the first line goes on with the address taken out, as a request to that one server, and the rest as it came; a connection the program keeps is read request by request |
+| `CONNECT host:port HTTP/1.1` | answers `200`, and from then on carries bytes both ways without reading them: TLS stays between the program and the server |
+| the fifth version of the protocol named after socks (RFC 1928) | asks for no identification; `CONNECT` only, by an address of either version or by name |
+| anything else | refused as the protocol takes it |
+
+Over that protocol the gate answers by its numbers, as RFC 1928 numbers
+them:
+`0` made, `1` not served, `2` not allowed, `3` no network leads there, `4`
+no host answered, `5` nothing answered, `6` out of time, `7` no such
+command (BIND, and the association for datagrams), `8` no such kind of
+address. Over the web it answers `403` where a rule did not allow it, `400`
+where what came was not something it serves, and `502` where what was
+allowed did not come to anything. The method of a request has to be written
+as a method is, a token as HTTP defines one; nothing else of it goes on.
+No datagrams: a cell that reaches through a gate sends none, by any call.
+
+**A connection the program keeps is read request by request.** Many programs
+pool their connections and send several requests on one. The gate reads each
+whole, as it read the first, and judges it by the rules again:
+
+* one for the place the connection goes to is carried, with its address
+  taken out;
+* one for another place that a rule names moves the connection: once all
+  that was sent to the place it was opened for was given to it, the gate
+  lets go of that place, keeps its line ended `moved`, and makes a
+  connection to the other as for a first request. What the program said
+  after the head of the request waits with it and goes on after it; while
+  it waits, the program's side is not read, so no more of it is held;
+* one no rule names is refused, and the connection is ended: the line of
+  the place it went to is kept, and the request refused has a line of its
+  own, with no byte in it;
+* one that came, or still waited, after the other side ended the
+  connection is not made: the line of the place it went to says it closed,
+  and the request has a line of its own, refused.
+
+The body of a request is read past by its `Content-Length` or by its
+chunks, as a server reads it (RFC 9112, section 6.3), and nothing in it is
+taken for a request. A head the gate cannot read one way is refused: a
+line that does not end as the protocol writes one, with a carriage return
+and a line feed, or that holds a byte below a space but a tab, which two
+readers could read as two heads where one was written; the length of the
+body said twice and differently, or said both by `Content-Length` and by
+`Transfer-Encoding`; a field folded over more than one line; a space before
+the colon of a field; a request of HTTP/1.1 with no `Host`. `Host` has to
+say where the address of the request says it goes. A request that asks to
+upgrade the connection (RFC 9110, section 7.8) turns it into a tunnel, as
+`CONNECT` does, but only where the server answers `101`: the gate reads the
+first line of that answer as the protocol writes it, and until it comes
+nothing more is read of the program; what the program said before then goes
+on as it came. On any other answer the connection is read as requests
+again, `Host` and all. A request on such a connection has ten
+seconds to be whole from its first byte, as the first has. The gate does
+not read answers: a request for another place sent before the answer to
+the one before it came moves the connection, and that answer is lost with
+the place it was to come from. Nothing sound comes of requests made to two
+places without waiting for the answer; programs ask one at a time.
+
+**The rules, in the order they are held.**
+
+1. **A name is looked at before it is looked up.** No rule covers it, and
+   nothing is asked of any resolver: the host's resolver never hears of a
+   name the cell was not granted, and the cell cannot say anything through
+   a lookup beyond names a rule does cover.
+2. **An address asked for by itself needs a rule for its range.** A rule of
+   a name grants no address: a cell that may reach a name does not thereby
+   reach every address it may stand for.
+3. **What a granted name resolves to is reached only where it is public, or
+   its range is granted too.** A public name has no business answering with
+   the host's loopback, its private network, a link-local address of
+   metadata, or anything else the IANA registries of special purposes say
+   is not on the public internet (read on 19 December 2026). An address of
+   the sixth version that carries one of the fourth is judged by the one it
+   carries.
+4. **The gate connects to the address it looked at**, never to the name
+   again: there is no second lookup between the look and the connection,
+   and so no name to change its answer in between.
+5. **The host's loopback is a destination like any other**: `--reach
+   127.0.0.1:8080` reaches a server of the host's, through the gate. Only
+   where a rule reaches the loopback are programs not told in `NO_PROXY` to
+   leave it alone. It is known there by every spelling a rule could give
+   it: as itself, in either version of the internet protocol, as the address
+   of the sixth version mapped to the one of the fourth (`::ffff:127.0.0.1`),
+   and as the one written under the well-known prefix from which an address
+   is translated (`64:ff9b::7f00:1`).
+6. **`Host` is the place asked for**, over plain HTTP: a request whose
+   address names one place and whose `Host` names another is refused. Under
+   TLS the gate cannot see the name in the handshake, and there a rule names
+   an address, not what a shared server serves.
+
+A full stop at the end is allowed of a name, and of an address of the
+fourth version: each is itself without it, in a rule as in a request. A
+rule said as the record says it reads back as the same rule, and the
+fuzzer holds the gate to that.
+
+**Every connection is a line** (section 15): where, how much, how long, how
+it ended and why it was refused; never what went across.
+
+**A gate that cannot keep a line closes itself**, and the cell is ended, as
+a request to stop ends it: a cell whose connections cannot be recorded is
+not left reaching for nothing. The exit is `125`, and the sentence says so.
+
+**What a cell with a gate still can, stated:**
+
+* **Reach anything a shared server serves, over TLS.** A rule names an
+  address, not what the server at it serves: with `--reach
+  shared.example:443`, the cell reaches that address on 443 and may ask it,
+  over TLS, for any other name served there. TLS is carried, not read: the
+  gate does not look at the name in the handshake. Over plain HTTP it reads,
+  and `Host` has to be the place asked for.
+* **Send requests without waiting for the answer.** The gate does not read
+  answers: asked for two places on one connection, it moves the connection
+  with each request, and the answer to the one before is lost.
+* **Say a little through names it was granted.** A label under a granted
+  domain goes into a lookup: `anything.granted.example`. That is a channel
+  of some tens of bytes a lookup, to whoever answers for the granted domain
+  and to the host's resolver, and to nowhere else.
+* **Hold connections open.** 256 at once, two descriptors of the launcher
+  each; the 257th waits in the listener's queue until one is gone. A
+  request has ten seconds to be whole, a connection ten seconds to be made
+  (two for each address a name resolved to, eight at most), and a program
+  that has all it is getting and will not close its side has its connection
+  dropped after ten more.
+* **Be refused a lot.** Every refusal is a line, and one on the launcher's
+  error stream, at most 64 of those: a cell cannot make the launcher say
+  without end.
+
+**Names are resolved by the launcher**, in a program of its own,
+`rsandbox __resolve`, outside any cell and with the system's resolver: at
+most eight at once for one cell, and each remembered for 30 seconds (two
+for a name that was not found), 256 names at most.
+
+What a gate costs is in section 9.
 
 ## 7. Ending a cell
 
@@ -449,6 +631,13 @@ Sharing the network costs 0.1 to 0.2 ms at start-up (section 9).
   answered, so that neither is ever taken for the other.
 * **An alarm from anywhere else** ends nothing: only the alarm that a stop
   request armed counts.
+* **Where the cell reaches through a gate**, the launcher tells the gate
+  first that the cell is being ended, before the stop is passed on. A
+  program that is killed lets go of its sockets as one that closes them
+  does, and that is the only way the gate can tell the two apart: from then
+  on what the program's side lets go of is `cut` in the record, and not
+  `closed`. A gate that cannot keep a line closes itself, and that ends the
+  cell the same way: the exit is `125`.
 
 Exit codes: the command's own; `125` when the cell could not be built; `127`
 when the command could not start, saying whether the program is missing or
@@ -566,9 +755,26 @@ runs: the server adds 0.3 to 0.9 ms a call, about half a millisecond, which
 is the launcher's line read back, the end of two streams kept, and the
 answer written (section 17).
 
+**What a gate costs**, release build, the same machine, on 19 December
+2026, rounds interleaved, the machine otherwise idle, and taken three
+times, so that ranges are given: a cell of `true` takes 4.4 to 4.9 ms to build, with a gate and without one: the gate adds at most 0.35 ms, within what two rounds differ; one fetch of 64 MiB runs at 1.5 to 1.7 GiB/s through the gate, where a cell sharing the network does 2.8 to 3.1 and the host itself 3.6 to 4.1; and
+300 small requests one after another take 0.45 ms each through the gate and 0.23 to 0.25 ms in a cell sharing the network: the gate adds a fifth of a millisecond. A third run, with the machine slower throughout, had the
+same proportions at every step: the gate adding under a twenty-fifth of
+the building of a cell, bulk through it at about half, and a small request
+taking between once and a half and twice as long.
+
 ## 10. Threat model
 
 **Held against:**
+* **A cell that reaches through a gate reaching what no rule names**: by
+  address, by name, by what a name resolves to, by any of the three ways of
+  asking, by a lookup of a name it was not granted, or without asking the
+  gate at all; or on a connection the program keeps, by a request read as
+  no request, with a `Host` that is not the place it asks for, with a line
+  ended as the protocol does not end one (which two readers could read as
+  two heads), or by a request that asks to upgrade the connection and is
+  answered otherwise than `101`, after which it is read as requests again
+  (section 6).
 
 * **A command that does anything a program can do** from inside the cell: it
   finds nothing outside its grants to open; it cannot change a read-only grant;
@@ -601,6 +807,10 @@ answer written (section 17).
   the server went, killed included.
 
 **Not held against:**
+* **A gate that reads inside TLS.** It carries the bytes: a cell may ask a
+  shared server on a granted address for any other name served there.
+* **A cell saying a little through the names of a domain it was granted.**
+  A label under it goes into a lookup (section 6).
 
 * **The kernel.** It is shared with the host; an exploit of it is outside what
   rSandBox can do.
@@ -771,6 +981,12 @@ source.
     namespace that owns the UTS namespace (`kernel/sys.c`), which the stage
     has in the one it has just made. A cell's id is 64 digits in
     hexadecimal: it fits whole.
+26. **A socket belongs to the network namespace it was made in, whoever
+    holds its descriptor.** Measured on 6.18: the stage binds the gate's
+    two listeners in the cell's new namespace and hands them to the
+    launcher; the launcher takes the cell's connections on them from the
+    host's namespace, and the cell's own `/proc/net/tcp` lists them among
+    its sockets and none of the host's.
 
 ## 12. Requirements
 
@@ -801,8 +1017,8 @@ source.
   for ports arrived with version 4, but sharing the host's network without
   the scope for abstract Unix sockets would hand the cell every such socket
   of the user. `rsandbox doctor` says which version a kernel has; without
-  this one, `--net`, `--listen` and `--udp` are refused with a sentence and
-  a cell keeps a network of its own.
+  this one, `--net`, `--listen`, `--udp` and `--reach` are refused with a
+  sentence, and a cell keeps a network of its own.
 * **No privileges are used**, and none are asked for. Started by root, the
   launcher maps root to root: the cell's processes are root on the files they
   are given.
@@ -900,20 +1116,47 @@ until then it has run the 91 tests of 0.1.1 there, and not the rest:
   the command it wraps, the filter's generated program (interpreted
   instruction by instruction, sockets and Fast Open included), the signal
   sets, the command line hidden, and the raw calls.
+* **Fifteen tests** in `tests/gate.rs` run the gate in
+  cells: what a cell reaches and what it does not, by address, by name and
+  by every way of asking; a name looked up only where a rule names it and
+  reached only where granted; a line for each connection, whole under
+  `rsandbox verify`, and a copy in journald; the cell's own table of
+  sockets, with none of the host's; the gate named in the environment, and
+  the options it cannot go with; the launcher killed, and nothing left; the
+  cell ended by its time limit with a connection open, which is `cut`; a
+  line that cannot be kept, which ends the cell; every lock it needs; every
+  step of a cell with a gate broken in turn; a connection the program keeps,
+  with each request on it judged and carried with its address taken out, to
+  two places, and one refused; and `curl`, a client that knows nothing of
+  rSandBox, fetching through the gate. `pip`, `npm` and Python's `urllib`
+  install and fetch through it from a registry of the suite's own, in
+  `tests/tools.rs`. Seventeen unit tests and thirty-nine scenes
+  in `src/gate.rs` read the rules and the requests and drive the gate in
+  process: a connection the program keeps from request to request; a request
+  for another place that waits for the move, with what came after it; a line
+  not written as the protocol writes it; a tunnel only where the server
+  switches; how long a request has, counted from its first byte; how many
+  connections the gate keeps at once; and what it does when the other side
+  ends first.
 * **10 tests run the recipes of the host's tools** ([tools.md](tools.md),
-  `tests/tools.rs`): a shell, gcc, cargo offline, pip and npm offline,
+  `tests/tools.rs`): a shell, gcc, cargo offline, pip and npm offline, pip,
+  npm and Python's `urllib` through the gate from a registry of the suite's
+  own,
   Chromium headless with and without the network grant, Firefox, a screen
   of Xvfb's, and a device by name — each in a cell where the host has the
   tool, and said and returned where it has it not.
   `RSANDBOX_REQUIRE_TOOLS=1` makes a missing tool a failure. None of them
-  sends anything to the network.
+  sends anything beyond the loopback.
 * **The option reader, the ceilings, the reader of a record, the profiles
-  with their rules, the server's reader and the hook are fuzzed**
+  with their rules, the server's reader, the hook, and the gate's rules,
+  names, addresses and readers are fuzzed**
   ([rust.md](rust.md), section 7): on every pull request, and every night
   with the address sanitizer.
 * `rustfmt` and `clippy -D warnings` in both profiles; `forbid(unsafe_code)`
   everywhere but the crate of raw calls, where every block carries its reason,
   and the count of them is held.
+* Built with the oldest Rust the project says it builds with, 1.85.0, every
+  target of the workspace and of the fuzz crate ([rust.md](rust.md), section 6).
 * Compile-checked for every Linux target the Rust toolchain publishes
   (section 14); the musl targets among them, where the C library differs.
 
@@ -928,7 +1171,7 @@ target for; those tables are generated but could not be compiled here.
 
 ## 15. The record of a cell
 
-`--result` tells the caller what happened (section 4, step 27). **`--record
+`--result` tells the caller what happened (section 4, step 28). **`--record
 FILE`** keeps it: one line of JSON per cell, appended to a file of the host,
 each line carrying the digest of the line before it. The launcher writes both
 from outside the cell, which can neither read them nor change them: a cell
@@ -939,7 +1182,8 @@ would be a grant to change what is said of it.
 
 Around the line of `--result`, which is flattened into it:
 
-* `schema`, the number of the shape of the line, `1` today;
+* `schema`, the number of the shape of the line: `1` for a line about a
+  cell, `2` for a line about a connection through the gate;
 * `cell`, the id of the cell, and `launcher`, the user and the process that
   started it;
 * `program`, as it was named on the command line;
@@ -1049,6 +1293,40 @@ the arguments are in the process table as those of any process. Where the
 kernel does not let it be done, the launcher says so and goes on; with
 `--send-journal` it refuses the cell before anything runs instead, because
 journald would write the arguments for good.
+
+### The lines of connections
+
+Where a cell reaches through a gate and `--record` was given, one line of
+JSON is kept for every connection, as it ends, in the same file and on the
+same chain as the lines about cells: `schema` `2`, `kind` `connection`, the
+cell's id, the digest of the line before it, and:
+
+* `via`, how the program asked: `socks`, `connect` or `http`;
+* `asked`, what it asked for, as it asked: `HOST:PORT`, whatever came of it;
+  and `name` and `port` by themselves, the name only where it asked by one;
+* `address`, the address that was reached, where one was;
+* `ended`: `closed`, `refused`, `failed`; `cut`, which is the cell ending
+  with the connection open, or the program letting go of it as the cell was
+  being ended (section 7); or `moved`, which is the program asking for
+  another place on the same connection, where the gate let go of this one
+  for that request, to make a connection to that place or to refuse it
+  (section 6);
+* `why`, the sentence where it was refused or failed;
+* `ms`, how long it was open, and `sent` and `received`, the bytes that went
+  each way;
+* `requests`, how many requests of the web the gate read on it to this
+  place: `0` on a tunnel, which it does not read, and on a request refused.
+
+The name asked for is plain text, as the program of a cell is in the line
+about the cell: where a cell went is what the record is for. No path, no
+query and no byte of what went across is in it. The line about the cell
+carries a `gate` object: the port, the rules, and the counts of connections,
+refusals, failures and bytes. A connection still open when a launcher is
+killed has no line, as a cell then has none. `--send-journal` sends each
+line of a connection to journald as it is kept, without the stay that the
+line about a cell has (section 11, fact 24): the launcher is alive and
+waiting on the cell when it sends, and at the cell's end the cell's own
+line follows, with its stay, before the launcher ends.
 
 ## 16. What a cell could do, before it runs
 

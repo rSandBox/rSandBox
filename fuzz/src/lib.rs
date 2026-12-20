@@ -20,6 +20,8 @@ pub mod cell;
 pub mod check;
 #[path = "../../crates/rsandbox/src/doctor.rs"]
 pub mod doctor;
+#[path = "../../crates/rsandbox/src/gate.rs"]
+pub mod gate;
 #[path = "../../crates/rsandbox/src/hook.rs"]
 pub mod hook;
 #[path = "../../crates/rsandbox/src/mcp.rs"]
@@ -64,8 +66,8 @@ mod declared {
         assert_eq!(
             modules,
             [
-                "capacity", "cell", "check", "doctor", "hook", "main", "mcp", "notice", "platform",
-                "posture", "probe", "profiles", "record", "report", "usage", "verify"
+                "capacity", "cell", "check", "doctor", "gate", "hook", "main", "mcp", "notice",
+                "platform", "posture", "probe", "profiles", "record", "report", "usage", "verify",
             ],
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );

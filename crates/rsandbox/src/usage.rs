@@ -53,6 +53,14 @@ GRANTS:
     --listen PORTS               TCP ports the cell may listen on, in the host's network
     --udp                        UDP datagrams, to and from any port. What the system
                                  resolver needs to resolve a name
+    --reach RULE                 the network through a gate, to what the rules name and
+                                 nowhere else: DOMAIN[:PORT], with everything under it;
+                                 A.B.C.D[/PREFIX][:PORT]; or [IPv6[/PREFIX]][:PORT]. A
+                                 rule without a port is 80 and 443. Names are resolved
+                                 by the gate, and only where a rule names them. The
+                                 cell's programs find the gate in HTTP_PROXY,
+                                 HTTPS_PROXY and ALL_PROXY. Not with --net, --listen
+                                 or --udp
     --profile NAME | FILE        start from a profile's grants and add the rest: a
                                  built-in one (shell, build, workspace, or browser,
                                  desktop or device for the host's tools) or a JSON
@@ -74,7 +82,8 @@ LIMITS AND REPORTS:
                                  cell ends, chained to the line before it by its
                                  SHA-256. The arguments and the values of the
                                  environment are keyed digests in it, never their
-                                 text. rsandbox verify reads it back
+                                 text. With --reach, a line for every connection
+                                 as it ends. rsandbox verify reads it back
     --record-key FILE            the file holding the key they are digested under.
                                  This user's own by default, made the first time
                                  a record is asked for
@@ -104,6 +113,21 @@ WHAT A CELL IS:
     socket. The user's abstract Unix sockets stay closed, and no connection
     is started without the call that ports are checked in. Needs Landlock ABI
     version 6 (Linux 6.12).
+
+    With --reach, the cell keeps a network of its own and reaches the host's
+    through a gate in the launcher, which speaks to its programs as a proxy
+    does: HTTP, and the fifth version of the protocol named after socks. A
+    name is looked at before it is looked up, and what it resolves to is
+    looked at before anything is connected: a name reaches only what is on
+    the public internet, unless its range is granted too. With --record, one
+    line is kept for every connection: where, how much, how it ended, and
+    why it was refused; never what went across. Needs the same Landlock
+    version as the network granted. Only TCP connections are carried, over
+    that protocol only the command CONNECT; under TLS the bytes go as they
+    are, and the gate reads nothing in them. Over plain HTTP a connection
+    the program keeps is read request by request, and Host has to be the
+    place each one asks for. A cell whose lines cannot be kept is ended,
+    with the exit 125.
 
     Grants and tmpfs directories are mounted parents before children, whatever
     the order they are given in. No two share a place, and none is placed on a

@@ -56,12 +56,15 @@ layer. The cell is that layer for ASI05 on one machine.
 
 **What a network grant is: a list of ports.** A cell with `--net 443` reaches
 port 443 and no other, whatever the command does: the grants are still its
-whole reach, held by the kernel. What a grant does not say yet: an address, a
-domain, or what was sent. A grant is a port on every address the host can
-route to, its loopback included, and the cell can read the tables of the
-network it shares ([architecture](architecture.md), section 6). A rule by
-address and by name, and a record of every connection, need a connection the
-host makes for the cell: a later part of the roadmap.
+whole reach, held by the kernel. A grant by port does not say an address, a
+domain, or what was sent: it is a port on every address the host can route
+to, its loopback included, and the cell can read the tables of the network
+it shares ([architecture](architecture.md), section 6). `--reach` says an
+address and a domain. The cell keeps a network of its own and asks a gate
+in the launcher for each connection; a name is looked up only where a rule
+names it; what it resolves to is reached only where that is on the public
+internet or granted too; and every connection is a line in the record:
+where, how much, how it ended, and never what went across.
 
 ## 3. Grants as authority
 
@@ -345,11 +348,11 @@ pages say.
 [roadmap.md](roadmap.md) has the order. In one paragraph: the record, the
 posture and the profiles are built, because they make a cell legible to the
 tools that already exist; so is a way for every harness to call a cell, the
-server and the two hooks; next the host's tools, tested in cells; then the
-network by address and by name, on top of the network by port that is built,
-because a port is a coarse grant and no connection is recorded yet; then
-undo and the delegation check; then the agents, which are clients of all
-the former.
+server and the two hooks; then the host's tools, tested in cells; then
+the network by address and by name, on top of the network by port, because
+a port is a coarse grant and no connection was recorded: all five are in the
+source; then undo and the delegation check; then the agents, which are
+clients of all the former.
 
 ## 11. Sources
 

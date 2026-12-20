@@ -72,6 +72,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "gate"
+path = "fuzz_targets/gate.rs"
+test = false
+doc = false
+bench = false
+
 # Faster builds and a smaller instrumented program.
 [profile.dev]
 opt-level = 1

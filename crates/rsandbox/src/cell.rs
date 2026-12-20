@@ -99,6 +99,9 @@ pub struct Spec {
     pub rules: Vec<crate::posture::Rule>,
     /// Whether a person approved what the profile asks a person to approve.
     pub approve: bool,
+    /// Where the cell may reach through the gate, by `--reach`; `None` leaves
+    /// the cell a network of its own and no way out of it.
+    pub reach: Option<crate::gate::Rules>,
     /// The cell's id: 256 bits of the kernel's randomness, in hexadecimal,
     /// its hostname and `RSANDBOX_CELL` in it. The launcher makes it; it is
     /// empty until then.
@@ -254,6 +257,7 @@ pub enum Point {
     MountsPrivate,
     OpenGrants,
     Loopback,
+    Gate,
     EmptyRoot,
     RoomForHostRoot,
     RoomForProc,
@@ -276,7 +280,7 @@ pub enum Point {
 
 impl Point {
     /// Every step, in the order a cell is built in.
-    pub const ALL: [Point; 25] = [
+    pub const ALL: [Point; 26] = [
         Point::Namespaces,
         Point::MapIds,
         Point::Hostname,
@@ -284,6 +288,7 @@ impl Point {
         Point::MountsPrivate,
         Point::OpenGrants,
         Point::Loopback,
+        Point::Gate,
         Point::EmptyRoot,
         Point::RoomForHostRoot,
         Point::RoomForProc,
@@ -314,6 +319,7 @@ impl Point {
             Point::MountsPrivate => "mounts-private",
             Point::OpenGrants => "open-grants",
             Point::Loopback => "loopback",
+            Point::Gate => "gate",
             Point::EmptyRoot => "empty-root",
             Point::RoomForHostRoot => "room-for-host-root",
             Point::RoomForProc => "room-for-proc",
@@ -479,12 +485,14 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         profile: None,
         rules: Vec::new(),
         approve: false,
+        reach: None,
         id: String::new(),
     };
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         index += 1;
         if arg == "--" {
+            together(&spec)?;
             return Ok((spec, Some(index)));
         }
         let (option, attached) = split_option(arg)?;
@@ -599,12 +607,51 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
                 }
                 crate::profiles::load(named)?.apply(named, &mut spec)?;
             }
+            Some("--reach") => {
+                let value = value(&mut index)?;
+                let rule = crate::gate::Rule::parse(text(&value)?)?;
+                spec.reach
+                    .get_or_insert_with(crate::gate::Rules::default)
+                    .take(rule);
+            }
             Some("--nodev") => spec.dev = false,
             _ => return Err(format!("unknown option '{}'", option.to_string_lossy())),
         }
     }
+    together(&spec)?;
     Ok((spec, None))
 }
+
+/// Say whether the options make sense together: what is right on its own may
+/// not be right beside another.
+fn together(spec: &Spec) -> Result<(), String> {
+    if spec.reach.is_none() {
+        return Ok(());
+    }
+    if spec.network.is_some() {
+        return Err(
+            "--reach cannot be given with --net, --listen or --udp: a cell reaches the \
+             host's network either through the gate, to what its rules name, or in it, \
+             to the ports granted. One of the two"
+                .to_string(),
+        );
+    }
+    if let Some((key, _)) = spec
+        .env
+        .iter()
+        .find(|(key, _)| PROXY_VARIABLES.contains(&key.to_ascii_uppercase().as_str()))
+    {
+        return Err(format!(
+            "--env {key}: with --reach the gate is the cell's proxy, and rSandBox names it \
+             to the cell in HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY, in either \
+             case. A program of the cell finds the gate there"
+        ));
+    }
+    Ok(())
+}
+
+/// The variables that name a proxy to a program, in either case.
+const PROXY_VARIABLES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
 
 /// Read the options of `rsandbox run` and the command after `--`.
 pub fn parse(args: &[OsString]) -> Result<(Spec, Vec<OsString>), String> {
@@ -854,6 +901,9 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     );
     line.profile = spec.profile.as_ref().map(|profile| profile.name.clone());
     line.approved = spec.approve;
+    line.gate = spec.reach.as_ref().map(|rules| {
+        crate::notice::Gate::asked(crate::gate::Gate::port_for(&spec.id), rules.said())
+    });
     // The id, the record and its key before anything runs.
     let key = id
         .map_err(|error| io::Error::other(format!("cannot draw the cell's id: {error}")))
@@ -884,10 +934,21 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
                     return Err(io::Error::other(format!("{REFUSED}: {refusal}")));
                 }
             }
+            if let Some(gate) = &mut plan.gate {
+                if let Some(path) = &spec.record {
+                    // A line for each connection through the gate, as it
+                    // ends: the same record, the same chain.
+                    let connections = record::Connections::of(path, &spec.id, spec.send_journal);
+                    gate.tell_with(move |ended| connections.keep(ended).map(|_| ()));
+                }
+            }
             if let Some(dir) = &plan.owned_anchor {
                 std::fs::create_dir(dir)?;
             }
             let end = launch(&mut plan, command, &mut line, began);
+            if let (Some(said), Some(gate)) = (&mut line.gate, &plan.gate) {
+                said.counted(gate.told());
+            }
             if let Some(dir) = &plan.owned_anchor {
                 drop(std::fs::remove_dir(dir));
             }
@@ -900,30 +961,40 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     let ended_at = record::now().unwrap_or(started);
     // The line in the record, then the line about the cell: the second names
     // the first.
-    if let (Ok(Some(key)), Some(path)) = (&key, &spec.record) {
-        let mut record = record::Record::open(path).map_err(unrecorded)?;
-        let prev = record.last().map_err(unrecorded)?;
-        let entry = record::Entry::new(
-            key,
-            record::Launcher::mine(),
-            command,
-            &spec.env,
-            (started, ended_at),
-            prev,
-            line.clone(),
-        );
-        let appended = record.append(&entry).map_err(unrecorded)?;
-        line.record = Some(appended.digest.clone());
-        if spec.send_journal {
-            let (sent, how) = if appended.text.len() <= record::JOURNAL_LINE_MAX {
-                (appended.text, "line")
-            } else {
-                (record::shortened(&entry, &appended.digest), "shortened")
-            };
-            record::send_to_journal(&sent).map_err(unrecorded)?;
-            line.journal = Some(how.to_string());
+    let kept: io::Result<()> = (|| {
+        if let (Ok(Some(key)), Some(path)) = (&key, &spec.record) {
+            let mut record = record::Record::open(path).map_err(unrecorded)?;
+            let prev = record.last().map_err(unrecorded)?;
+            let entry = record::Entry::new(
+                key,
+                record::Launcher::mine(),
+                command,
+                &spec.env,
+                (started, ended_at),
+                prev,
+                line.clone(),
+            );
+            let appended = record.append(&entry).map_err(unrecorded)?;
+            line.record = Some(appended.digest.clone());
+            if spec.send_journal {
+                let (sent, how) = if appended.text.len() <= record::JOURNAL_LINE_MAX {
+                    (appended.text, "line")
+                } else {
+                    (record::shortened(&entry, &appended.digest), "shortened")
+                };
+                record::send_to_journal(&sent).map_err(unrecorded)?;
+                line.journal = Some(how.to_string());
+            }
         }
-    }
+        Ok(())
+    })();
+    // What went wrong with the cell is said first, and what went wrong with
+    // its record after it is said with it: neither hides the other.
+    let outcome = match (kept, outcome) {
+        (Ok(()), outcome) => outcome,
+        (Err(unkept), Ok(_)) => Err(unkept),
+        (Err(unkept), Err(first)) => Err(io::Error::other(format!("{first}; and {unkept}"))),
+    };
     if let Some(destination) = destination {
         destination.write(&line).map_err(unwritten)?;
     }
@@ -1007,6 +1078,21 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     };
     // Only the chain holds the other end from now on: the pipe ends with it.
     drop(news_write);
+    // The gate writes to sockets of programs that may be gone by then. A
+    // write into one raises SIGPIPE, which would end the launcher before the
+    // record of the cell is written: it is let alone while the gate is kept,
+    // and such a write answers with an error instead.
+    let let_alone = plan
+        .gate
+        .is_some()
+        .then(|| sys::signal::ignore(&[sys::SIGPIPE]))
+        .transpose()?;
+    // From here the stage alone holds its end of the pair the gate's
+    // listeners come over: this one lets go of it, and learns when the stage
+    // has handed them over, or has gone.
+    if let Some(gate) = &mut plan.gate {
+        gate.the_stage_is_forked();
+    }
     if let Some(seconds) = plan.time_limit {
         sys::signal::alarm_after(seconds);
     }
@@ -1033,9 +1119,24 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
                 false
             }
         },
+        plan.gate.as_mut(),
     )?;
     // Whatever alarm is still pending has nothing left to end here.
     sys::signal::alarm_after(0);
+    if let Some(gate) = &mut plan.gate {
+        // What is still open through the gate ends with the cell, and its
+        // line is kept before the cell's own.
+        gate.the_cell_ended();
+        if let Some(why) = gate.broken.take() {
+            return Err(io::Error::other(format!(
+                "{}, and the cell was ended: {why}",
+                crate::gate::CLOSED_ITSELF
+            )));
+        }
+    }
+    if let Some(let_alone) = &let_alone {
+        sys::signal::restore(let_alone);
+    }
     let ended = now();
     let news = read_news(news_read);
     sys::signal::restore(&caught);
@@ -1124,6 +1225,14 @@ struct Watched {
 /// child ignored for the grace period is made final. The wait is interrupted
 /// by a signal, never lost.
 ///
+/// Where the cell reaches through a gate, the gate is seen to in the same
+/// wait: a program of the cell asking for a connection wakes the launcher as
+/// a signal does. A gate that closes itself ends the cell, as a request to
+/// stop does: a cell whose connections cannot be kept is not left reaching
+/// for nothing. Before a stop is passed on the gate is told the cell is
+/// being ended, so that what the program lets go of from then on is cut with
+/// the cell in the record, and not closed by the program.
+///
 /// `ended` looks at the child without waiting, and `forward` takes what is to
 /// be passed on and says whether a grace period runs from now on. Only the
 /// alarm that ends such a period counts: an alarm from anywhere else is no
@@ -1134,13 +1243,20 @@ fn supervise(
     mut forward: impl FnMut(i32) -> bool,
     mut ended: impl FnMut() -> io::Result<Option<sys::Exit>>,
     mut limit_rang: impl FnMut() -> bool,
+    mut gate: Option<&mut crate::gate::Gate>,
 ) -> io::Result<Watched> {
     let mut asked = false;
     let mut made_final = false;
     let mut armed = false;
     loop {
-        sys::signal::wait()?;
-        let received = sys::signal::take_all();
+        let signaled = match gate.as_mut() {
+            Some(gate) => gate.wait()?,
+            None => {
+                sys::signal::wait()?;
+                true
+            }
+        };
+        let received = if signaled { sys::signal::take_all() } else { 0 };
         let alarm = received & sys::signal::bit(sys::SIGALRM) != 0;
         let expired = armed && alarm;
         let mut request = sys::STOP_SIGNALS
@@ -1151,9 +1267,19 @@ fn supervise(
         if request.is_none() && !armed && alarm && limit_rang() {
             request = Some(sys::SIGTERM);
         }
+        // A request to stop from the gate: it closed itself.
+        if request.is_none() && !asked && gate.as_ref().is_some_and(|gate| gate.broken.is_some()) {
+            request = Some(sys::SIGTERM);
+        }
         let final_request = expired || (request.is_some() && asked);
         if let Some(signal) = request.map_or(expired.then_some(sys::SIGKILL), Some) {
             // The grace period is over, or nothing waits for one any more.
+            if let Some(gate) = gate.as_deref_mut() {
+                // The cell is being ended from here, whatever the program
+                // does with the time it is given: what it lets go of from now
+                // on is cut with the cell, and not closed by it.
+                gate.the_cell_is_ending();
+            }
             armed = forward(if final_request { sys::SIGKILL } else { signal });
             made_final |= final_request;
             asked = true;
@@ -1245,8 +1371,10 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, news: Ow
             false
         },
         || sys::ended(init),
-        // No limit is kept here: the launcher keeps it.
+        // No limit is kept here: the launcher keeps it. No gate either: the
+        // launcher alone sees to it.
         || false,
+        None,
     ) {
         Ok(watched) => watched.end,
         Err(error) => fail(
@@ -1348,6 +1476,7 @@ fn init(
         },
         // No limit is kept here: the launcher keeps it.
         || false,
+        None,
     ) {
         Ok(watched) => watched.end,
         Err(error) => fail(
@@ -1913,6 +2042,16 @@ fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
             sys::loopback_up,
         )?;
     }
+    // The gate listens on the cell's own loopback, which only programs of the
+    // cell can reach. Its listeners are made here, in the cell's network
+    // namespace, and handed to the launcher, which stays outside it.
+    step(Point::Gate, "opening the gate", || match &mut plan.gate {
+        Some(gate) => gate.open_in_the_stage(),
+        None => Ok(()),
+    })?;
+    if let Some(gate) = &mut plan.gate {
+        gate.let_go_in_the_stage();
+    }
 
     let anchor = c(&plan.anchor)?;
     step(Point::EmptyRoot, "creating the empty root", || {
@@ -2390,6 +2529,8 @@ pub(crate) struct Plan {
     unlocked: Unlocks,
     /// The network of the host, shared; `None` for one of the cell's own.
     pub(crate) network: Option<Network>,
+    /// The gate, where the cell reaches through one; `None` without.
+    pub(crate) gate: Option<crate::gate::Gate>,
     /// The longest the cell may live, in seconds.
     time_limit: Option<u32>,
     /// The cell's id.
@@ -2519,6 +2660,58 @@ fn hold_network(network: &Network, unlocked: Unlocks) -> io::Result<Network> {
     Ok(network)
 }
 
+/// The gate of a cell that reaches through one, as `--reach` asked: what
+/// it may reach, and the pair its listeners come over.
+///
+/// The gate promises two things: that the network is reached only through it,
+/// and that every connection is a line. Both hold only while the two locks
+/// that hold the network hold, as with a shared one:
+///
+/// * Landlock, of ABI version 6 (Linux 6.12) or later, closes the user's
+///   abstract Unix sockets to the cell. Without it a service of the host's
+///   could be asked, over one, to reach the network for the cell, and no line
+///   would say so.
+/// * The call filter refuses the sockets of other kinds: netlink, packets,
+///   VSOCK. VSOCK reaches the host of a virtual machine from any network
+///   namespace, and the cell's own is no wall against it.
+fn open_gate(
+    rules: &crate::gate::Rules,
+    unlocked: Unlocks,
+    id: &str,
+) -> io::Result<crate::gate::Gate> {
+    for (lock, closes) in [
+        (Lock::Landlock, "the user's abstract Unix sockets"),
+        (
+            Lock::Seccomp,
+            "the sockets of other kinds, among them those between virtual machines",
+        ),
+    ] {
+        if unlocked.off(lock) {
+            return Err(io::Error::other(format!(
+                "the gate is not opened without {lock:?}, the lock that closes {closes} to \
+                 the cell: a service of the host's could then be made to reach the network \
+                 for it. Take no lock off, or grant no gate"
+            )));
+        }
+    }
+    let version = sys::landlock::abi().ok_or_else(|| {
+        io::Error::other(
+            "the gate is not opened here: this kernel has no Landlock, and nothing else \
+             closes the user's abstract Unix sockets to the cell, which a service of the \
+             host's could be made to reach the network through. Grant no gate on this \
+             kernel",
+        )
+    })?;
+    if version < 6 {
+        return Err(io::Error::other(format!(
+            "the gate is not opened here: this kernel's Landlock is ABI version {version}, \
+             and the gate needs version 6 (Linux 6.12), which closes the user's abstract \
+             Unix sockets to the cell. Grant no gate on this kernel"
+        )));
+    }
+    crate::gate::Gate::new(rules.clone(), crate::gate::Gate::port_for(id))
+}
+
 /// The first TCP port a process without privileges over this network may
 /// bind, as the kernel keeps it: `net.ipv4.ip_unprivileged_port_start`, 1024
 /// on most systems. Where it cannot be read, nothing is refused here and the
@@ -2624,7 +2817,30 @@ impl Plan {
             Some(network) => Some(hold_network(network, unlocked)?),
             None => None,
         };
+        let gate = match &spec.reach {
+            Some(rules) => Some(open_gate(rules, unlocked, &spec.id)?),
+            None => None,
+        };
         let mut env = spec.env.clone();
+        // The gate is the cell's proxy, and a program that asks the
+        // environment for one is told of it, as the options refuse to say
+        // otherwise.
+        if let (Some(gate), Some(rules)) = (&gate, &spec.reach) {
+            // What is the cell's own is reached where it is, and the program
+            // is told to leave it alone, unless a rule grants the host's
+            // loopback: the two have the same addresses, and then the
+            // loopback a program of the cell is told of is the host's.
+            let own = (!rules.reaches_loopback()).then(|| String::from("localhost,127.0.0.1,::1"));
+            for variable in PROXY_VARIABLES {
+                let value = match (variable == "NO_PROXY", &own) {
+                    (true, Some(own)) => own.clone(),
+                    (true, None) => continue,
+                    _ => format!("http://127.0.0.1:{}", gate.port()),
+                };
+                env.push((variable.to_string(), value.clone()));
+                env.push((variable.to_ascii_lowercase(), value));
+            }
+        }
         if !spec.id.is_empty() {
             // Last, so that it is what the cell sees should its name be given
             // twice; the options refuse that in any case.
@@ -2643,6 +2859,7 @@ impl Plan {
             max_processes: spec.max_processes,
             unlocked,
             network,
+            gate,
             time_limit: spec.time_limit,
             id: spec.id.clone(),
         })
@@ -3271,6 +3488,7 @@ mod tests {
                 max_processes: 0,
                 unlocked: Unlocks::default(),
                 network: None,
+                gate: None,
                 time_limit: None,
                 id: String::new(),
             };

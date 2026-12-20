@@ -626,6 +626,105 @@ host's loopback as well as anywhere the host can route to, and `--listen 8080`
 opens the port on the host's addresses, where the host's firewall applies.
 The cell has no address of its own; its traffic is the host's.
 
+A port is not the only grant there is: `--reach` names destinations, and the
+cell then keeps a network of its own ([below](#the-network-by-name-through-a-gate)).
+
+### The network by name, through a gate
+
+A port is a blunt grant: `--net 443` reaches port 443 on every address the
+host can route to. **`--reach RULE`** names destinations instead, and the
+cell never touches the host's network. It keeps a network namespace of its
+own, with a loopback and nothing else, and asks a **gate** in the launcher
+for every connection. The gate holds the cell to its rules, connects for it,
+and carries the bytes.
+
+```console
+$ mkdir site && echo 'hello from the host' > site/hello.txt
+$ python3 -m http.server 8000 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
+$ until curl --silent --noproxy '*' --output /dev/null http://127.0.0.1:8000/hello.txt; do sleep 0.1; done
+$ rsandbox run --reach 127.0.0.1:8000 --ro /usr --env PATH=/usr/bin:/bin \
+    -- curl --silent http://127.0.0.1:8000/hello.txt
+hello from the host
+$ rsandbox run --reach 127.0.0.1:8000 --ro /usr --env PATH=/usr/bin:/bin \
+    -- curl --silent http://127.0.0.1:9000/ 2>&1
+rsandbox: the gate refused '127.0.0.1:9000' over http: no rule of the gate names 127.0.0.1:9000
+rsandbox: no rule of the gate names 127.0.0.1:9000
+```
+
+A cell's programs find the gate as any program finds a proxy: `HTTP_PROXY`,
+`HTTPS_PROXY` and `ALL_PROXY` name it. `curl`, Python's `urllib`, `pip` and
+`npm` need no change of their own. What they need is what any program needs
+in a cell: for TLS, the certificates of the host, which every profile grants
+with `/etc` (a cell built grant by grant needs `--ro /etc/ssl/certs` or the
+like); and somewhere to keep a cache, as `/tmp` of a profile is. Seen here:
+`pip` and `npm` installing through the gate from their registries
+([docs/tools.md](docs/tools.md)). Under TLS the gate carries bytes it does
+not read: the connection is still between the program and its server. Over
+plain HTTP it reads each request of a connection the program keeps, judges
+it, and carries it with its address taken out, as it does the first. Of the
+two lines of a refusal above, the first is the launcher's, on its error
+stream; the second is what the gate answered, which `curl` prints as the
+page it was given.
+
+A rule is a domain, or a range of addresses, with a port or without:
+
+| Rule | What it reaches |
+|---|---|
+| `example.com` | `example.com` and everything under it, on 80 and 443 |
+| `api.example.com:8443` | that name, on that port |
+| `10.0.0.0/8:5432` | a range of addresses, on that port |
+| `192.0.2.10` | one address, on 80 and 443 |
+| `[2001:db8::/32]:443` | a range of the sixth version: the prefix goes inside the brackets |
+
+Four things are looked at before anything is connected:
+
+* **A name is looked at before it is looked up.** A name no rule covers is
+  refused without a lookup: no resolver hears that the cell asked for it.
+* **An address needs a rule for its range.** A rule of a name grants no
+  address.
+* **What a granted name resolves to must be on the public internet**, unless
+  its range is granted too: a public name cannot lead the cell to the host's
+  loopback, to its private network, or to a metadata address.
+* **`Host` has to be the place the request asks for.** Over plain HTTP the
+  gate reads every request, and refuses one that asks by its address for one
+  place and by its `Host` for another.
+
+Every connection is a line in the record, and never what went across:
+
+```console
+$ rsandbox run --reach 127.0.0.1:8000 --ro /usr --env PATH=/usr/bin:/bin \
+    --record reach.jsonl --record-key record.key \
+    -- curl --silent http://127.0.0.1:8000/hello.txt
+hello from the host
+$ rsandbox run --reach 127.0.0.1:8000 --ro /usr --env PATH=/usr/bin:/bin \
+    --record reach.jsonl --record-key record.key \
+    -- curl --silent http://127.0.0.1:9000/ 2>&1
+rsandbox: the gate refused '127.0.0.1:9000' over http: no rule of the gate names 127.0.0.1:9000
+rsandbox: no rule of the gate names 127.0.0.1:9000
+$ python3 -c 'import json; [print(*([c["via"], c["asked"], c["ended"], c["why"] or "-"] if c["schema"] == 2 else ["cell", c["ended"], *c["gate"]["rules"], c["gate"]["connections"], "refused", c["gate"]["refused"]])) for c in map(json.loads, open("reach.jsonl"))]'
+http 127.0.0.1:8000 closed -
+cell exit 127.0.0.1:8000 1 refused 0
+http 127.0.0.1:9000 refused no rule of the gate names 127.0.0.1:9000
+cell exit 127.0.0.1:8000 1 refused 1
+$ rsandbox verify reach.jsonl --json | python3 -c 'import json, sys; a = json.loads(sys.stdin.read()); print(a["whole"], a["lines"])'
+True 4
+$ kill $!
+```
+
+The lines that begin with `cell` are the lines about the cells: how each
+ended, its rules, how many connections the gate kept a line about, and how
+many it refused. A line of a connection says how the program asked (`http`,
+`connect` or `socks`), what it asked for, the address that was reached, how
+it ended (`closed`, `refused`, `failed`; `cut` when the cell ended with it
+open; `moved` when the program asked for another place on the same
+connection), why where it was refused, how long it was open, how many
+requests of the web were read on it, and how many bytes went each way. The
+name is plain text: where a cell went is what the record is for. The line
+about the cell carries the gate too: its port, its rules and the totals.
+
+`--reach` needs Linux 6.12 or later (Landlock ABI 6), and cannot be given
+with `--net`, `--listen` or `--udp`. Only TCP connections are carried.
+
 ### Stopping a cell
 
 A request to stop the launcher (`TERM`, `INT`, `HUP`, `QUIT`) reaches the
@@ -638,7 +737,7 @@ command for good. Killing the launcher ends the cell at once. The time limit
 | Code | Meaning |
 |---|---|
 | the command's own | it ran and ended |
-| `125` | the cell could not be built; the reason is on stderr |
+| `125` | the cell could not be built, or the gate of the cell closed itself and the cell was ended; the reason is on stderr |
 | `127` | the command could not start; the reason is on stderr |
 | `128 + n` | the command was killed by signal `n`; the launcher dies by the same signal |
 | `124` | the time limit ended the cell |
@@ -726,7 +825,8 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
 ## Limits, stated plainly
 
 * **A network grant is a port, not an address.** `--net 5432` reaches that
-  port on the host's loopback as well as anywhere else.
+  port on the host's loopback as well as anywhere else. `--reach` is the
+  grant by destination.
 * **With `--listen`, the ports are exact only for sockets that were bound.** A
   socket that was never bound can still listen, on a port the kernel picks:
   Landlock has no rule for `listen`, and no filter can see whether a socket
@@ -739,6 +839,22 @@ ARM, AArch64 ILP32): those tables are generated but could not be compiled here.
   the kernel has no rule for UDP ports yet.
 * **No names over TCP alone.** A cell with `--net` and no `--udp` resolves no
   name. Add `--udp`, or use addresses.
+* **Through a gate (`--reach`), a rule names an address, not what a shared
+  server serves.** On an address a rule grants, the cell may ask, over TLS,
+  for any other name served there: the gate carries TLS and reads nothing in
+  it. Over plain HTTP it reads, and refuses a request whose `Host` is not
+  the place it asks for.
+* **Through a gate, a request for another place moves the connection
+  there.** A program that asks for another place before it has the answer
+  to the request before loses that answer: the gate does not read answers.
+  Programs ask one at a time.
+* **Through a gate, a program that uses TLS needs the certificates of the
+  host**, as it does in any cell: a profile grants them with `/etc`.
+* **Through a gate, names resolve where the gate is.** The launcher asks the
+  host's resolver for the names a rule covers, and for no others; a cell
+  has no resolver of its own.
+* **A gate carries TCP only, and holds 256 connections at once** for one
+  cell. No UDP: no QUIC, and no datagram of a cell's own.
 * **The resolver's file is a grant.** A cell resolves names through
   `/etc/resolv.conf` as the host has it. Where that file is a link to one
   outside `/etc` (under WSL it is), grant it by its name as well:

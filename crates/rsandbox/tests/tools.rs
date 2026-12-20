@@ -12,17 +12,22 @@
 //! tests say so and return, as the cell tests do (`RSANDBOX_REQUIRE_CELLS=1`
 //! makes that a failure).
 //!
-//! Nothing here reaches the network: each recipe is run in the form that
-//! needs none, so that the suite says the same on a host that has none.
+//! Nothing here reaches beyond the host's loopback: each recipe is run in
+//! the form that needs no network, so that the suite says the same on a host
+//! that has none; and what the gate carries goes to a registry of the
+//! suite's own.
 // A test that cannot prepare a file of its own, or start the launcher, has
 // nothing left to test: it may panic there and say why.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The launcher, as it is on this host.
 const EXE: &str = env!("CARGO_BIN_EXE_rsandbox");
@@ -1041,7 +1046,7 @@ fn a_desktop_of_the_cell_s_own_is_a_screen_and_nothing_of_the_hosts() {
     let script = format!(
         "Xvfb $DISPLAY -screen 0 1024x768x24 -ac -nolisten tcp 2>/dev/null & \
          for i in $(seq 1 50); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done; \
-         {shown} sleep 2; \
+         {shown} for i in $(seq 1 100); do xwininfo -root -tree | grep -q '\"{client}\"' && break; sleep 0.1; done; \
          xwininfo -root -tree | grep -c '\"{client}\"'; \
          echo \"DISPLAY is $DISPLAY, and /tmp/.X11-unix holds $(ls /tmp/.X11-unix)\"; \
          test ! -e '{hosts}' && echo 'the display of the host is not here'; \
@@ -1146,4 +1151,341 @@ fn a_device_granted_by_name_works_as_granted_and_no_other_does() {
         .and(&["--rw", device])
         .run(&["true"])
         .ended(3, "a device with no person's word");
+}
+
+// ---- packages through the gate ----------------------------------------------------------------
+
+/// A registry of the suite's own, on the host's loopback: each path serves
+/// what it maps to, on connections the other end keeps, and the first line
+/// of every request it took is kept. What is not there is not found.
+struct Registry {
+    port: u16,
+    taken: Arc<Mutex<Vec<String>>>,
+}
+
+impl Registry {
+    /// A registry with the files `with` maps, told the port it listens on.
+    fn start(with: impl FnOnce(u16) -> HashMap<String, (String, Vec<u8>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port on the loopback");
+        let port = listener.local_addr().unwrap().port();
+        let files = Arc::new(with(port));
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&taken);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let (kept, files) = (Arc::clone(&kept), Arc::clone(&files));
+                std::thread::spawn(move || serve(&mut stream, &files, &kept));
+            }
+        });
+        Self { port, taken }
+    }
+
+    /// The first line of each request it took, in the order it took them.
+    fn taken(&self) -> Vec<String> {
+        self.taken.lock().unwrap().clone()
+    }
+}
+
+/// Answer each request on a connection with the file it asks for, for as
+/// long as the other end keeps the connection.
+fn serve(
+    stream: &mut TcpStream,
+    files: &HashMap<String, (String, Vec<u8>)>,
+    taken: &Mutex<Vec<String>>,
+) {
+    use std::io::{Read, Write};
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let mut byte = [0u8; 1];
+    loop {
+        // The head, to the empty line that ends it.
+        let mut came = Vec::new();
+        loop {
+            if stream.read_exact(&mut byte).is_err() {
+                return;
+            }
+            came.push(byte[0]);
+            if came.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&came);
+        let first = text.lines().next().unwrap_or_default().to_string();
+        // A body, of the length the head gives: it is not waited for after.
+        let length = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if stream.read_exact(&mut vec![0u8; length]).is_err() {
+            return;
+        }
+        taken.lock().unwrap().push(first.clone());
+        let path = first
+            .split(' ')
+            .nth(1)
+            .unwrap_or_default()
+            .split('#')
+            .next()
+            .unwrap_or_default();
+        let mut answer = match files.get(path) {
+            Some((kind, body)) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes(),
+            None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        };
+        if let Some((_, body)) = files.get(path) {
+            answer.extend_from_slice(body);
+        }
+        if stream.write_all(&answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// `bytes` in the base64 of RFC 4648: how npm names the integrity of what it
+/// installs.
+fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut said = String::new();
+    for three in bytes.chunks(3) {
+        let byte = |at: usize| three.get(at).copied().unwrap_or(0) as u32;
+        let all = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for at in 0..4 {
+            said.push(LETTERS[((all >> (18 - 6 * at)) & 63) as usize] as char);
+        }
+        for _ in three.len()..3 {
+            said.pop();
+        }
+        said.extend(std::iter::repeat_n('=', 3 - three.len()));
+    }
+    said
+}
+
+#[test]
+fn pip_and_npm_install_through_the_gate_from_a_registry() {
+    if unavailable() {
+        return;
+    }
+    let Some(python) = tool("Python", &["python3"]) else {
+        return;
+    };
+    // pip, and what it builds with: in the system's Python, for the cell
+    // has nothing of any user's.
+    let probes = output(Command::new(python).args(["-I", "-c", "import pip, setuptools"]));
+    if probes.code() != 0 {
+        missing(format!(
+            "the system's Python has no pip and setuptools to install with: {}",
+            probes.err.trim()
+        ));
+        return;
+    }
+    let Some(npm) = npm() else {
+        return;
+    };
+
+    // A wheel and a tarball of the same little package, built in cells as
+    // the tests of each build them.
+    let (dir, house) = (scratch("registry"), scratch("registry-house"));
+    put(&dir, "thing/setup.py", SETUP);
+    put(&dir, "thing/thing/__init__.py", "VALUE = 41 + 1\n");
+    let (built, store) = (
+        format!("{}=/work/thing", dir.join("thing").display()),
+        format!("{}=/work/house", house.display()),
+    );
+    Cell::given(&[
+        "--profile",
+        "build",
+        "--rw",
+        &built,
+        "--rw",
+        &store,
+        "--cwd",
+        "/work/thing",
+    ])
+    .run(&[
+        "python3",
+        "-m",
+        "pip",
+        "wheel",
+        "--quiet",
+        "--no-deps",
+        "--no-index",
+        "--no-cache-dir",
+        "--no-build-isolation",
+        "-w",
+        "/work/house",
+        ".",
+    ])
+    .ended(0, "a wheel built in the cell");
+    let wheel = std::fs::read(house.join("thing-1.0-py3-none-any.whl")).expect("the wheel");
+    put(
+        &dir,
+        "module/package.json",
+        "{ \"name\": \"local-thing\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n",
+    );
+    put(&dir, "module/index.js", "module.exports = 41 + 1\n");
+    let (module, packed) = (
+        format!("{}=/work/module", dir.join("module").display()),
+        format!("{}=/work/house", house.display()),
+    );
+    npm.clone()
+        .cell(&["--rw", &module, "--rw", &packed, "--cwd", "/work/module"])
+        .run(&npm.clone().command(&[
+            "pack",
+            "--ignore-scripts",
+            "--loglevel=error",
+            "--pack-destination",
+            "/work/house",
+        ]))
+        .ended(0, "a tarball packed in the cell");
+    let tarball = std::fs::read(house.join("local-thing-1.0.0.tgz")).expect("the tarball");
+
+    // The registry: a page, a simple index with the wheel for pip, and a
+    // packument with the tarball for npm.
+    use sha2::{Digest, Sha256, Sha512};
+    let index = format!(
+        "<!DOCTYPE html><html><body><a href=\"../../pkg/thing-1.0-py3-none-any.whl#sha256={}\">\
+         thing-1.0-py3-none-any.whl</a></body></html>\n",
+        Sha256::digest(&wheel)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let registry = Registry::start(|port| {
+        let tarball_at = format!("http://127.0.0.1:{port}/pkg/local-thing-1.0.0.tgz");
+        let packument = format!(
+            "{{\"_id\":\"local-thing\",\"name\":\"local-thing\",\"dist-tags\":{{\"latest\":\"1.0.0\"}},\
+             \"versions\":{{\"1.0.0\":{{\"_id\":\"local-thing@1.0.0\",\"name\":\"local-thing\",\
+             \"version\":\"1.0.0\",\"dist\":{{\"tarball\":\"{tarball_at}\",\
+             \"integrity\":\"sha512-{}\"}}}}}}}}",
+            base64(&Sha512::digest(&tarball))
+        );
+        HashMap::from([
+            (
+                "/hello.txt".to_string(),
+                (
+                    "text/plain".to_string(),
+                    b"hello from the registry\n".to_vec(),
+                ),
+            ),
+            (
+                "/simple/thing/".to_string(),
+                ("text/html; charset=utf-8".to_string(), index.into_bytes()),
+            ),
+            (
+                "/pkg/thing-1.0-py3-none-any.whl".to_string(),
+                ("application/octet-stream".to_string(), wheel.clone()),
+            ),
+            (
+                "/local-thing".to_string(),
+                ("application/json".to_string(), packument.into_bytes()),
+            ),
+            (
+                "/pkg/local-thing-1.0.0.tgz".to_string(),
+                ("application/octet-stream".to_string(), tarball.clone()),
+            ),
+        ])
+    });
+    let reach = format!("127.0.0.1:{}", registry.port);
+    let where_to = format!("http://127.0.0.1:{}", registry.port);
+    // The profile asks that a person approve a cell with the network.
+    let gate = ["--approve", "--reach", &reach];
+
+    // Python's own client, told of the gate as any program is.
+    let fetched = Cell::profile("build", &dir)
+        .and(&gate)
+        .run(&[
+            "python3",
+            "-I",
+            "-c",
+            &format!(
+                "import urllib.request; print(urllib.request.urlopen('{where_to}/hello.txt')\
+             .read().decode().strip())"
+            ),
+        ])
+        .ended(0, "Python's urllib through the gate");
+    assert_eq!(fetched.out, "hello from the registry\n");
+
+    // pip, from the simple index.
+    Cell::profile("build", &dir)
+        .and(&gate)
+        .run(&[
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+            "--index-url",
+            &format!("{where_to}/simple/"),
+            "--target",
+            "/work/vendor",
+            "thing",
+        ])
+        .ended(0, "pip installing through the gate");
+    assert!(dir.join("vendor/thing/__init__.py").is_file());
+
+    // npm, from the registry, with a cache of the cell's own.
+    put(
+        &dir,
+        "package.json",
+        "{ \"name\": \"work\", \"version\": \"1.0.0\", \"private\": true }\n",
+    );
+    let work = format!("{}=/work", dir.display());
+    npm.clone()
+        .cell(&["--rw", &work, "--cwd", "/work"])
+        .and(&gate)
+        .run(&npm.clone().command(&[
+            "install",
+            "--registry",
+            &where_to,
+            "--cache",
+            "/tmp/npm-cache",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--loglevel=error",
+            "local-thing",
+        ]))
+        .ended(0, "npm installing through the gate");
+    assert!(dir.join("node_modules/local-thing/index.js").is_file());
+    let used = npm
+        .cell(&["--rw", &work, "--cwd", "/work"])
+        .run(&[
+            "node",
+            "-e",
+            "console.log('the package says', require('local-thing'))",
+        ])
+        .ended(0, "the package in the cell");
+    assert_eq!(used.out, "the package says 42\n", "{}", used.describe());
+
+    // Each reached the registry, in the form a server takes from one of its
+    // own: the gate took the address out of every request, on the
+    // connections each of them kept.
+    let taken = registry.taken();
+    for begin in [
+        "GET /hello.txt ",
+        "GET /simple/thing/ ",
+        "GET /pkg/thing-1.0-py3-none-any.whl ",
+        "GET /local-thing ",
+        "GET /pkg/local-thing-1.0.0.tgz ",
+    ] {
+        assert!(
+            taken.iter().any(|line| line.starts_with(begin)),
+            "{begin:?} was not asked as it is: {taken:?}"
+        );
+    }
+    assert!(
+        taken
+            .iter()
+            .all(|line| line.starts_with("GET /") && !line.contains("://")),
+        "{taken:?}"
+    );
 }

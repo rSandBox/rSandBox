@@ -245,6 +245,7 @@ mod tests {
             max_processes: 0,
             network: None,
             time_limit: None,
+            reach: None,
             notice: None,
             record: None,
             record_key: None,

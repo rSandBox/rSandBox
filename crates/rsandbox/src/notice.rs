@@ -60,6 +60,50 @@ pub struct Network {
     pub udp: bool,
 }
 
+/// The gate of the cell, where it reached the network through one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Gate {
+    /// The port the gate listens on, on the cell's own loopback.
+    pub port: u16,
+    /// What the cell may reach, as `--reach` gave it.
+    pub rules: Vec<String>,
+    /// The connections a line is kept about: those the program asked for,
+    /// and those the gate refused.
+    pub connections: u64,
+    /// Those a rule of the gate refused, or the gate does not serve.
+    pub refused: u64,
+    /// Those it allowed that did not come to anything.
+    pub failed: u64,
+    /// The bytes that went from the cell to the other side.
+    pub sent: u64,
+    /// The bytes that came the other way.
+    pub received: u64,
+}
+
+impl Gate {
+    /// The gate as it was asked for: nothing has gone through it yet.
+    pub fn asked(port: u16, rules: Vec<String>) -> Self {
+        Self {
+            port,
+            rules,
+            connections: 0,
+            refused: 0,
+            failed: 0,
+            sent: 0,
+            received: 0,
+        }
+    }
+
+    /// Note what went through.
+    pub fn counted(&mut self, told: crate::gate::Told) {
+        self.connections = told.connections;
+        self.refused = told.refused;
+        self.failed = told.failed;
+        self.sent = told.sent;
+        self.received = told.received;
+    }
+}
+
 /// The line itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Line {
@@ -97,6 +141,8 @@ pub struct Line {
     pub devices: bool,
     /// The network of the host, when it was shared.
     pub network: Option<Network>,
+    /// The gate, when the cell reached through one.
+    pub gate: Option<Gate>,
     /// The Landlock ABI version of the kernel, when it has Landlock.
     pub landlock_abi: Option<u32>,
     /// The locks that were closed, by name.
@@ -147,6 +193,7 @@ impl Line {
             max_processes,
             devices,
             network,
+            gate: None,
             landlock_abi,
             locks: Vec::new(),
             record: None,
@@ -274,6 +321,10 @@ mod tests {
                 udp: false,
             }),
             landlock_abi: Some(6),
+            gate: Some(Gate::asked(
+                31337,
+                vec!["example.com".to_string(), "10.0.0.0/8:5432".to_string()],
+            )),
             locks: vec![
                 "mounts".to_string(),
                 "landlock".to_string(),
@@ -300,6 +351,9 @@ mod tests {
             "\"writable\":false",
             "\"connect\":[443]",
             "\"landlock_abi\":6",
+            "\"port\":31337",
+            "\"rules\":[\"example.com\",\"10.0.0.0/8:5432\"]",
+            "\"connections\":0",
         ] {
             assert!(json.contains(held), "{json} has no {held}");
         }

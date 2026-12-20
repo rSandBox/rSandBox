@@ -321,10 +321,10 @@ fn parent_of(pid: u32) -> Option<u32> {
 fn family(root: u32) -> Vec<u32> {
     let mut parents: Vec<(u32, u32)> = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>()
-            && let Some(parent) = parent_of(pid)
-        {
-            parents.push((pid, parent));
+        if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
+            if let Some(parent) = parent_of(pid) {
+                parents.push((pid, parent));
+            }
         }
     }
     let mut found = vec![root];

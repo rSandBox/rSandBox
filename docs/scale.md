@@ -31,6 +31,13 @@ What a cell adds to the host's own tools — a compiler, a package manager, a
 browser, a screen of Xvfb's — is measured in [tools.md](tools.md), under
 "What a cell costs them": no more than the few milliseconds of the building.
 
+**What a gate adds**, measured on 2026-12-19 with a release build on the same
+machine, nine rounds interleaved so that the differences are what
+count: a cell of `true` takes 4.4 to 4.9 ms to build, with a gate and without one: the gate adds at most 0.35 ms, within what two rounds differ; one fetch of 64 MiB runs at 1.5 to 1.7 GiB/s through the gate, where a cell sharing the network does 2.8 to 3.1 and the host itself 3.6 to 4.1; 300 small requests one after another take 0.45 ms each through the gate and 0.23 to 0.25 ms in a cell sharing the network: the gate adds a fifth of a millisecond. A gate holds two
+descriptors of the launcher for each connection open and at most 256
+connections at once, with two for its listeners: a cell that reaches through
+one can cost its launcher 514 descriptors beyond its own.
+
 ## 2. How many cells a machine holds
 
 The kernel publishes a limit for each thing a cell takes, and `rsandbox doctor`
@@ -184,6 +191,8 @@ measured with the harness.
 * The memory of cells that do work.
 * Cells started by many threads at once: one thread asked here.
 * The namespace quota reached for real.
+* The gate on an idle machine, with names that resolve somewhere beyond
+  the loopback, and with many cells reaching at once.
 * Many cells asked through the server at once: its cost was measured one
   call at a time.
 * The host's tools on another machine, and those this one has not
