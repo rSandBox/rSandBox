@@ -331,6 +331,21 @@ fn sockets(
     program.extend(block);
 }
 
+/// A program as the kernel takes it, an instruction at a time: its code,
+/// its two jumps and its value, little-endian whatever the machine, so that
+/// the same program has the same bytes everywhere. What the record's digest
+/// of the filter is taken over.
+pub fn bytes_of(program: &[libc::sock_filter]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(program.len() * 8);
+    for instruction in program {
+        bytes.extend(instruction.code.to_le_bytes());
+        bytes.push(instruction.jt);
+        bytes.push(instruction.jf);
+        bytes.extend(instruction.k.to_le_bytes());
+    }
+    bytes
+}
+
 /// Install `program` as the system-call filter of the calling process.
 /// `no_new_privs` must already be set.
 pub fn install(program: &[libc::sock_filter]) -> io::Result<()> {

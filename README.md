@@ -389,6 +389,7 @@ time-limit 1
 | `grants`, `tmpfs`, `max_processes`, `devices`, `network`, `gate`, `locks`, `landlock_abi` | the cell as it was actually built |
 | `profile`, `approved`, `posture`, `exposed` | the governance decision and what it was based on |
 | `memory_limit`, `cpu_limit`, `memory_peak`, `cpu_time_us` | the limits asked for, and what a limited cell used |
+| `isolation`, `host` | what held the command (`cell`), and the machine: kernel, architecture, the hypervisor or container it runs in where it says so, and the SHA-256 of the system-call filter. A reader of a record can judge how strongly each cell was held |
 | `record`, `journal` | the record digest and journald status, when asked for |
 
 ### The record

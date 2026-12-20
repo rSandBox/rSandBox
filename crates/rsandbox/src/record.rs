@@ -45,14 +45,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// The shape of a line, so that a reader knows what it holds. A reader
-/// refuses a line of a later shape. The line about a cell has shape
-/// [`CELL`], 1. The line about a connection through a cell's gate has shape
-/// 2, the latest: a reader of a version before the gate refuses it, rather
-/// than saying whole of a record whose lines it does not know.
+/// refuses a line of a later shape, rather than saying whole of a record
+/// whose lines it does not know. Shape 1 is the line about a cell of 0.1.
+/// Shape 2, of 0.2, is both kinds of line: the line about a cell, which
+/// says how strongly the cell was held (`isolation`, `host`) and what it
+/// was exposed to, and the line about a connection through its gate.
 pub const SCHEMA: u32 = 2;
 
 /// The shape of the line about a cell.
-pub const CELL: u32 = 1;
+pub const CELL: u32 = SCHEMA;
 
 /// Where journald takes what programs send it.
 const JOURNAL: &str = "/run/systemd/journal/socket";

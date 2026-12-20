@@ -949,6 +949,9 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
                 }),
                 plan.locks(),
             );
+            if let Some(host) = &mut line.host {
+                host.filter = filter_digest(&plan);
+            }
             let way_out = crate::posture::holds_a_way_out(&spec.confidential, &plan)?;
             if !spec.rules.is_empty() || way_out {
                 let reading = crate::posture::read(&plan, &spec.confidential)?;
@@ -1709,20 +1712,37 @@ fn lock(plan: &Plan) -> io::Result<()> {
     }
     if !plan.unlocked.off(Lock::Seccomp) {
         step(Point::Seccomp, "closing the seccomp lock", || {
-            let network = match &plan.network {
-                None => sys::seccomp::Network::Own,
-                Some(network) => sys::seccomp::Network::Shared {
-                    udp: network.udp,
-                    listen: !network.listen.is_empty(),
-                },
-            };
-            let program = sys::seccomp::cell_program(network).ok_or_else(|| {
+            let program = sys::seccomp::cell_program(filter_network(plan)).ok_or_else(|| {
                 io::Error::other("rSandBox has no system-call table for this machine")
             })?;
             sys::seccomp::install(&program)
         })?;
     }
     Ok(())
+}
+
+/// What the system-call filter of a cell allows of the network.
+fn filter_network(plan: &Plan) -> sys::seccomp::Network {
+    match &plan.network {
+        None => sys::seccomp::Network::Own,
+        Some(network) => sys::seccomp::Network::Shared {
+            udp: network.udp,
+            listen: !network.listen.is_empty(),
+        },
+    }
+}
+
+/// The SHA-256 of the filter the cell's command will run under, as the
+/// kernel takes it: the same program `lock` installs. `None` where the lock
+/// is taken off, or rSandBox has no table for this machine.
+fn filter_digest(plan: &Plan) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if plan.unlocked.off(Lock::Seccomp) {
+        return None;
+    }
+    let program = sys::seccomp::cell_program(filter_network(plan))?;
+    let digest = Sha256::digest(sys::seccomp::bytes_of(&program));
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The second lock: allow exactly the granted rights, whatever the mounts say.

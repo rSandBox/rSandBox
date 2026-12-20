@@ -186,6 +186,137 @@ pub struct Line {
     /// The processor time it used, in microseconds, where it was limited.
     #[serde(default)]
     pub cpu_time_us: Option<u64>,
+    /// What held the command: `cell`, this program's namespaces, locks and
+    /// filter on the host's own kernel. A reader judges how strongly by it
+    /// and by `host`.
+    #[serde(default)]
+    pub isolation: Option<String>,
+    /// The machine the cell ran on, as far as a process without privileges
+    /// can tell.
+    #[serde(default)]
+    pub host: Option<Host>,
+}
+
+/// The machine a cell ran on, as a process without privileges can tell it:
+/// what a reader of the line needs to judge how strongly the cell was held.
+/// A cell shares the host's kernel, so a kernel's exploit is a way out of
+/// it; a hypervisor around the host is a second wall.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Host {
+    /// The kernel's release, as `uname -r` says it: the kernel the cell
+    /// shared.
+    pub kernel: String,
+    /// The machine's architecture.
+    pub architecture: String,
+    /// The hypervisor the machine runs under, where it says so: `kvm`,
+    /// `qemu`, `vmware`, `microsoft`, `oracle`, `xen`, `amazon`, `google`,
+    /// `parallels`, `wsl`; `unknown` where only the processor says there is
+    /// one. `None` where nothing says so: bare metal, or a hypervisor that
+    /// hides itself.
+    pub hypervisor: Option<String>,
+    /// The container the launcher ran in, where one says so: `docker` or
+    /// `podman`.
+    pub container: Option<String>,
+    /// The SHA-256 of the system-call filter the command ran under, as the
+    /// kernel took it; `None` where that lock was taken off. Two cells with
+    /// the same digest had the same filter.
+    pub filter: Option<String>,
+}
+
+impl Host {
+    /// This machine, as far as it says.
+    pub fn here() -> Self {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default();
+        Self {
+            hypervisor: hypervisor(&kernel),
+            kernel,
+            architecture: std::env::consts::ARCH.to_string(),
+            container: container(),
+            filter: None,
+        }
+    }
+}
+
+/// The hypervisor this machine runs under, where it says so. On x86 the
+/// processor says whether there is one (its `hypervisor` flag), and the
+/// firmware's tables (DMI) say which; elsewhere only the tables, and only
+/// for names that are a hypervisor's alone.
+fn hypervisor(kernel: &str) -> Option<String> {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default()
+    };
+    let flagged = processor_says_hypervisor();
+    if flagged == Some(false) {
+        return None;
+    }
+    // WSL's kernel names itself; its tables are Hyper-V's.
+    if kernel.to_ascii_lowercase().contains("microsoft") {
+        return Some("wsl".to_string());
+    }
+    let vendor = read("/sys/class/dmi/id/sys_vendor");
+    let product = read("/sys/class/dmi/id/product_name");
+    // A name of a maker that also makes machines (Microsoft, Google,
+    // Amazon) counts only with the product of its hypervisor.
+    let named = [
+        ("qemu", vendor.contains("QEMU") || product.contains("QEMU")),
+        ("kvm", product.contains("KVM")),
+        ("vmware", vendor.contains("VMware")),
+        (
+            "oracle",
+            vendor.contains("innotek") || product.contains("VirtualBox"),
+        ),
+        (
+            "xen",
+            vendor.contains("Xen") || !read("/sys/hypervisor/type").is_empty(),
+        ),
+        ("parallels", vendor.contains("Parallels")),
+        (
+            "microsoft",
+            vendor.contains("Microsoft") && product.contains("Virtual Machine"),
+        ),
+        ("google", product.contains("Google Compute Engine")),
+        (
+            "amazon",
+            vendor.contains("Amazon EC2") && flagged == Some(true),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, so)| so.then(|| name.to_string()));
+    match (named, flagged) {
+        (Some(name), _) => Some(name),
+        (None, Some(true)) => Some("unknown".to_string()),
+        (None, _) => None,
+    }
+}
+
+/// Whether the processor says it runs under a hypervisor: the `hypervisor`
+/// flag of x86, from the first processor's lines of `/proc/cpuinfo`. `None`
+/// where it has no such flags.
+fn processor_says_hypervisor() -> Option<bool> {
+    use std::io::BufRead;
+    let file = std::fs::File::open("/proc/cpuinfo").ok()?;
+    for line in io::BufReader::new(file).lines().take(64) {
+        let line = line.ok()?;
+        if let Some(flags) = line.strip_prefix("flags") {
+            return Some(flags.split_whitespace().any(|flag| flag == "hypervisor"));
+        }
+    }
+    None
+}
+
+/// The container the launcher runs in, where one says so.
+fn container() -> Option<String> {
+    if std::path::Path::new("/.dockerenv").exists() {
+        Some("docker".to_string())
+    } else if std::path::Path::new("/run/.containerenv").exists() {
+        Some("podman".to_string())
+    } else {
+        None
+    }
 }
 
 impl Line {
@@ -230,6 +361,8 @@ impl Line {
             cpu_limit: None,
             memory_peak: None,
             cpu_time_us: None,
+            isolation: Some("cell".to_string()),
+            host: Some(Host::here()),
         }
     }
 
@@ -379,6 +512,8 @@ mod tests {
             cpu_limit: None,
             memory_peak: None,
             cpu_time_us: None,
+            isolation: Some("cell".to_string()),
+            host: None,
         }
     }
 

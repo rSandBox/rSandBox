@@ -203,7 +203,13 @@ connects for it and carries the bytes (section 6).
     changed where a profile has rules, and the grants as they were enforced:
     every path with its place and its right, the tmpfs directories, the
     process limit, the device files, the network, the Landlock version and
-    the locks that were closed. Where there is a record, the line carries
+    the locks that were closed. It says what held the command (`isolation`:
+    `cell`) and on what machine (`host`): the kernel's release, the
+    architecture, the hypervisor the machine runs under where the processor
+    or the firmware's tables say so (on WSL, `wsl`), the container where one
+    says so, and the SHA-256 of the system-call filter as the kernel took
+    it, so that a reader of a record can judge how strongly each cell was
+    held without trusting a claim. Where there is a record, the line carries
     the digest of the cell's line in it, and whether the whole line or a
     shortened one went to journald. A cell that could not be built has a
     line too, with the sentence that says why. So has one that failed after
@@ -1254,8 +1260,9 @@ would be a grant to change what is said of it.
 
 Around the line of `--result`, which is flattened into it:
 
-* `schema`, the number of the shape of the line: `1` for a line about a
-  cell, `2` for a line about a connection through the gate;
+* `schema`, the number of the shape of the line: `2` for every line 0.2
+  writes, about a cell or about a connection through the gate. 0.1 wrote
+  `1`; a reader refuses a shape later than its own;
 * `cell`, the id of the cell, and `launcher`, the user and the process that
   started it;
 * `program`, as it was named on the command line;

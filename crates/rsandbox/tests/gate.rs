@@ -732,7 +732,7 @@ fn a_line_is_kept_for_each_connection_and_the_chain_is_whole() {
         .collect();
     assert_eq!(lines.len(), 5, "{lines:?}");
     let entry = lines.last().unwrap();
-    assert_eq!(entry["schema"], 1);
+    assert_eq!(entry["schema"], 2);
     assert_eq!(
         entry["gate"]["port"],
         gate_port.parse::<u16>().unwrap(),

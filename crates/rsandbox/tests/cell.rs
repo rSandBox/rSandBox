@@ -2840,7 +2840,7 @@ fn a_record_is_kept_whole_and_chained() {
     let mut before: Option<String> = None;
     for (at, entry) in entries.iter().enumerate() {
         let (raw, cell, digest) = (raw[at], &cells[at], &digests[at]);
-        assert_eq!(entry["schema"], 1, "{entry}");
+        assert_eq!(entry["schema"], 2, "{entry}");
         assert_eq!(entry["cell"], *cell, "{entry}");
         match &before {
             None => assert_eq!(entry["prev"], serde_json::Value::Null, "{entry}"),
@@ -3760,5 +3760,42 @@ fn a_profile_adds_its_grants_and_its_rules_ask_for_a_person() {
         .output();
         assert_eq!(ran.code(), 3, "{}", ran.describe());
         assert_eq!(line_of(&ran)["posture"], "has-residue");
+    }
+}
+
+#[test]
+fn the_line_says_what_held_the_cell_and_on_what_machine() {
+    if unavailable().is_some() {
+        return;
+    }
+    let line_with = |extra: &[&str]| {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--result", "2"]),
+            list(extra),
+            list(&["--", BIN, "__check", "exit", "0"]),
+        ]))
+        .output();
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        line_of(&ran)
+    };
+    let line = line_with(&[]);
+    assert_eq!(line["isolation"], "cell", "{line}");
+    let host = &line["host"];
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    assert_eq!(host["kernel"], kernel.trim(), "{line}");
+    assert_eq!(host["architecture"], std::env::consts::ARCH, "{line}");
+    let filter = host["filter"].as_str().expect("the filter's digest");
+    assert!(
+        filter.len() == 64 && filter.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{line}"
+    );
+    // The same cell, the same filter; a cell that shares the network, another.
+    assert_eq!(line_with(&[])["host"]["filter"], filter);
+    let shared = line_with(&["--net"]);
+    assert_ne!(shared["host"]["filter"], filter, "{shared}");
+    // A hypervisor is named only where the machine says there is one.
+    if let Some(name) = host["hypervisor"].as_str() {
+        assert!(!name.is_empty(), "{line}");
     }
 }
