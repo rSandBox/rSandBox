@@ -196,7 +196,7 @@ connects for it and carries the bytes (section 6).
 28. **A line about the cell** is written, where `--result` asked for one: one
     line of JSON, in one write, to a descriptor the caller opened
     (`--result 3`) or appended to a file (`--result FILE`). It says how the
-    cell ended (`exit`, `signal`, `stopped`, `killed`, `time-limit` or
+    cell ended (`exit`, `signal`, `stopped`, `killed`, `time-limit`, `memory-limit` or
     `failed`), the code or the signal, the time limit and how long the
     building, the command and the whole cell took, the cell's id, the
     profile, whether a person approved the cell and what it could have
@@ -681,10 +681,42 @@ sentence: the namespace quota when `unshare` answers `ENOSPC`, the task limit
 when `fork` answers `EAGAIN`, with `rsandbox doctor` named as the place that
 says which limit binds.
 
-There are no limits on processor time or memory yet. The kernel's cgroup v2
-can give a user a delegated subtree (`Delegate=` on `user@.service`, or
-`systemd-run --scope`); `rsandbox doctor` reports whether this user has one.
-That is on the roadmap.
+**Memory and processor time.** `--memory SIZE` and `--cpus N` are kept by
+cgroup v2, in a cgroup of the cell's own. A process without privileges may
+write the files of a cgroup, and move processes into one, only below a
+cgroup that was delegated to its user, so the launcher finds one first, once
+per process:
+
+1. The cgroup it is in, if this user owns that cgroup, the launcher is the
+   only process in it, and its parent lets it hold the memory, cpu and pids
+   controllers. It then moves itself into a `launcher` cgroup below it, since
+   a cgroup with processes of its own cannot hand controllers down.
+2. Otherwise, a transient scope from this user's systemd, as rootless Podman
+   and `systemd-run --user --scope -p Delegate=yes` get one: a
+   `StartTransientUnit` call over D-Bus (the session bus, or the manager's
+   own socket `$XDG_RUNTIME_DIR/systemd/private`), naming the launcher's
+   process, with `Delegate=true`. The client is in `src/bus.rs`: it writes
+   one kind of call, reads either byte order, refuses a message over 1 MiB or
+   nested deeper than 64, and is fuzzed. What the reply says is not trusted:
+   the launcher waits until `/proc/self/cgroup` puts it in the scope it asked
+   for.
+
+The controllers are then enabled below that cgroup, and each cell gets
+`cell-<first 16 of its id>` with `memory.max`, `memory.swap.max` set to 0
+(no swap beyond the limit), `memory.oom.group` set to 1 (an out-of-memory
+kill ends every process of the cell, never one of them) and `cpu.max` as a
+quota of a 100 ms period. The stage moves itself into that cgroup before it
+makes any namespace, so the cell's cgroup namespace is rooted there: inside,
+`/proc/self/cgroup` reads `0::/`, and nothing of the host's tree is in view.
+When the cell has ended the launcher reads `memory.events`, `memory.peak` and
+`cpu.stat`: an out-of-memory kill makes the result line say `memory-limit`,
+and `memory_peak` and `cpu_time_us` say what the cell used. The cgroup is
+then removed.
+
+Where no cgroup can be had, a cell that asks for a limit is refused with the
+reason, and `rsandbox doctor` says which way applies here (probe `cell
+limits`). A cell that asks for no limit never touches a cgroup, and costs
+nothing more.
 
 ## 9. What was measured
 
@@ -721,6 +753,16 @@ binary), median of 300 runs: 1.81 ms in a network of the cell's own; 1.99 ms
 with `--net`; 1.94 ms with `--net 443`; 1.85 ms with `--net 443 --listen
 8080`. So 0.1 to 0.2 ms; which part of the cell it comes from was not
 measured.
+
+What a memory or processor limit costs, measured on 2026-12-20 the same way
+(`/bin/true` with `/usr`, 150 runs of each kind, alternating): 5.2 ms with no
+limit, 12.1 ms with `--memory 256M`, 11.4 ms with `--memory` and `--cpus`
+(the 90th percentile 7.0, 45.5 and 16.7 ms). The 6 to 7 ms is the launcher
+asking systemd for its scope and waiting until it is in it; the cell's own
+cgroup costs little beside it. A launcher asks once, so it is paid per
+`rsandbox run`, and per tool call of `rsandbox mcp`, whose calls are each a
+`rsandbox run`. The machine was busier than for the table above (5.2 ms
+against 3.1 ms for the plain cell).
 
 These are numbers from one machine, in a virtual machine, to be redone on bare
 metal.
@@ -1028,7 +1070,7 @@ source.
 
 ## 13. How it is tested
 
-278 tests, run in debug and in release builds and one at a time, on
+298 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:

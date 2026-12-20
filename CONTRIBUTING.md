@@ -364,13 +364,13 @@ crates.io version are therefore always the same code.
    crates.io, and the crate installs:
 
    ```console
-   $ gh attestation verify rsandbox-X.Y.Z-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox
+   $ gh attestation verify rsandbox-X.Y.Z-x86_64-unknown-linux-musl.tar.gz -R rSandBox/rSandBox
    $ cargo install --locked rsandbox
    ```
 
 **No token for crates.io is kept anywhere.** Publishing uses crates.io
 Trusted Publishing. On crates.io, each crate's settings trust the repository
-`rsh1k/rSandBox`, the workflow `release.yml` and the GitHub environment
+`rSandBox/rSandBox`, the workflow `release.yml` and the GitHub environment
 `crates-io`. The job proves which run it is with the run's OpenID Connect
 token, gets a crates.io token for that job only, and the token is revoked
 when the job ends. A crate added to the workspace needs the same trusted

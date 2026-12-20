@@ -299,6 +299,8 @@ pub struct Answer {
     pub looked_everywhere: bool,
     /// Whether it could read confidential data and also reach out.
     pub exposure: Exposure,
+    /// How much memory and processor time it may use, where limited.
+    pub limits: crate::limits::Limits,
     /// The profile the grants came from, when one did.
     pub profile: Option<crate::profiles::Named>,
     /// What its rules say.
@@ -821,6 +823,7 @@ pub(crate) fn from_reading(
         credentials: reading.credentials,
         looked_everywhere: reading.looked_everywhere,
         exposure: reading.exposure,
+        limits: spec.limits,
         profile: spec.profile.clone(),
         verdict,
         reason,

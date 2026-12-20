@@ -12,6 +12,8 @@
 //! test below says so when one is not.
 #![deny(unsafe_code)]
 
+#[path = "../../crates/rsandbox/src/bus.rs"]
+pub mod bus;
 #[path = "../../crates/rsandbox/src/capacity.rs"]
 pub mod capacity;
 #[path = "../../crates/rsandbox/src/cell.rs"]
@@ -24,6 +26,8 @@ pub mod doctor;
 pub mod gate;
 #[path = "../../crates/rsandbox/src/hook.rs"]
 pub mod hook;
+#[path = "../../crates/rsandbox/src/limits.rs"]
+pub mod limits;
 #[path = "../../crates/rsandbox/src/mcp.rs"]
 pub mod mcp;
 #[path = "../../crates/rsandbox/src/notice.rs"]
@@ -66,8 +70,9 @@ mod declared {
         assert_eq!(
             modules,
             [
-                "capacity", "cell", "check", "doctor", "gate", "hook", "main", "mcp", "notice",
-                "platform", "posture", "probe", "profiles", "record", "report", "usage", "verify",
+                "bus", "capacity", "cell", "check", "doctor", "gate", "hook", "limits", "main",
+                "mcp", "notice", "platform", "posture", "probe", "profiles", "record", "report",
+                "usage", "verify",
             ],
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );
@@ -91,5 +96,21 @@ mod declared {
                 "the seed of the built-in profile {name} is not its file"
             );
         }
+    }
+
+    /// Each seed of the `bus` target is a message as systemd sends one, and
+    /// reads as such: the fuzzer starts from what is real.
+    #[test]
+    fn every_seed_of_the_bus_is_a_message() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/bus");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(dir).expect("the seeds of the bus").flatten() {
+            let bytes = std::fs::read(entry.path()).expect("a seed");
+            let read = super::bus::parse(&bytes)
+                .unwrap_or_else(|why| panic!("{}: {why}", entry.path().display()));
+            assert!(read.reply_serial.is_some(), "{}", entry.path().display());
+            seeds += 1;
+        }
+        assert!(seeds >= 3);
     }
 }

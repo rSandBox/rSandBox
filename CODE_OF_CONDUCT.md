@@ -16,7 +16,7 @@ technically-accurate contempt that makes a project unpleasant to contribute to.
 ## Reporting
 
 Report privately through
-[GitHub's advisory form](https://github.com/rsh1k/rSandBox/security/advisories/new),
+[GitHub's advisory form](https://github.com/rSandBox/rSandBox/security/advisories/new),
 which is monitored by the maintainers and not public.
 
 Reports are handled confidentially. Maintainers who cannot be impartial about a

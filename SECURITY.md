@@ -6,7 +6,7 @@ ordinary user process do to itself; it does not defend the kernel.
 ## Reporting a vulnerability
 
 Report privately through GitHub's advisory form:
-**https://github.com/rsh1k/rSandBox/security/advisories/new**
+**https://github.com/rSandBox/rSandBox/security/advisories/new**
 
 Please do not open a public issue for anything exploitable. You will get an
 acknowledgement within 72 hours and an assessment within seven days. If a fix
@@ -179,6 +179,6 @@ release, and there are no branches per release.
 Until that is cut, a fix is had by building `main`:
 
 ```console
-$ git clone https://github.com/rsh1k/rSandBox
+$ git clone https://github.com/rSandBox/rSandBox
 $ cd rSandBox && cargo build --release
 ```

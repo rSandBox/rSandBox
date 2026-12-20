@@ -75,6 +75,16 @@ GRANTS:
                                  unless its profile has a rule for exposure
 
 LIMITS AND REPORTS:
+    --memory SIZE                the most memory the cell may hold, as 512M or 2G
+                                 (powers of 1024): what its processes allocate, the
+                                 files of its tmpfs and its page cache, with no swap
+                                 beyond it. A cell that needs more is ended, all of
+                                 it, and ends memory-limit
+    --cpus N                     the processor time the cell may use, as 2 or 0.5
+                                 processors. Both are kept in a cgroup of the cell's
+                                 own, below one this user's systemd delegates; where
+                                 there is none, a cell that asks is refused.
+                                 rsandbox doctor says which
     --time SECONDS               the longest the cell may live. At the end of it
                                  COMMAND is asked to stop, and made to after the
                                  grace period; the exit is then 124

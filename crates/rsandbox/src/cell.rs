@@ -78,6 +78,9 @@ pub struct Spec {
     /// How many processes the command and all it starts may run at once. Zero
     /// means no limit.
     pub max_processes: u64,
+    /// How much memory and processor time the cell may use, kept in a
+    /// cgroup of its own.
+    pub limits: crate::limits::Limits,
     /// The network of the host, shared. `None` leaves the cell a network
     /// namespace of its own, with nothing to reach but its loopback.
     pub network: Option<Network>,
@@ -480,6 +483,7 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         cwd: PathBuf::from("/"),
         dev: true,
         max_processes: 0,
+        limits: crate::limits::Limits::default(),
         network: None,
         time_limit: None,
         notice: None,
@@ -565,6 +569,14 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
             Some("--pids") => {
                 let value = value(&mut index)?;
                 spec.max_processes = processes("--pids", text(&value)?)?;
+            }
+            Some("--memory") => {
+                let value = value(&mut index)?;
+                spec.limits.memory = Some(crate::limits::memory("--memory", text(&value)?)?);
+            }
+            Some("--cpus") => {
+                let value = value(&mut index)?;
+                spec.limits.cpu = Some(crate::limits::cpus("--cpus", text(&value)?)?);
             }
             Some("--time") => {
                 let value = value(&mut index)?;
@@ -910,6 +922,8 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     );
     line.profile = spec.profile.as_ref().map(|profile| profile.name.clone());
     line.approved = spec.approve;
+    line.memory_limit = spec.limits.memory;
+    line.cpu_limit = spec.limits.cpu;
     line.gate = spec.reach.as_ref().map(|rules| {
         crate::notice::Gate::asked(crate::gate::Gate::port_for(&spec.id), rules.said())
     });
@@ -956,10 +970,16 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
                     gate.tell_with(move |ended| connections.keep(ended).map(|_| ()));
                 }
             }
+            if spec.limits.any() {
+                plan.group = Some(crate::limits::Group::make(&spec.id, spec.limits)?);
+            }
             if let Some(dir) = &plan.owned_anchor {
                 std::fs::create_dir(dir)?;
             }
             let end = launch(&mut plan, command, &mut line, began);
+            if let (Some(group), Ok(_)) = (&plan.group, &end) {
+                line.used(group.usage());
+            }
             if let (Some(said), Some(gate)) = (&mut line.gate, &plan.gate) {
                 said.counted(gate.told());
             }
@@ -1087,12 +1107,18 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     // clock, when the command starts; and whichever process of the chain
     // cannot go on says there why, so that the line about the cell says it.
     let (news_read, news_write) = sys::pipe()?;
+    // This process alone holds the writing end of this pipe, for as long as
+    // it lives: the chain reads in it whether the launcher is still there.
+    // The kernel ends the stage with the launcher, but not at once, and a
+    // stage that is still ending must not let the command start.
+    let (life_read, life_write) = sys::pipe()?;
     let stage = match sys::fork().map_err(said_fork)? {
-        sys::Fork::Child => stage(plan, command, launcher, news_write),
+        sys::Fork::Child => stage(plan, command, launcher, news_write, life_read, life_write),
         sys::Fork::Parent(stage) => stage,
     };
     // Only the chain holds the other end from now on: the pipe ends with it.
     drop(news_write);
+    drop(life_read);
     // The gate writes to sockets of programs that may be gone by then. A
     // write into one raises SIGPIPE, which would end the launcher before the
     // record of the cell is written: it is let alone while the gate is kept,
@@ -1328,7 +1354,17 @@ fn said_fork(error: io::Error) -> io::Error {
 /// Forked from the launcher: build the root, then look after the cell's `init`.
 /// `news` is the launcher's end of the pipe the `init` writes the command's
 /// start on, and a process of the chain why it gave up.
-fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, news: OwnedFd) -> ! {
+fn stage(
+    plan: &mut Plan,
+    command: &[OsString],
+    launcher: sys::Process,
+    news: OwnedFd,
+    life: OwnedFd,
+    life_write: OwnedFd,
+) -> ! {
+    // The launcher's end, which no process of the chain may hold: the pipe
+    // must end when the launcher does, and with nothing else.
+    drop(life_write);
     let mut news = std::fs::File::from(news);
     // First thing: on the launcher's pipe, this process would drain the bytes
     // that wake the launcher, and the launcher those that wake this process.
@@ -1338,6 +1374,18 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, news: Ow
             BUILD_FAILED,
             &format!("cannot start the cell: {error}"),
         );
+    }
+    // Into the cell's cgroup before anything else, so that what the cell
+    // starts is counted from its first page, and its cgroup namespace is
+    // rooted there.
+    if let Some(group) = &plan.group {
+        if let Err(error) = group.enter() {
+            fail(
+                &mut news,
+                BUILD_FAILED,
+                &format!("cannot put the cell under its limits: {error}"),
+            );
+        }
     }
     if let Err(error) = build(plan, launcher) {
         fail(
@@ -1365,6 +1413,7 @@ fn stage(plan: &mut Plan, command: &[OsString], launcher: sys::Process, news: Ow
             alive_read,
             alive_write,
             report_write,
+            life,
             &mut news,
         ),
         Ok(sys::Fork::Parent(init)) => init,
@@ -1427,6 +1476,7 @@ fn init(
     alive: OwnedFd,
     alive_write: OwnedFd,
     report: OwnedFd,
+    life: OwnedFd,
     news: &mut std::fs::File,
 ) -> ! {
     if let Err(error) = sys::signal::renew() {
@@ -1447,6 +1497,25 @@ fn init(
         );
     }
     drop(alive);
+    // Last, after every step of the building: the launcher itself. A stage
+    // the kernel is ending with a launcher that was killed may not have
+    // ended yet, and what it holds open says nothing then. This pipe's
+    // writing end only the launcher holds, so it ends when the launcher
+    // does, and the command never starts after it.
+    match sys::other_end_gone(&life) {
+        Ok(false) => {}
+        Ok(true) => fail(
+            news,
+            BUILD_FAILED,
+            "cannot start the command: the launcher ended before it started",
+        ),
+        Err(error) => fail(
+            news,
+            BUILD_FAILED,
+            &format!("cannot start the command: {error}"),
+        ),
+    }
+    drop(life);
     // The command starts now, as the launcher measures the building by it.
     // Said before the fork. The pipe closes itself when the command is run:
     // the command inherits nothing of it, while the process about to run it
@@ -2548,6 +2617,9 @@ pub(crate) struct Plan {
     pub(crate) gate: Option<crate::gate::Gate>,
     /// The longest the cell may live, in seconds.
     time_limit: Option<u32>,
+    /// The cell's cgroup, where it is limited; made just before it is
+    /// launched, and removed when the plan is dropped.
+    group: Option<crate::limits::Group>,
     /// The cell's id.
     id: String,
 }
@@ -2876,6 +2948,7 @@ impl Plan {
             network,
             gate,
             time_limit: spec.time_limit,
+            group: None,
             id: spec.id.clone(),
         })
     }
@@ -3505,6 +3578,7 @@ mod tests {
                 network: None,
                 gate: None,
                 time_limit: None,
+                group: None,
                 id: String::new(),
             };
             for target in given {

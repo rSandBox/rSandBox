@@ -115,7 +115,9 @@ pub struct Line {
     pub cell: String,
     /// How it ended: `exit`, `signal`, `stopped` (a request to stop was
     /// honoured within the grace period), `killed` (the request was made
-    /// final), `time-limit`, or `failed` (the cell could not be built).
+    /// final), `time-limit`, `memory-limit` (the kernel ended it for wanting
+    /// more memory than its limit), or `failed` (the cell could not be
+    /// built).
     pub ended: String,
     /// The command's exit code, when it ended by one.
     pub code: Option<i32>,
@@ -169,6 +171,21 @@ pub struct Line {
     /// a line written before this field existed.
     #[serde(default)]
     pub exposed: Option<bool>,
+    /// The most memory the cell's processes could hold together, in bytes,
+    /// when it was limited.
+    #[serde(default)]
+    pub memory_limit: Option<u64>,
+    /// The processor time the cell could use, in thousandths of one
+    /// processor, when it was limited.
+    #[serde(default)]
+    pub cpu_limit: Option<u32>,
+    /// The most memory it held at once, in bytes, where it was limited and
+    /// the kernel counts it.
+    #[serde(default)]
+    pub memory_peak: Option<u64>,
+    /// The processor time it used, in microseconds, where it was limited.
+    #[serde(default)]
+    pub cpu_time_us: Option<u64>,
 }
 
 impl Line {
@@ -209,6 +226,10 @@ impl Line {
             approved: false,
             posture: None,
             exposed: None,
+            memory_limit: None,
+            cpu_limit: None,
+            memory_peak: None,
+            cpu_time_us: None,
         }
     }
 
@@ -239,6 +260,16 @@ impl Line {
         self.ended = ended.to_string();
         self.code = code;
         self.signal = signal;
+    }
+
+    /// Note what a limited cell used. One the kernel ended for wanting more
+    /// memory than its limit ended `memory-limit`, whatever signal it died of.
+    pub fn used(&mut self, usage: crate::limits::Usage) {
+        self.memory_peak = usage.memory_peak;
+        self.cpu_time_us = usage.cpu_time_us;
+        if usage.out_of_memory && self.ended != "failed" {
+            self.ended = "memory-limit".to_string();
+        }
     }
 
     /// Note that nothing ran: the cell could not be built, or the command
@@ -344,6 +375,10 @@ mod tests {
             approved: true,
             posture: Some("file-reversible".to_string()),
             exposed: Some(false),
+            memory_limit: None,
+            cpu_limit: None,
+            memory_peak: None,
+            cpu_time_us: None,
         }
     }
 

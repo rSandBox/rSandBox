@@ -70,9 +70,13 @@ exception:
   each connection is a line: destination, address reached, outcome, bytes.
   Needs Linux 6.12.
 * **Limits and reports.** `--time SECONDS` (exit `124` at the end);
-  `--result FD|FILE` for one JSON line about how the cell ended; every cell
-  has a 256-bit id (`RSANDBOX_CELL`); `rsandbox doctor` says how many cells
-  this machine holds and which kernel limit binds first.
+  `--memory SIZE` and `--cpus N`, kept by cgroup v2 in a cgroup of the
+  cell's own, below a scope this user's systemd delegates (a cell over its
+  memory is ended whole and says `memory-limit`; the line gives
+  `memory_peak` and `cpu_time_us`); `--result FD|FILE` for one JSON line
+  about how the cell ended; every cell has a 256-bit id (`RSANDBOX_CELL`);
+  `rsandbox doctor` says how many cells this machine holds, which kernel
+  limit binds first, and whether memory and processor limits can be kept.
 * **Documents.** A manual at https://rsandbox.github.io;
   [docs/direction.md](docs/direction.md), the architecture decision (why
   rSandBox builds BSD's ideas in Rust instead of running a BSD);
@@ -86,6 +90,12 @@ exception:
 ### Fixed
 
 * `rsandbox doctor | head` panicked on the broken pipe.
+* **A command could start after its launcher was killed.** The kernel ends
+  the stage with the launcher, but a stage still being ended could hold the
+  pipe the cell's `init` checked, so in about one run in fifteen under load
+  the command started anyway. `init` now checks a pipe whose writing end only
+  the launcher holds, as the last thing before the command starts. Found by
+  the suite's kill-at-every-step test, run 40 times under full load.
 * A cell that failed after the fork (a missing directory, a program that
   cannot run) was reported as `exit` with code `125` or `127`; it is
   reported as `failed`, with the reason.
@@ -107,11 +117,11 @@ way, are in [docs/history](docs/history/0.2.0-development-notes.md).
 
 ### Tested
 
-* **278 tests**, in debug and release builds and one at a time, on kernel
+* **298 tests**, in debug and release builds and one at a time, on kernel
   6.18 (WSL2, x86-64), and on kernel 7.0 (GitHub's runners) by continuous
-  integration before this release. 14 of them drive the exposure guard
-  through the binary.
-* **Seven fuzz targets**, on every pull request and every night. Before
+  integration before this release. 14 of them drive the exposure guard,
+  and 7 the memory and processor limits, through the binary.
+* **Eight fuzz targets**, on every pull request and every night. Before
   this release the `profile` and `hook` targets ran about two million
   inputs each against the exposure rules, and found nothing.
 * Compiles with Rust 1.85.0, and on all 35 Linux targets the Rust toolchain
@@ -124,8 +134,9 @@ way, are in [docs/history](docs/history/0.2.0-development-notes.md).
 
 ### Not there yet
 
-* **No memory or CPU limits.** A cell can use all of the host's memory;
-  `--pids` and `--time` are the limits there are. cgroup v2 limits are next.
+* **Memory and processor limits need a delegated cgroup**: a systemd user
+  manager, or a cgroup this user owns. Without one, `--memory` and `--cpus`
+  are refused, and a cell without them can use all of the host's memory.
 * **The seccomp filter is a deny list:** about forty calls are refused and the
   rest allowed. A deny-by-default filter is planned.
 * **The kernel is shared.** A kernel exploit escapes any cell. A microVM tier
@@ -208,7 +219,7 @@ ABI version 6 (Linux 6.12). Root is not needed, and is not used.
 * UDP is all or nothing.
 
 The rest is under "Limits, stated plainly" in the
-[README of this tag](https://github.com/rsh1k/rSandBox/blob/v0.1.0/README.md#limits-stated-plainly).
+[README of this tag](https://github.com/rSandBox/rSandBox/blob/v0.1.0/README.md#limits-stated-plainly).
 
 **The download.** `rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz` holds the
 binary with the README, the licence (AGPL-3.0-or-later), NOTICE, and the
@@ -224,5 +235,5 @@ $ gh attestation verify rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz -R rsh1k
 
 **Problems.** Anything that lets a command do what its grants did not allow
 is a security issue:
-[SECURITY.md](https://github.com/rsh1k/rSandBox/blob/v0.1.0/SECURITY.md) says
+[SECURITY.md](https://github.com/rSandBox/rSandBox/blob/v0.1.0/SECURITY.md) says
 how to report it privately.

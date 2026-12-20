@@ -107,6 +107,7 @@ fn probes() -> Vec<Probe> {
     });
 
     probes.push(cgroups());
+    probes.push(cell_limits());
 
     let filesystems = filesystems();
     probes.push(if filesystems.iter().any(|f| f == "overlay") {
@@ -252,6 +253,16 @@ fn cgroups() -> Probe {
         }
         Ok(_) => Probe::new(name, Status::Missing, "cgroup v1 is mounted"),
         Err(error) => Probe::new(name, Status::Missing, format!("not mounted: {error}")),
+    }
+}
+
+/// Whether `--memory` and `--cpus` could be kept, and how. A cell without
+/// them runs either way, so their absence limits; it is not missing.
+fn cell_limits() -> Probe {
+    let name = "cell limits (--memory, --cpus)";
+    match crate::limits::probe() {
+        Ok(how) => Probe::new(name, Status::Ok, how),
+        Err(why) => Probe::new(name, Status::Limited, why),
     }
 }
 

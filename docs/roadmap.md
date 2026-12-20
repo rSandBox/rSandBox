@@ -239,7 +239,8 @@ purpose.
 ## Phase 5: limits
 
 * Processor time and memory, through a delegated cgroup v2 subtree where the
-  user has one, and refused with a sentence where there is none.
+  user has one, and refused with a sentence where there is none. **Done, in
+  the source:** `--memory SIZE`, `--cpus N`, ended `memory-limit`.
 * A wall-clock limit for a cell, in the grammar of stopping: a request first,
   then the end. **Done, in the source:** `--time SECONDS`, exit `124`.
 

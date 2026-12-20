@@ -81,6 +81,14 @@ pub struct Profile {
     /// names none.
     #[serde(default)]
     pub time: Option<u32>,
+    /// The most memory the cell may hold, as `--memory` takes it, where the
+    /// command line names none.
+    #[serde(default)]
+    pub memory: Option<String>,
+    /// The processor time the cell may use, as `--cpus` takes it, where the
+    /// command line names none.
+    #[serde(default)]
+    pub cpus: Option<String>,
     /// What the profile asks of a cell's posture.
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -139,6 +147,14 @@ pub fn read(text: &str, named: &str) -> Result<Profile, String> {
             ));
         }
     }
+    if let Some(memory) = &profile.memory {
+        crate::limits::memory("memory", memory)
+            .map_err(|error| format!("the profile '{named}', in 'memory': {error}"))?;
+    }
+    if let Some(cpus) = &profile.cpus {
+        crate::limits::cpus("cpus", cpus)
+            .map_err(|error| format!("the profile '{named}', in 'cpus': {error}"))?;
+    }
     Ok(profile)
 }
 
@@ -174,6 +190,8 @@ impl Profile {
             pids,
             nodev,
             time,
+            memory,
+            cpus,
             rules,
             confidential,
         } = self;
@@ -211,6 +229,14 @@ impl Profile {
             if spec.time_limit.is_none() {
                 spec.time_limit = Some(time);
             }
+        }
+        if let (Some(memory), None) = (memory, spec.limits.memory) {
+            spec.limits.memory =
+                Some(crate::limits::memory("memory", &memory).map_err(|e| said("memory", e))?);
+        }
+        if let (Some(cpus), None) = (cpus, spec.limits.cpu) {
+            spec.limits.cpu =
+                Some(crate::limits::cpus("cpus", &cpus).map_err(|e| said("cpus", e))?);
         }
         if nodev {
             spec.dev = false;
@@ -253,6 +279,7 @@ mod tests {
             cwd: PathBuf::from("/"),
             dev: true,
             max_processes: 0,
+            limits: crate::limits::Limits::default(),
             network: None,
             time_limit: None,
             reach: None,
@@ -403,6 +430,8 @@ mod tests {
             pids: None,
             nodev: false,
             time: None,
+            memory: None,
+            cpus: None,
             rules: Vec::new(),
             confidential: Vec::new(),
         }
@@ -424,6 +453,8 @@ mod tests {
             pids: None,
             nodev: false,
             time: None,
+            memory: None,
+            cpus: None,
             rules: Vec::new(),
             confidential: Vec::new(),
         }
@@ -447,12 +478,16 @@ mod tests {
             pids: Some(500),
             nodev: true,
             time: Some(600),
+            memory: Some("1G".to_string()),
+            cpus: Some("2".to_string()),
             rules: Vec::new(),
             confidential: Vec::new(),
         }
         .apply("x", &mut spec)
         .unwrap();
         assert_eq!((spec.max_processes, spec.time_limit), (7, Some(3)));
+        assert_eq!(spec.limits.memory, Some(1 << 30));
+        assert_eq!(spec.limits.cpu, Some(2000));
         assert!(!spec.dev);
         assert_eq!(spec.grants.len(), 1);
     }

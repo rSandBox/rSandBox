@@ -57,6 +57,20 @@ jobs:
       - name: Let unprivileged processes create user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
         shell: bash
+      # Memory and processor limits need a cgroup delegated to this user,
+      # which its systemd user manager gives. A runner's user has a manager
+      # only while it lingers; the tests of limits fail here without one.
+      - name: Start this user's systemd, for memory and processor limits
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for _ in $(seq 100); do
+            test -S "/run/user/$(id -u)/systemd/private" && break
+            sleep 0.1
+          done
+          test -S "/run/user/$(id -u)/systemd/private"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "RSANDBOX_REQUIRE_LIMITS=1" >> "$GITHUB_ENV"
+        shell: bash
       - run: cargo test --locked
       - run: cargo test --locked --release
       # The tests must pass when run one after another as well as at once.

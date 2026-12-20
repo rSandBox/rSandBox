@@ -97,7 +97,7 @@ jobs:
   # The same version on crates.io, from the same tag, once the binary above
   # was built and tested from it and its release published. No token is kept
   # in this repository: crates.io trusts this workflow (Trusted Publishing,
-  # set on each crate for the repository rsh1k/rSandBox, the workflow
+  # set on each crate for the repository rSandBox/rSandBox, the workflow
   # release.yml and the environment crates-io), and the action below trades
   # the run's OpenID Connect identity for a token that is revoked when the
   # job ends. Started by hand, the job packs both crates and builds what it

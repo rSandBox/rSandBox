@@ -76,7 +76,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 278 tests; every input reader fuzzed (seven targets) on every pull
+- 298 tests; every input reader fuzzed (eight targets) on every pull
   request and nightly.
 
 Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on crates.io.
@@ -101,15 +101,15 @@ by the release workflow and attested by GitHub:
 
 ```console
 $ V=0.2.0
-$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v$V/rsandbox-$V-x86_64-unknown-linux-musl.tar.gz
-$ curl -LO https://github.com/rsh1k/rSandBox/releases/download/v$V/SHA256SUMS
+$ curl -LO https://github.com/rSandBox/rSandBox/releases/download/v$V/rsandbox-$V-x86_64-unknown-linux-musl.tar.gz
+$ curl -LO https://github.com/rSandBox/rSandBox/releases/download/v$V/SHA256SUMS
 $ sha256sum -c SHA256SUMS
-$ gh attestation verify rsandbox-$V-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox
+$ gh attestation verify rsandbox-$V-x86_64-unknown-linux-musl.tar.gz -R rSandBox/rSandBox
 $ tar -xzf rsandbox-$V-x86_64-unknown-linux-musl.tar.gz
 $ install -m 755 rsandbox-$V-x86_64-unknown-linux-musl/rsandbox ~/.local/bin/
 ```
 
-**From source:** `git clone https://github.com/rsh1k/rSandBox && cd rSandBox && cargo build --release`.
+**From source:** `git clone https://github.com/rSandBox/rSandBox && cd rSandBox && cargo build --release`.
 The binary is `target/release/rsandbox`.
 
 ## Quick start
@@ -156,6 +156,8 @@ when the cell ends.
 | `--env KEY=VALUE` | one environment variable; nothing is inherited |
 | `--cwd DIR` | the starting directory (default `/`) |
 | `--pids N` | the most processes and threads at once |
+| `--memory SIZE` | the most memory the cell may hold, as `512M` or `2G` ([limits](#limits-results-and-capacity)) |
+| `--cpus N` | the processor time the cell may use, as `2` or `0.5` processors |
 | `--nodev` | no device files at all |
 | `--profile NAME\|FILE` | start from a named set of grants ([profiles](#profiles-and-rules)) |
 | `--confidential PATH` | mark a host path as confidential; grants nothing ([exposure](#the-exposure-guard)) |
@@ -378,12 +380,13 @@ time-limit 1
 | Field | Meaning |
 |---|---|
 | `cell` | the cell's id |
-| `ended` | `exit`, `signal`, `stopped`, `killed`, `time-limit` or `failed` |
+| `ended` | `exit`, `signal`, `stopped`, `killed`, `time-limit`, `memory-limit` or `failed` |
 | `code`, `signal` | the exit code, or the signal that ended the command |
 | `error` | the sentence, when the cell could not be built or was refused |
 | `build_ms`, `command_ms`, `total_ms` | how long building, the command and the whole call took |
 | `grants`, `tmpfs`, `max_processes`, `devices`, `network`, `gate`, `locks`, `landlock_abi` | the cell as it was actually built |
 | `profile`, `approved`, `posture`, `exposed` | the governance decision and what it was based on |
+| `memory_limit`, `cpu_limit`, `memory_peak`, `cpu_time_us` | the limits asked for, and what a limited cell used |
 | `record`, `journal` | the record digest and journald status, when asked for |
 
 ### The record
@@ -436,10 +439,20 @@ checked, is in [docs/integrations.md](docs/integrations.md).
 - **`--time SECONDS`** is the longest a cell may live. At the end the command
   gets `TERM`, then `KILL` ten seconds later; the exit is `124`.
 - **`--pids N`** bounds processes and threads (Linux 5.14+).
+- **`--memory SIZE`** bounds what the cell may hold in memory: what its
+  processes allocate, the files of its tmpfs and its page cache, with no swap
+  beyond it. A cell that needs more is ended, all of it, and its result line
+  says `memory-limit`. **`--cpus N`** bounds its processor time. Both are
+  kept by cgroup v2, in a cgroup of the cell's own; the result line then
+  also gives `memory_peak` and `cpu_time_us`. An unprivileged process may only
+  divide a cgroup that was delegated to it, so the launcher asks this user's
+  systemd for a scope with its cgroup delegated, as rootless Podman does (or
+  uses the cgroup it is in, where it owns it and is alone in it). Where
+  neither can be had, a cell that asks for a limit is refused, and `rsandbox
+  doctor` says why.
 - **Stopping:** `TERM`, `INT`, `HUP` or `QUIT` to the launcher reaches the
   command first. A second request, or ten seconds, ends it for good. Killing the
   launcher ends the cell at once.
-- **Memory and CPU are not yet limited** (see [known limits](#known-limits)).
 
 **`rsandbox doctor`** reports what the kernel allows and how many cells fit.
 Each cell costs four tasks and one namespace of each kind:
@@ -477,6 +490,10 @@ arithmetic.
 - **Landlock** (5.13+) for the second lock; without it the cell has one lock
   and says so. `--pids` needs 5.14. Network grants and `--reach` need Landlock
   ABI 6 (6.12).
+- For **`--memory` and `--cpus`**: cgroup v2 and a systemd user manager
+  that is delegated the memory and cpu controllers (`rsandbox doctor` says
+  whether it is; older systemd delegates cpu only with a drop-in, as for
+  rootless Podman), or a cgroup this user owns and the launcher is alone in.
 - **Ubuntu 24.04+** restricts user namespaces to programs with an AppArmor
   profile. `rsandbox doctor` detects this, and
   [docs/architecture.md](docs/architecture.md#12-requirements) explains the fix.
@@ -490,8 +507,10 @@ Stated plainly, so nobody relies on what is not there:
 - **The kernel is shared.** A kernel exploit is outside what a cell can stop.
   A microVM tier for high-risk calls is on the roadmap
   ([direction](docs/direction.md)).
-- **No memory or CPU limits yet.** One cell can use the host's memory. Planned
-  next, through cgroup v2.
+- **Memory and processor limits need a delegated cgroup.** On a machine
+  without a systemd user manager (or another cgroup this user owns), a cell
+  that asks for `--memory` or `--cpus` is refused, and one that asks for
+  neither can use the host's memory.
 - **The seccomp filter refuses a list of calls** and allows the rest. A
   deny-by-default filter is planned.
 - **A port grant is a port, not an address:** `--net 5432` reaches that port

@@ -38,8 +38,8 @@ first.
 
 * The manual: https://rsandbox.github.io
 * The repository, and the README that says what a cell is, what it needs and
-  where its limits are: https://github.com/rsh1k/rSandBox
-* Static binaries for x86-64 Linux: https://github.com/rsh1k/rSandBox/releases
+  where its limits are: https://github.com/rSandBox/rSandBox
+* Static binaries for x86-64 Linux: https://github.com/rSandBox/rSandBox/releases
 * Something exploitable goes to
-  https://github.com/rsh1k/rSandBox/security/advisories/new, never to a
+  https://github.com/rSandBox/rSandBox/security/advisories/new, never to a
   public issue.

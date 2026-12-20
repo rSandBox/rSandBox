@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         If a command in a cell could do what its grants did not allow, that is a
-        security issue: please report it privately, as [SECURITY.md](https://github.com/rsh1k/rSandBox/blob/main/SECURITY.md)
+        security issue: please report it privately, as [SECURITY.md](https://github.com/rSandBox/rSandBox/blob/main/SECURITY.md)
         says, and not here.
   - type: textarea
     id: what-happened
