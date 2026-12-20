@@ -3673,7 +3673,7 @@ fn a_profile_adds_its_grants_and_its_rules_ask_for_a_person() {
     assert!(
         entry["error"]
             .as_str()
-            .is_some_and(|error| error.contains("the profile refuses")),
+            .is_some_and(|error| error.starts_with("refused: nothing ran.")),
         "{entry}"
     );
     assert_eq!(entry["profile"], at(&asking), "{entry}");

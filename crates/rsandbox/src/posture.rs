@@ -83,6 +83,12 @@ pub struct Rule {
     /// every one when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub residue: Vec<String>,
+    /// Whether it is for a cell that is exposed (`true`: one that could read
+    /// confidential data and also reach out) or one that is not (`false`);
+    /// either when left out. A profile with any rule that names exposure
+    /// decides it alone: the floor of [`judge`] is then not added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<bool>,
     /// Why, said to whoever is asked to approve, and kept in the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -118,7 +124,54 @@ impl Rule {
                 .residue
                 .iter()
                 .any(|kind| reading.residue.contains(&kind.as_str()));
-        posture && residue
+        let exposure = self
+            .exposure
+            .is_none_or(|exposed| exposed == reading.exposure.exposed);
+        posture && residue && exposure
+    }
+}
+
+/// Whether a cell could read confidential data and also reach out of the
+/// machine. An agent reads untrusted text all the time, so those two legs are
+/// what an injected prompt needs to leak a secret: a cell that holds both is
+/// exposed. It is read from the grants, which the kernel enforces, before
+/// the cell is built. A socket that appears later, or lies deeper in a place
+/// granted for writing than the reading looks (see `looked_everywhere`), is
+/// not in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Exposure {
+    /// What the cell could reach that is confidential: the places marked so
+    /// that a grant reaches, and the stores of credentials it reaches,
+    /// sockets that act for this user included.
+    pub confidential: Vec<String>,
+    /// Its ways out: `network` (granted ports or the gate) and `socket` (any
+    /// socket it could reach, through which another process could carry data
+    /// further).
+    pub ways_out: Vec<&'static str>,
+    /// Both at once.
+    pub exposed: bool,
+}
+
+impl Exposure {
+    /// Why an exposed cell is stopped, as the reason of a refusal.
+    fn said(&self) -> String {
+        let shown: Vec<&str> = self
+            .confidential
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        let more = match self.confidential.len().saturating_sub(shown.len()) {
+            0 => String::new(),
+            n => format!(", and {n} more"),
+        };
+        format!(
+            "It could also reach what is confidential ({}{more}) while it holds a way out \
+             ({}). A cell that holds secrets and a way out is how an injected prompt leaks \
+             them: give the reading and the reaching out to two cells",
+            shown.join(", "),
+            self.ways_out.join(", ")
+        )
     }
 }
 
@@ -152,6 +205,13 @@ pub struct Credential {
     pub what: String,
 }
 
+impl Credential {
+    /// Whether it is a socket: what listens on it acts for this user.
+    fn is_socket(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|held| held.file_type().is_socket())
+    }
+}
+
 /// What the grants say the cell could do.
 #[derive(Debug, Serialize)]
 pub struct Reading {
@@ -169,6 +229,8 @@ pub struct Reading {
     /// Whether the places that may be changed were looked through for
     /// sockets to the end: they are not beyond the bounds of [`SOCKETS_UNDER`].
     pub looked_everywhere: bool,
+    /// Whether it could read confidential data and also reach out.
+    pub exposure: Exposure,
 }
 
 impl Reading {
@@ -235,6 +297,8 @@ pub struct Answer {
     /// Whether the places that may be changed were looked through for
     /// sockets to the end.
     pub looked_everywhere: bool,
+    /// Whether it could read confidential data and also reach out.
+    pub exposure: Exposure,
     /// The profile the grants came from, when one did.
     pub profile: Option<crate::profiles::Named>,
     /// What its rules say.
@@ -258,6 +322,11 @@ pub enum Verdict {
 /// What the rules say of a cell read as `reading`. A rule that denies is
 /// found first, whatever its place; then one that needs a person, unless a
 /// person approved.
+///
+/// Under every set of rules lies one floor: a cell that is exposed (it could
+/// read confidential data and also reach out) needs a person, unless a rule
+/// of the profile names exposure and so decides it. No profile at all is no
+/// exception: an agent on its own never runs such a cell.
 pub fn judge(reading: &Reading, rules: &[Rule], approved: bool) -> (Verdict, Option<String>) {
     let for_it = || rules.iter().filter(|rule| rule.is_for(reading));
     if let Some(rule) = for_it().find(|rule| rule.effect == Effect::Deny) {
@@ -266,14 +335,60 @@ pub fn judge(reading: &Reading, rules: &[Rule], approved: bool) -> (Verdict, Opt
     if approved {
         return (Verdict::Allow, None);
     }
+    if reading.exposure.exposed && !rules.iter().any(|rule| rule.exposure.is_some()) {
+        return (Verdict::NeedsAPerson, Some(reading.exposure.said()));
+    }
     match for_it().find(|rule| rule.effect == Effect::RequireApproval) {
         Some(rule) => (Verdict::NeedsAPerson, rule.reason.clone()),
         None => (Verdict::Allow, None),
     }
 }
 
-/// Read what the cell could do from what its spec resolved to.
-pub(crate) fn read(plan: &Plan) -> io::Result<Reading> {
+/// Whether a cell holds a way out, from what is cheap to know: the network
+/// or the gate, a socket granted by itself, a socket in a place granted for
+/// writing, or a socket that acts for this user that a grant reaches. These
+/// are the ways out [`exposure_of`] counts, found the same way. A cell that
+/// holds none is not exposed, whatever it could read, and its grants need no
+/// closer reading when no rule asks for one: the look for files of secrets
+/// through every granted directory, which costs a cell about a millisecond
+/// and a half, is then not made.
+///
+/// Each place marked confidential is looked at on the host here too, so that
+/// a mark that names nothing is refused whether or not the cell reaches out.
+pub(crate) fn holds_a_way_out(marked: &[PathBuf], plan: &Plan) -> io::Result<bool> {
+    for mark in marked {
+        on_the_host(mark)?;
+    }
+    if plan.network.is_some() || plan.gate.is_some() {
+        return Ok(true);
+    }
+    for grant in &plan.grants {
+        // What cannot be looked at is left to the reading, which says why.
+        let Ok(held) = std::fs::symlink_metadata(&grant.source) else {
+            return Ok(true);
+        };
+        if held.file_type().is_socket()
+            || (grant.writable && held.is_dir() && !sockets_under(&grant.source).0.is_empty())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(places_reached(plan).iter().any(Credential::is_socket))
+}
+
+/// A place marked confidential, as the host resolves it.
+fn on_the_host(mark: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(mark).map_err(|error| {
+        io::Error::other(format!(
+            "--confidential '{}' cannot be looked at on the host: {error}",
+            mark.display()
+        ))
+    })
+}
+
+/// Read what the cell could do from what its spec resolved to, with the
+/// places marked confidential.
+pub(crate) fn read(plan: &Plan, marked: &[PathBuf]) -> io::Result<Reading> {
     let mut reading = Reading {
         posture: Posture::NothingToUndo,
         changes: Vec::new(),
@@ -281,6 +396,7 @@ pub(crate) fn read(plan: &Plan) -> io::Result<Reading> {
         sockets: Vec::new(),
         credentials: Vec::new(),
         looked_everywhere: true,
+        exposure: Exposure::default(),
     };
     for grant in &plan.grants {
         let held = std::fs::symlink_metadata(&grant.source).map_err(|error| {
@@ -316,7 +432,12 @@ pub(crate) fn read(plan: &Plan) -> io::Result<Reading> {
     reading.residue.dedup();
     reading.sockets.sort();
     reading.sockets.dedup();
-    reading.credentials = credentials_reached(plan);
+    let places = places_reached(plan);
+    let acts_for_the_user = places.iter().any(Credential::is_socket);
+    reading.credentials = places;
+    reading.credentials.extend(files_of_secrets(plan));
+    reading.credentials.sort();
+    reading.credentials.dedup();
     reading.posture = if reading.residue.is_empty() {
         if reading.changes.is_empty() {
             Posture::NothingToUndo
@@ -326,7 +447,69 @@ pub(crate) fn read(plan: &Plan) -> io::Result<Reading> {
     } else {
         Posture::HasResidue
     };
+    reading.exposure = exposure_of(plan, marked, &reading, acts_for_the_user)?;
     Ok(reading)
+}
+
+/// What the cell could reach that is confidential, and the ways out it holds.
+///
+/// A place marked confidential counts where a grant reaches it: the place
+/// lies under a grant and no deeper mount of the cell (a tmpfs, another
+/// grant) covers it there, or a grant lies inside the place. Every store of
+/// credentials the reading found counts too.
+///
+/// A way out is the network (granted ports or the gate), or a socket the
+/// cell could reach: one granted by itself, one found in a place granted for
+/// writing, or one that acts for this user (a session bus, a container
+/// daemon, an agent of keys; `acts_for_the_user`). Such a socket is both: it
+/// is a credential, and what listens on it can carry data further than the
+/// cell. [`holds_a_way_out`] finds the same ways out, and must go on doing so.
+fn exposure_of(
+    plan: &Plan,
+    marked: &[PathBuf],
+    reading: &Reading,
+    acts_for_the_user: bool,
+) -> io::Result<Exposure> {
+    let mut confidential = Vec::new();
+    for mark in marked {
+        let mark = on_the_host(mark)?;
+        for grant in &plan.grants {
+            if let Ok(rest) = mark.strip_prefix(&grant.source) {
+                if !covered(&grant.target.join(rest), &grant.target, plan) {
+                    confidential.push(mark.display().to_string());
+                }
+            } else if grant.source.starts_with(&mark) {
+                confidential.push(grant.source.display().to_string());
+            }
+        }
+    }
+    let socket_reached = !reading.sockets.is_empty() || acts_for_the_user;
+    confidential.extend(reading.credentials.iter().map(|found| found.path.clone()));
+    confidential.sort();
+    confidential.dedup();
+    let mut ways_out = Vec::new();
+    if reading.residue.contains(&"network") {
+        ways_out.push("network");
+    }
+    if socket_reached {
+        ways_out.push("socket");
+    }
+    let exposed = !confidential.is_empty() && !ways_out.is_empty();
+    Ok(Exposure {
+        confidential,
+        ways_out,
+        exposed,
+    })
+}
+
+/// Whether the place `at` of the cell, seen through the grant mounted at
+/// `grant`, is covered by a deeper mount: a tmpfs or another grant mounted
+/// below `grant` and over `at`. What another grant shows there is read on
+/// its own account.
+fn covered(at: &Path, grant: &Path, plan: &Plan) -> bool {
+    let deeper = |mount: &Path| mount != grant && mount.starts_with(grant) && at.starts_with(mount);
+    plan.tmpfs.iter().any(|dir| deeper(dir))
+        || plan.grants.iter().any(|other| deeper(&other.target))
 }
 
 /// How far a place granted for writing is looked through for sockets: the
@@ -415,6 +598,26 @@ const IN_A_HOME: [(&str, &str); 18] = [
 /// below one the cell may change.
 const TOP_ENTRIES: usize = 4_000;
 const DIRECTORIES_BELOW: usize = 40;
+/// The directories the Filesystem Hierarchy Standard keeps for programs and
+/// libraries, which hold neither, and are not looked through for files of
+/// secrets when granted read-only. They are the largest a cell is usually
+/// given, `/usr/bin` with thousands of entries: listing them would cost
+/// every cell that holds a way out a millisecond, to look for what is not
+/// kept there. `/etc`, `/opt`, `/srv` and every other place still are.
+const PROGRAMS_AND_LIBRARIES: [&str; 12] = [
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/usr/include",
+];
 /// What such a file is called, and what is called like one and holds an
 /// example instead.
 const NAME_OF_SECRETS: &str = ".env";
@@ -426,10 +629,12 @@ const EXAMPLES_OF_SECRETS: [&str; 5] = [
     ".env.defaults",
 ];
 
-/// The places holding what acts for this user that the cell can reach. Each
-/// is looked for where it is kept, and named when a grant covers it. What a
-/// place is called is all that is read here; nothing in one is.
-fn credentials_reached(plan: &Plan) -> Vec<Credential> {
+/// The places holding what acts for this user that the cell can reach, each
+/// looked for where it is kept and named when a grant covers it: a few dozen
+/// looks at the host, and no listing. What a place is called is all that is
+/// read here; nothing in one is. The files of secrets in granted directories
+/// are [`files_of_secrets`].
+fn places_reached(plan: &Plan) -> Vec<Credential> {
     let uid = sys::real_uid();
     let session_bus = "the session bus: what listens on it starts programs for this user";
     let users_daemon = "the container daemon of this user";
@@ -503,15 +708,14 @@ fn credentials_reached(plan: &Plan) -> Vec<Credential> {
             what,
         });
     }
-    found.extend(files_of_secrets(plan));
-    found.sort();
-    found.dedup();
     found
 }
 
 /// The files named like a store of environment secrets: at the top of every
 /// granted directory, from the one listing of it, and in the directories
-/// below one the cell may change, where such a file is usually put. It is a
+/// below one the cell may change, where such a file is usually put. The
+/// directories of programs and libraries granted read-only are left out
+/// ([`PROGRAMS_AND_LIBRARIES`]). It is a
 /// look, not a search: this many entries of the top, and this many
 /// directories below it. What kind an entry is comes with the listing;
 /// nothing is asked of each entry apart.
@@ -528,6 +732,13 @@ fn files_of_secrets(plan: &Plan) -> Vec<Credential> {
         }
     };
     for grant in &plan.grants {
+        if !grant.writable
+            && PROGRAMS_AND_LIBRARIES
+                .iter()
+                .any(|dir| grant.source == Path::new(dir))
+        {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&grant.source) else {
             continue;
         };
@@ -559,7 +770,8 @@ fn files_of_secrets(plan: &Plan) -> Vec<Credential> {
 /// Whether a file is named like a store of environment secrets, and not like
 /// an example of one.
 fn named_like_secrets(name: &str) -> bool {
-    (name == NAME_OF_SECRETS || name.starts_with(&format!("{NAME_OF_SECRETS}.")))
+    name.strip_prefix(NAME_OF_SECRETS)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         && !EXAMPLES_OF_SECRETS.contains(&name)
         && !name.ends_with(".example")
         && !name.ends_with(".sample")
@@ -583,7 +795,7 @@ fn closed_by_name(path: &Path, root: &Path) -> bool {
 
 /// What the grants say of the cell, and what its profile's rules say of that.
 pub(crate) fn judged(spec: &Spec, plan: &Plan) -> io::Result<(Reading, Verdict, Option<String>)> {
-    let reading = read(plan)?;
+    let reading = read(plan, &spec.confidential)?;
     let (verdict, reason) = judge(&reading, &spec.rules, spec.approve);
     Ok((reading, verdict, reason))
 }
@@ -608,6 +820,7 @@ pub(crate) fn from_reading(
         sockets: reading.sockets,
         credentials: reading.credentials,
         looked_everywhere: reading.looked_everywhere,
+        exposure: reading.exposure,
         profile: spec.profile.clone(),
         verdict,
         reason,
@@ -668,11 +881,13 @@ mod tests {
             sockets: Vec::new(),
             credentials: Vec::new(),
             looked_everywhere: true,
+            exposure: Exposure::default(),
         };
         let asking = |reason: &str| Rule {
             effect: Effect::RequireApproval,
             posture: vec![Posture::HasResidue],
             residue: Vec::new(),
+            exposure: None,
             reason: Some(reason.to_string()),
         };
         let said = |rule: &Rule| {
@@ -714,5 +929,38 @@ mod tests {
         let rule = &profile.rules[0];
         assert_eq!(rule.reason.as_deref(), Some("It leaves this machine."));
         assert_eq!(said(rule), said(&asking("It leaves this machine.")));
+    }
+
+    #[test]
+    fn a_file_named_like_secrets_is_told_from_an_example_of_one() {
+        for name in [".env", ".env.local", ".env.production", ".env.test.local"] {
+            assert!(named_like_secrets(name), "{name}");
+        }
+        for name in [
+            ".envrc",
+            ".environment",
+            "env",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.dist",
+            ".env.defaults",
+            ".env.local.example",
+            ".env.prod.sample",
+            "a.env",
+        ] {
+            assert!(!named_like_secrets(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_directories_of_programs_are_absolute_and_kept_by_the_standard() {
+        for dir in PROGRAMS_AND_LIBRARIES {
+            assert!(Path::new(dir).is_absolute(), "{dir}");
+            assert!(!dir.ends_with('/'), "{dir}");
+        }
+        for kept in ["/etc", "/opt", "/srv", "/usr", "/usr/share", "/usr/local"] {
+            assert!(!PROGRAMS_AND_LIBRARIES.contains(&kept), "{kept}");
+        }
     }
 }

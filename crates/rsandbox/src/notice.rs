@@ -162,6 +162,13 @@ pub struct Line {
     /// profile's rules made that worth asking: `nothing-to-undo`,
     /// `file-reversible` or `has-residue`.
     pub posture: Option<String>,
+    /// Whether the cell could reach confidential data and also reach out of
+    /// the machine: `false` at once for a cell that holds no way out, and
+    /// read from its grants otherwise. `rsandbox plan` names what and how.
+    /// `None` where the cell was refused before its grants were read, and in
+    /// a line written before this field existed.
+    #[serde(default)]
+    pub exposed: Option<bool>,
 }
 
 impl Line {
@@ -201,6 +208,7 @@ impl Line {
             profile: None,
             approved: false,
             posture: None,
+            exposed: None,
         }
     }
 
@@ -335,6 +343,7 @@ mod tests {
             profile: Some("build".to_string()),
             approved: true,
             posture: Some("file-reversible".to_string()),
+            exposed: Some(false),
         }
     }
 

@@ -332,11 +332,11 @@ in [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## Releases
 
-A release is a tag on a commit of `main` that CI has passed, a binary built
-from that tag by the release workflow
-([`.github/workflows/release.yml`](.github/workflows/release.yml)), never on
-a developer's machine, and the crates published to crates.io from that same
-commit.
+A release is a tag on a commit of `main` that CI has passed. The release
+workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml))
+builds the binary from that tag, never on a developer's machine, and
+publishes both crates to crates.io from the same tag. A GitHub release and a
+crates.io version are therefore always the same code.
 
 1. Set the version in `Cargo.toml`: one line, which both crates take, and
    `rsandbox --version` prints. The dependency of `rsandbox` on
@@ -344,15 +344,7 @@ commit.
    of [CHANGELOG.md](CHANGELOG.md) under the heading `## X.Y.Z`. The workflow
    takes the release notes from under that heading, and refuses a tag that
    names another version. Commit, push, and let CI pass.
-2. Publish `rsandbox-sys`: it has to be on crates.io before `rsandbox` can
-   be checked against it, or published.
-
-   ```console
-   $ cargo publish --locked -p rsandbox-sys --dry-run
-   $ cargo publish --locked -p rsandbox-sys
-   ```
-
-3. Tag the commit and push the tag:
+2. Tag the commit and push the tag:
 
    ```console
    $ git tag -a vX.Y.Z -m "rSandBox X.Y.Z"
@@ -362,15 +354,12 @@ commit.
    The workflow builds the static x86-64 binary against musl, runs the whole
    suite on the file it packs, packs it with the README, the licence and the
    notices of third-party code (`tools/release.sh`, `tools/licences.py`),
-   attests it, and publishes it.
-4. Publish `rsandbox`:
-
-   ```console
-   $ cargo publish --locked -p rsandbox --dry-run
-   $ cargo publish --locked -p rsandbox
-   ```
-
-5. Check what was published: the tarball and `SHA256SUMS` are on the release
+   attests it, and publishes the GitHub release. A second job then packs
+   both crates, builds what it packed, and publishes `rsandbox-sys` and then
+   `rsandbox` to crates.io. A crate whose version is on crates.io already is
+   passed over, so a run that failed halfway can be run again ("Re-run
+   failed jobs").
+3. Check what was published: the tarball and `SHA256SUMS` are on the release
    page, the notes read right, the attestation verifies, both crates are on
    crates.io, and the crate installs:
 
@@ -379,16 +368,29 @@ commit.
    $ cargo install --locked rsandbox
    ```
 
-A dry run packs the crate and builds what it packed, and stops there; it is
-what stands between a mistake and a version on crates.io, where a version can
-be yanked and never removed. Publishing takes a token for crates.io with the
-right to publish new crates and new versions. `cargo login` keeps it in the
-credential file of the machine that publishes; it is never written into the
-repository, nor anywhere a transcript keeps it.
+**No token for crates.io is kept anywhere.** Publishing uses crates.io
+Trusted Publishing. On crates.io, each crate's settings trust the repository
+`rsh1k/rSandBox`, the workflow `release.yml` and the GitHub environment
+`crates-io`. The job proves which run it is with the run's OpenID Connect
+token, gets a crates.io token for that job only, and the token is revoked
+when the job ends. A crate added to the workspace needs the same trusted
+publisher set on crates.io, by an owner of the crate, before its first
+release.
 
-To rehearse without publishing, start the workflow by hand on `main`
-(Actions, "Run workflow"). The same run does everything but the last step,
-and leaves the tarball as an artifact of the run.
+A version on crates.io can be yanked, never removed or replaced. Yanking
+stops new projects from resolving to it; a project whose `Cargo.lock`
+already names it keeps it. An owner of the crate yanks from a machine logged
+in with `cargo login`, and `--undo` reverses it:
+
+```console
+$ cargo yank --version X.Y.Z rsandbox
+$ cargo yank --version X.Y.Z rsandbox-sys
+```
+
+To rehearse without publishing, start the workflow by hand (Actions, "Run
+workflow"). The same run does everything but publish: it builds, tests,
+packs and attests the binary and leaves the tarball as an artifact of the
+run, and it packs both crates and builds what it packed.
 
 Both workflows name each action by the commit its version was at when it was
 written, never by a tag, which can be moved to other code. To update one,

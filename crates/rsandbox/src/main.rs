@@ -151,7 +151,10 @@ fn run(args: &[OsString]) -> ExitCode {
         Ok(end) => cell::exit(end),
         Err(error) => {
             let said = error.to_string();
-            if said.starts_with(cell::REFUSED) {
+            if said
+                .strip_prefix(cell::REFUSED)
+                .is_some_and(|rest| rest.starts_with(": nothing ran."))
+            {
                 // Nothing ran, and a person may change that: not a failure
                 // of the cell, so not 125.
                 eprintln!("rsandbox: {said}");

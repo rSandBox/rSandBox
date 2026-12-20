@@ -49,6 +49,11 @@ The interesting failures are the ones that break the promise quietly:
   or the value of an environment variable as text.
 - A profile's rule letting a cell run that it should have asked a person
   about, or denied.
+- **The exposure guard letting an exposed cell run** without `--approve` and
+  without a profile rule for `exposure`: a cell that could reach a place
+  marked `--confidential`, or a credential store `rsandbox plan` names, while
+  it holds the network or a socket it could reach. Also a grant that reaches
+  a marked place without `plan` reporting it.
 - A tool call making `rsandbox mcp` run a cell wider than the one its
   command line describes, or making it run anything at all where its
   profile's rules need a person or deny the cell.
@@ -70,7 +75,7 @@ The interesting failures are the ones that break the promise quietly:
 
 - **A gate that reads inside TLS**, and so one that holds a cell to a
   single name on an address a shared server serves only over plain HTTP: a
-  rule names an address ([README](README.md), "Limits, stated plainly").
+  rule names an address ([README](README.md#known-limits)).
 - **An exploit of the Linux kernel itself.** The kernel is shared with the
   host. A cell was never meant to survive one.
 - **What the launcher's caller hands over on purpose.** A writable grant is
@@ -84,8 +89,10 @@ The interesting failures are the ones that break the promise quietly:
   where no witness says where it should end; and a launcher that is killed
   writes no line. The command line of the launcher is in the process table
   for the few milliseconds before its options are read. `rsandbox plan` is a
-  look at names, not a search. These are in the README under "Limits,
-  stated plainly". Improving them is a pull request, not a vulnerability.
+  look at names, not a search. The exposure guard reads grants, not data
+  flows: data one cell writes and a later cell reads is not followed. These
+  are in the README under [Known limits](README.md#known-limits). Improving
+  them is a pull request, not a vulnerability.
 - **A browser in a cell on the cell's sandbox alone.** Chromium is started
   there with `--no-sandbox`, because the cell refuses it a namespace of its
   own: the cell confines the browser and every renderer it forks as one, and
@@ -116,8 +123,9 @@ surprising:
 
 - The suite has run on two kernels, both x86-64 in virtual machines: 6.18 in
   WSL2, and 7.0 on GitHub's runners. Other kernels and machines have been
-  compiled for, not run. The tests added since 0.1.1 have run on 6.18 only;
-  they run on 7.0 with the next push.
+  compiled for, not run. Continuous integration runs the whole suite on 7.0
+  for every push and pull request, and 0.2.0 was released only after it
+  passed there.
 - **No agent harness was run against `rsandbox mcp` or the hooks.** They
   were tested with a client of rSandBox's own that speaks each revision of
   the Model Context Protocol, and with requests shaped as Claude Code and
@@ -165,7 +173,8 @@ release, and there are no branches per release.
 | Version | A fix reaches it |
 |---|---|
 | `main` | when it is committed |
-| the latest release (now 0.1.1) | with the next release |
+| the latest release (now 0.2.0) | with the next release |
+| 0.1.0 and 0.1.1 | never: they are superseded, and 0.1.1 is yanked on crates.io |
 
 Until that is cut, a fix is had by building `main`:
 

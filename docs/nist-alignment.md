@@ -3,8 +3,9 @@
 The owner's direction: "follow NIST guidelines for everything". This document
 maps each thing rSandBox does, or plans, to the NIST source that asks for it,
 and says which is which. rSandBox is for Linux; nothing here depends on any
-other system. Evidence gathered on 2026-12-16, 2026-12-17 and 2026-12-18; each
-provision quoted was read in the publication named.
+other system. Evidence gathered on 2026-12-16, 2026-12-17, 2026-12-18 and 2026-12-20; each
+provision quoted was read in the publication named. Updated on 2026-12-20 for
+the exposure guard of 0.2.0 and the state of NIST's agent work that day.
 
 ## 1. How to read this
 
@@ -23,7 +24,13 @@ provision quoted was read in the publication named.
   the National Cybersecurity Center of Excellence on agent identity and
   authorization (2026-02-05); an RFI on securing agent systems closed on
   2026-03-09. NIST's effort is now the "SI Agent Standards Initiative", under
-  CAISSI. **verified**
+  CAISSI. **verified** The control overlays for securing such systems on
+  SP 800-53 (the project once called COSAiS, now COSIS) have an initial
+  public draft for predictive systems (IR 8605A, December 2026); the overlay
+  for agent systems (IR 8605D) is still planned, and the Cyber AI Profile
+  (IR 8596) is a draft. Until an agent overlay is final, rSandBox maps itself
+  to the base controls of SP 800-53 and to AI 600-1, and will map to the
+  overlay when it is published. **verified on 2026-12-20**
 * **No NIST publication says how to confine a process with Landlock.** SP
   800-190 names host mandatory access control and seccomp profiles. The
   mapping of namespaces, Landlock and seccomp to least privilege below is ours.
@@ -38,21 +45,22 @@ Status "built" means implemented and covered by the test-suite
 | A cell holds only its grants, and runs as an ordinary user | SP 800-53 Rev. 5 **AC-6** LEAST PRIVILEGE; AC-6(2) NON-PRIVILEGED ACCESS FOR NONSECURITY FUNCTIONS; AC-6(8) PRIVILEGE LEVELS FOR CODE EXECUTION | only the accesses "necessary to accomplish assigned tasks" | built |
 | The grants are enforced, whatever the command does | **AC-3** ACCESS ENFORCEMENT | "enforce approved authorizations for logical access" | built: two locks and a filter; and a profile's rules refuse a cell before anything runs, exit 3 |
 | Nothing enters or leaves a cell but its grants and streams | **AC-4** INFORMATION FLOW ENFORCEMENT; **SC-7** BOUNDARY PROTECTION | enforce the approved flow of information within and between systems | built: no network without a grant, sockets closed, devices by name |
+| A cell that could reach confidential data and also has a way out does not run unless a person approves it (the exposure guard) | **AC-4** INFORMATION FLOW ENFORCEMENT; **AC-4(21)** PHYSICAL OR LOGICAL SEPARATION OF INFORMATION FLOWS; **SC-7(10)** PREVENT EXFILTRATION; AI 600-1, the risks "Information Security" (indirect prompt injection among its examples) and "Data Privacy" | AC-4(21): "Separate information flows logically or physically using [Assignment: organization-defined mechanisms and/or techniques] to accomplish [Assignment: organization-defined required separations by types of information]"; SC-7(10): "Prevent the exfiltration of information" | built: `--confidential` marks data; credential stores count without a mark; the network or any reachable socket is a way out; a cell holding both is refused with exit 3 unless `--approve` or a profile rule for `exposure` decides; the refusal names the data and the way out, and says to give the reading and the reaching out to two cells (the separation AC-4(21) asks for); `rsandbox plan` reports it, and the record keeps `exposed`. Not built: exfiltration tests, SC-7(10)(b) |
 | A network grant is ports, and nothing else | **SC-7(5)** DENY BY DEFAULT — ALLOW BY EXCEPTION; **SC-7(12)** HOST-BASED PROTECTION | "Deny network communications traffic by default and allow network communications traffic by exception"; "Implement [Assignment: organization-defined host-based boundary protection mechanisms] at [Assignment: organization-defined system components]" | built: `--net`, `--listen`, `--udp`; Landlock and the call filter hold it together, each closing the measured way around the other |
 | Each cell is a domain of its own | AC-6(4) SEPARATE PROCESSING DOMAINS | | built: namespaces per cell |
 | What was granted read-only stays as it was | **SI-7** SOFTWARE, FIRMWARE, AND INFORMATION INTEGRITY | | built: read-only mounts |
 | A cell is the session's least privilege, given per run | [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf), tenet 3: access per session "with the least privileges needed"; tenet 4: dynamic policy, with "artifacts to authenticate automated tasks" | | built: grants per cell; the artifacts are designed (section 4) |
 | Agent-run code is confined | [SP 800-190](https://csrc.nist.gov/pubs/sp/800/190/final): seccomp profiles "constrain the system-level capabilities containers are allocated at runtime" | | built: the call filter, on top of two locks |
 | A cell can be stopped, and fails safe | AI 100-1 **MEASURE 2.6**: evaluated so that "it can fail safely"; **MANAGE 2.4**: mechanisms "to supersede, disengage, or deactivate AI systems that demonstrate performance or outcomes inconsistent with intended use"; AI 600-1 **GV-1.7-001**: "Protocols are put in place to ensure GAI systems are able to be deactivated when necessary." | | built: a stop request, a grace period, an end with the launcher |
-| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated | | built: 261 tests on kernel 6.18, each lock taken off in turn, every step broken in turn, 1,024 cells at once, the host's tools run in cells; continuous integration runs them on a second kernel, 7.0, with the next push, where the 91 tests of 0.1.1 have run |
+| It is tested, and the tests are measured | **SA-11** DEVELOPER TESTING AND EVALUATION; **MEASURE 2.13**: the effectiveness of the testing and evaluation is itself evaluated | | built: 278 tests on kernel 6.18, each lock taken off in turn, every step broken in turn, 1,024 cells at once, the host's tools run in cells; continuous integration runs all of them on a second kernel, 7.0, for every push and pull request |
 | The threats are named | AI 600-1 **MS-2.7-001** lists "autonomous agents" among the threats to assess; **MEASURE 2.7**: security and resilience are evaluated and documented | | this document; [research](research.md) |
 | A cell ends, and is known to have ended | AI RMF **MANAGE 2.4**, as above | | built: `--time`, and one line about each cell with `--result` |
-| A record is kept of each cell, and says whether it is whole | **AU-2** EVENT LOGGING; **AU-3** CONTENT OF AUDIT RECORDS; **AU-12** AUDIT RECORD GENERATION; **AU-9** PROTECTION OF AUDIT INFORMATION | | built: `--record`, one line per cell, each chained to the one before it by its SHA-256; `rsandbox verify`; `--expect-last` as a witness for the newest lines ([architecture](architecture.md#15-the-record-of-a-cell)). Not built: a signature, which **AU-10** needs |
+| A record is kept of each cell, and says whether it is whole | **AU-2** EVENT LOGGING; **AU-3** CONTENT OF AUDIT RECORDS; **AU-12** AUDIT RECORD GENERATION; **AU-9** PROTECTION OF AUDIT INFORMATION | | built: `--record`, one line per cell, each chained to the one before it by its SHA-256, saying how the cell ended, its grants as enforced, its profile, posture, exposure and whether a person approved it (AU-3); `rsandbox verify`; `--expect-last` as a witness for the newest lines ([architecture](architecture.md#15-the-record-of-a-cell)). Not built: a signature, which **AU-10** needs |
 | What was given to a cell is not left where others read it | **MEASURE 2.10**: privacy risk is examined and documented | | built: the record holds keyed digests in place of arguments and values (FIPS 198-1); the launcher writes over its own command line once it has read it, so the process table and journald do not keep it |
 | What a cell could change is read before it runs, and a person owns what leaves residue | AI 600-1 **MS-4.2-004**: "Monitor and document instances where human operators or other systems override the GAI's decisions"; **MANAGE 1.3** | | built: `rsandbox plan` says the posture from the grants; a profile's rules ask for a person, or deny; `--approve`, and the record says it was given. A hook puts the question to the person where its harness can be asked, and refuses the call where it cannot ([integrations](integrations.md)) |
 | A harness calls a cell through a server whose cell is fixed before the first message | **AC-6** LEAST PRIVILEGE, "only the accesses 'necessary to accomplish assigned tasks'"; [SP 800-207](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf), tenet 3: access per session "with the least privileges needed" | | built: `rsandbox mcp`; a tool call names a command and can make a limit smaller, and anything else is refused before any cell exists; every cell ends with the server that started it ([architecture](architecture.md#17-agent-harnesses-a-server-and-two-hooks)) |
 | What a machine can hold is known before it is asked | **SC-5(2)** CAPACITY, BANDWIDTH, AND REDUNDANCY (SP 800-53 Rev. 5, p. 296): "Managing capacity includes establishing selected capacities, quotas, partitioning, or load balancing" | | built: `rsandbox doctor` says which limit binds and how many cells it lets exist; a cell refused by a limit says which one; `--pids` and `--time` are the quotas on one cell |
-| The readers of the program are fuzzed | **SA-11(8)** DYNAMIC CODE ANALYSIS (Rev. 5, p. 279): "A type of dynamic analysis, known as fuzz testing, induces program failures by deliberately introducing malformed or random data into software programs." | | built: the option reader, the ceilings of `doctor`, the reader of a record, the profiles with their rules, the reader of the server's messages and the hook, on every pull request and every night, [rust.md](rust.md) section 7 |
+| The readers of the program are fuzzed | **SA-11(8)** DYNAMIC CODE ANALYSIS (Rev. 5, p. 279): "A type of dynamic analysis, known as fuzz testing, induces program failures by deliberately introducing malformed or random data into software programs." | | built: seven targets, the option reader, the ceilings of `doctor`, the reader of a record, the profiles with their rules (exposure rules among them), the reader of the server's messages, the hook, and the gate's rules and readers, on every pull request and every night, [rust.md](rust.md) section 7 |
 
 ## 3. The Secure Software Development Framework, practice by practice
 
@@ -69,7 +77,7 @@ done" is not dressed up.
 |---|---|---|
 | **PO.1.2** "Identify and document all security requirements for the software developed by the organization's developers to meet, and maintain the requirements over time." | The promise of a cell is stated once, in [SECURITY.md](../SECURITY.md), and the invariants a change must keep in [CONTRIBUTING.md](../CONTRIBUTING.md); the kernel facts the design rests on are kept in [architecture](architecture.md), section 11 | built |
 | **PO.3.1** "Specify which tools or toolchains must be or should be used" | `rustfmt`; `clippy` at `-D warnings` in both profiles; `cargo-deny`; cargo-fuzz; `tools/unsafe-count.py`. Named in [rust.md](rust.md), section 6 | built |
-| **PO.3.2** "Follow recommended security practices for deploying, operating, and maintaining tools and toolchains." | Every GitHub Action by the commit of its version, never by a tag that can be moved; the toolchain fixed by `rust-toolchain.toml`; `Cargo.lock` committed and every build `--locked`; a nightly compiler for the fuzz instrumentation and nothing else | built |
+| **PO.3.2** "Follow recommended security practices for deploying, operating, and maintaining tools and toolchains." | Every GitHub Action by the commit of its version, never by a tag that can be moved; crates.io trusts the release workflow by Trusted Publishing, so no long-lived publishing token exists; the toolchain fixed by `rust-toolchain.toml`; `Cargo.lock` committed and every build `--locked`; a nightly compiler for the fuzz instrumentation and nothing else | built |
 | **PO.3.3** "Configure tools to generate artifacts of their actions and execution that support the organization's security practices" | Every run of every workflow is public with its logs; a release tarball is attested by the workflow that built it | built |
 | **PO.4.1** "Define criteria for software security checks and track throughout the SDLC." | The criteria: the suite green in debug, in release and one test at a time; lint clean in both profiles; the count of `unsafe` blocks unchanged; every Linux target compiled | built; approvals and exceptions are pull requests on GitHub, with one maintainer |
 | **PO.4.2** "Implement processes, mechanisms, etc. to gather and safeguard the information necessary to support the criteria." | Continuous integration runs all of it on every pull request; nothing is released from a red run | built |
@@ -81,7 +89,7 @@ done" is not dressed up.
 |---|---|---|
 | **PS.1.1** "Store all forms of code – including source code, executable code, configuration-as-code – in a code repository, and restrict access to it based on the nature of the code." | A public repository under AGPL-3.0-or-later; writes by the maintainer | built; commits are not signed |
 | **PS.2.1** "Make software integrity verification information available to software acquirers." | `SHA256SUMS` with each tarball; the registry's own checksum for each crate; an attestation of the build, checkable by anyone | built; the binary is not code-signed |
-| **PS.3.1** "Securely archive the necessary files and supporting data (e.g., integrity verification information, provenance data) to be retained for each software release." | One annotated tag per release; the tarball and its sums on the release page; the crate on crates.io | built |
+| **PS.3.1** "Securely archive the necessary files and supporting data (e.g., integrity verification information, provenance data) to be retained for each software release." | One annotated tag per release; the tarball and its sums on the release page; both crates on crates.io, published from the same tag by the same workflow | built |
 | **PS.3.2** "Collect, safeguard, maintain, and share provenance data for all components of each software release" | The attestation and the lock file say what a release was built from; the notices name the third-party code in the binary | partly: no bill of materials in a standard format |
 
 **Produce well-secured software (PW)**
@@ -92,10 +100,10 @@ done" is not dressed up.
 | **PW.1.2** "Track and maintain the software's security requirements, risks, and design decisions." | [architecture](architecture.md) for the decisions, [roadmap](roadmap.md) for what is not done and what went wrong, [research](research.md) for what was looked at | built |
 | **PW.2.1** "Have 1) a qualified person (or people) who are independent of the software development process 2) review the software design to confirm that it satisfies all of the security requirements and risk information" | The author is one person, working with a language model. No one independent has reviewed the design | **not done** |
 | **PW.4.4** "Verify that acquired commercial, open-source, and all other third-party software components comply with the requirements" | Four direct dependencies; `cargo-deny` checks licences and sources by hand before a release | partly: not in continuous integration, and no check against a database of known vulnerabilities |
-| **PW.5.1** "Follow all secure coding practices that are appropriate to the development languages and environment" | `#![forbid(unsafe_code)]` everywhere but one crate; each of its 107 blocks carries its reason; "Validate all inputs": the option reader, the reader of a record, the profiles, the server's reader and the hook are fuzzed; "Detect errors and handle them gracefully": every failure is a sentence and an exit code, with no `unwrap` in the launcher | built |
+| **PW.5.1** "Follow all secure coding practices that are appropriate to the development languages and environment" | `#![forbid(unsafe_code)]` everywhere but one crate; each of its 121 blocks carries its reason; "Validate all inputs": the option reader, the reader of a record, the profiles, the server's reader and the hook are fuzzed; "Detect errors and handle them gracefully": every failure is a sentence and an exit code, with no `unwrap` in the launcher | built |
 | **PW.6.2** "Determine which compiler, interpreter, and build tool features should be used and how the configuration should be implemented and use the approved configurations." | The configuration is the toolchain's default and is written down, with what it gives, read from the binary ([rust.md](rust.md), section 6): a position-independent executable, a stack that is not executable, read-only after relocation | partly: a stack protector, `_FORTIFY_SOURCE` and the marking of CET are not asked for |
 | **PW.7.2** "Perform the code review and/or code analysis based on the organization's secure coding standards" | `clippy` at `-D warnings`; the compile check over 35 targets; the count of `unsafe` blocks held by a tool | partly: one static analyzer, and review by one person |
-| **PW.8.2** "Scope the testing, design the tests, perform the testing, and document the results, including recording and tracing all discovered issues"; its example 5, "Use fuzz testing tools to find issues with input handling" | 261 tests, 91 of them on two kernels and the rest on one (6.18) until the next push; each lock taken off in turn; every step of a cell stopped at in turn; the launcher killed at every step in turn; 1,024 cells at once; a record tried every way it could be changed; the server driven over pipes and each hook fed a request; each recipe for the host's tools run in a cell; six readers fuzzed every night; the results in [architecture](architecture.md#9-what-was-measured) and [scale.md](scale.md) | built; issues are traced in the git history, not in a tracker |
+| **PW.8.2** "Scope the testing, design the tests, perform the testing, and document the results, including recording and tracing all discovered issues"; its example 5, "Use fuzz testing tools to find issues with input handling" | 278 tests, every one of them on two kernels (6.18 here, 7.0 in continuous integration); each lock taken off in turn; every step of a cell stopped at in turn; the launcher killed at every step in turn; 1,024 cells at once; a record tried every way it could be changed; the server driven over pipes and each hook fed a request; each recipe for the host's tools run in a cell; the exposure guard tried through the binary; seven readers fuzzed every night; the results in [architecture](architecture.md#9-what-was-measured) and [scale.md](scale.md) | built; issues are traced in the git history, not in a tracker |
 | **PW.9.1** "Define a secure baseline by determining how to configure each setting that has an effect on security or a security-related setting so that the default settings are secure and do not weaken the security functions provided by the platform, network infrastructure, or services." | The product's own defaults: an empty root, no network, nothing inherited, nothing writable unless granted; a cell that cannot be held safely is refused with a sentence | built |
 
 **Respond to vulnerabilities (RV)**
@@ -133,9 +141,9 @@ The last column says what is built of each, and where.
 | Function | In rSandBox |
 |---|---|
 | GOVERN | The grant list is the policy, written once and enforced by the kernel. A profile is that list named once and reviewed as any code, with rules on the posture: built. |
-| MAP | The grants of a cell say what it can see and touch. `rsandbox plan` prints the posture, and what it could reach, before a run: built. |
+| MAP | The grants of a cell say what it can see and touch. `rsandbox plan` prints the posture, what it could reach, and whether it is exposed (confidential data and a way out together), before a run: built. |
 | MEASURE | The suite counts: cells that hold with each lock off, what is refused, what is left behind, what a cell costs. The numbers are in [architecture.md](architecture.md#9-what-was-measured). |
-| MANAGE | Stopping a cell is built. Containment by grant is built for files and for network ports; a rule asks a person for what would leave residue. Undo from a copy taken before the run is designed. |
+| MANAGE | Stopping a cell is built. Containment by grant is built for files and for network ports; a rule asks a person for what would leave residue, and the exposure guard asks one for every cell that could leak secrets, with no profile needed. Undo from a copy taken before the run is designed. |
 
 ## 6. Gaps, stated plainly
 
@@ -143,6 +151,10 @@ The last column says what is built of each, and where.
   privilege; SP 800-190 names namespaces, seccomp and host mandatory access
   control only. The mapping in section 2 is ours.
 * The AI RMF's second version is a draft. Its identifiers may change.
+* No SP 800-53 overlay for agent systems is final: IR 8605D is planned. The
+  mapping of the exposure guard to AC-4(21) and SC-7(10) is ours, made on the
+  base controls, and will be checked against that overlay when it is
+  published.
 * There is no NIST glossary definition of an "AI agent", and no NIST text on
   how agents should authorize, mediate or share with each other; rSandBox's
   rules for that are its own design.
@@ -184,7 +196,9 @@ a detailed mapping to the privacy control families is still to do.
 Profile); SP 800-53 Rev. 5; SP 800-207; SP 800-190; SP 800-218 and SP 800-218A;
 SP 800-188; FIPS 180-4, 186-5, 198-1, 203, 204, 205.
 
-**Draft or concept, informative and tracked:** SP 2400-101 (SI RMF 2.0); the
+**Draft or concept, informative and tracked:** SP 2400-101 (SI RMF 2.0); IR 8605A
+(the first COSIS overlay, for predictive systems) and the planned IR 8605D for
+agent systems; IR 8596 (the Cyber AI Profile); the
 NCCoE concept paper on agent identity and authorization.
 
 ## 9. Sources

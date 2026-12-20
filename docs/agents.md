@@ -238,6 +238,8 @@ the built-in `build`, as its file holds it, its description cut:
   "pids": 1024,
   "time": 3600,
   "rules": [
+    { "effect": "require_approval", "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: …" },
     { "effect": "allow", "posture": ["nothing-to-undo", "file-reversible"] },
     { "effect": "require_approval", "posture": ["has-residue"],
       "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that." }
@@ -253,6 +255,23 @@ person answered. A rule with the effect `deny` refuses whatever anyone says.
 No built-in profile grants a home directory, a socket, the network or a
 device: a caller that needs one names it, and the rule then asks for a
 person.
+
+**Built in 0.2.0: the exposure guard.** Prompt injection leaks a secret when
+one context holds private data, untrusted input and a way out. An agent
+reads untrusted input all the time, so rSandBox breaks the other two legs
+apart. A cell is *exposed* when it could reach something confidential (a
+place marked with `--confidential` or a profile's `confidential` list, or a
+store of credentials that `rsandbox plan` names) while it holds a way out
+(the network, or any socket it could reach). Under every profile, and with
+no profile at all, an exposed cell needs a person: exit `3` unless
+`--approve`. A profile changes that only with a rule that names `exposure`:
+`{"effect": "deny", "exposure": true, ...}` forbids it outright, and
+`{"effect": "allow", "exposure": true}` lets it run. The refusal names what
+is confidential and the way out, and says the safe design: give the reading
+and the reaching out to two cells. `rsandbox plan` reports `exposure`, and
+the result line and the record say `exposed`. It is read from the grants
+before the cell is built; following data from one cell to the next through
+the record is designed ([direction.md](direction.md), pillar 2), not built.
 
 ## 7. Identity and delegation
 

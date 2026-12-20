@@ -46,6 +46,7 @@ fuzz_target!(|data: &[u8]| {
                     effect,
                     posture: Vec::new(),
                     residue: Vec::new(),
+                    exposure: None,
                     reason: Some("Because.".to_string()),
                 })
                 .into_iter()

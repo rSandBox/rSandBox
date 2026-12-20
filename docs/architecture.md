@@ -1028,9 +1028,10 @@ source.
 
 ## 13. How it is tested
 
-187 tests, run in debug and in release builds and one at a time, on kernel
-6.18. Continuous integration runs them on kernel 7.0 with the first push;
-until then it has run the 91 tests of 0.1.1 there, and not the rest:
+278 tests, run in debug and in release builds and one at a time, on
+kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
+and pull request. The counts in the items below are those of the day each
+part was built; [rust.md](rust.md), section 2, has today's by file:
 
 * **81 cell tests** start the real `rsandbox` and look at the cell from within,
   through `rsandbox __check NAME`, a program of checks that report what
@@ -1070,6 +1071,19 @@ until then it has run the 91 tests of 0.1.1 there, and not the rest:
   tests show the cell can change and reach; **a profile** adds its grants
   to the cell, and its rules ask for a person (exit `3`) until `--approve`
   says one approved.
+* **The exposure guard refuses what could leak** (14 tests, in
+  `tests/exposure.rs`, through the binary). A place marked confidential with
+  the network needs a person, and runs with `--approve`; without a way out,
+  or without anything confidential, it runs; a tmpfs over the place hides
+  it; a grant inside a marked tree counts, and a neighbour whose name only
+  starts the same does not; a store of credentials counts with no mark; a
+  socket inside a writable grant is a way out; a session bus that acts for
+  the user is refused by `rsandbox run` with no profile and no mark, and
+  the command never runs; a profile rule for exposure decides, and its deny
+  is not lifted by `--approve`; every built-in profile asks a person; a mark
+  that is relative, or not on the host, is refused; a file of secrets in a
+  writable grant lets a cell with no way out run, and is named when the
+  same cell is given a socket.
 * **A line says `failed` when nothing ran.** A cell that fails after the
   launcher forked — at a directory of the cell that is not there, at a
   program that cannot be run — ends `125` and `127` as before, and its line
@@ -1371,7 +1385,10 @@ The answer also names what the cell could reach that acts for this user
   Claude Code harness and the servers it is told of;
 * files named `.env` or `.env.something` at the top of every directory
   granted, and in the directories one level below one the cell may write to.
-  Examples of such a file are left out: `.env.example`, `.env.sample`,
+  The directories the Filesystem Hierarchy Standard keeps for programs and
+  libraries (`/usr/bin`, `/usr/lib`, `/bin`, `/lib` and the like), when
+  granted read-only, are not looked through: they hold no such file, and
+  `/usr/bin` alone is thousands of entries. Examples of such a file are left out: `.env.example`, `.env.sample`,
   `.env.template`, `.env.dist`, `.env.defaults`, and what ends in `.example`
   or `.sample`.
 
@@ -1439,7 +1456,7 @@ nothing, exits `3`, and has a line in the record as one that failed, with the
 sentence:
 
 ```text
-rsandbox: the profile refuses: nothing ran. A person must approve a cell that could reach a socket, a device or the network (has-residue): A socket, a device or the network is granted, and what they do leaves this machine: a person should own that. Start it again with --approve once one has
+rsandbox: refused: nothing ran. A person must approve a cell that could reach a socket, a device or the network (has-residue): A socket, a device or the network is granted, and what they do leaves this machine: a person should own that. Start it again with --approve once one has
 ```
 
 The launcher reads the posture only where the profile has rules, and only

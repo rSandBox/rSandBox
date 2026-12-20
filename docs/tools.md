@@ -125,7 +125,7 @@ both shape the recipe:
   (`--net 443`), or by name through the gate (`--reach pypi.org:443`, or
   `--reach registry.npmjs.org:443`), which a package manager is told of as
   any program is, by `HTTPS_PROXY`
-  ([README](../README.md#the-network-by-name-through-a-gate)). None of the
+  ([README](../README.md#by-name-through-the-gate)). None of the
   blocks below reaches either way; the last one in this section does.
 
 ```console

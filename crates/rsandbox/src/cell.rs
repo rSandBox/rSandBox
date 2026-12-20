@@ -99,6 +99,10 @@ pub struct Spec {
     pub rules: Vec<crate::posture::Rule>,
     /// Whether a person approved what the profile asks a person to approve.
     pub approve: bool,
+    /// Host paths marked as confidential data, by `--confidential` or a
+    /// profile. They grant nothing; they say which grants hold secrets, so
+    /// that a cell that could read them and also reach out is refused.
+    pub confidential: Vec<PathBuf>,
     /// Where the cell may reach through the gate, by `--reach`; `None` leaves
     /// the cell a network of its own and no way out of it.
     pub reach: Option<crate::gate::Rules>,
@@ -485,6 +489,7 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         profile: None,
         rules: Vec::new(),
         approve: false,
+        confidential: Vec::new(),
         reach: None,
         id: String::new(),
     };
@@ -594,6 +599,10 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
             }
             Some("--send-journal") => spec.send_journal = true,
             Some("--approve") => spec.approve = true,
+            Some("--confidential") => {
+                let path = absolute(&value(&mut index)?, "--confidential")?;
+                spec.confidential.push(path);
+            }
             Some("--profile") => {
                 let value = value(&mut index)?;
                 let named = text(&value)?;
@@ -926,13 +935,18 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
                 }),
                 plan.locks(),
             );
-            if !spec.rules.is_empty() {
-                let reading = crate::posture::read(&plan)?;
+            let way_out = crate::posture::holds_a_way_out(&spec.confidential, &plan)?;
+            if !spec.rules.is_empty() || way_out {
+                let reading = crate::posture::read(&plan, &spec.confidential)?;
                 line.posture = Some(reading.posture.name().to_string());
+                line.exposed = Some(reading.exposure.exposed);
                 let (verdict, reason) = crate::posture::judge(&reading, &spec.rules, spec.approve);
                 if let Some(refusal) = reading.refusal(verdict, reason.as_deref()) {
                     return Err(io::Error::other(format!("{REFUSED}: {refusal}")));
                 }
+            } else {
+                // No way out: whatever it could read, it cannot leak it.
+                line.exposed = Some(false);
             }
             if let Some(gate) = &mut plan.gate {
                 if let Some(path) = &spec.record {
@@ -1028,9 +1042,10 @@ fn unrecorded(error: io::Error) -> io::Error {
     io::Error::other(format!("cannot write the record of the cell: {error}"))
 }
 
-/// How the refusal of a profile begins, so that the caller can tell it from
+/// How a refusal begins (a profile's rule, or the exposure guard with no
+/// profile at all), so that the caller can tell it from
 /// a cell that could not be built: nothing ran, and a person may change that.
-pub const REFUSED: &str = "the profile refuses";
+pub const REFUSED: &str = "refused";
 
 /// Why the line about the cell was not written.
 fn unwritten(error: io::Error) -> io::Error {
@@ -2520,7 +2535,7 @@ pub(crate) struct Plan {
     /// What the stage opened of the device files, in the order of [`DEVICES`].
     /// Empty without device files; a host without a device leaves a gap.
     devices: Vec<Option<OwnedFd>>,
-    tmpfs: Vec<PathBuf>,
+    pub(crate) tmpfs: Vec<PathBuf>,
     env: Vec<(String, String)>,
     cwd: PathBuf,
     dev: bool,

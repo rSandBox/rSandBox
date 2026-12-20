@@ -12,6 +12,11 @@
   "time": 3600,
   "rules": [
     {
+      "effect": "require_approval",
+      "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: a person should own that, or give the reading and the reaching out to two cells."
+    },
+    {
       "effect": "allow",
       "posture": ["nothing-to-undo", "file-reversible"]
     },

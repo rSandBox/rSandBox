@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 # The version is what crates.io resolves from; the path is what this workspace
 # builds from. Both are named, so that a published crate is one tree with a tag.
-rsandbox-sys = { path = "../rsandbox-sys", version = "0.1.1" }
+rsandbox-sys = { path = "../rsandbox-sys", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-256, for the chain of the record (FIPS 180-4). The keyed digest that

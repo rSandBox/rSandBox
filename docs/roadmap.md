@@ -3,25 +3,25 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-Status on 19 December 2026: phase 0 is done, and so is the first part of
-phase 2, the network by port. Both are tested on two kernels, 6.18 and 7.0,
-and released as version 0.1.0. In the source, tested here on 6.18 and not
-released: step 1 below, the wall-clock limit of phase 5, the capacity of a
-machine in `rsandbox doctor` ([scale.md](scale.md)), and the hardening of the
-suite that section "By port" below tells of; step 2, phase 1 whole but undo
-and the signature of a record; step 3, every agent platform
-([integrations.md](integrations.md)); step 4, the host's tools
-([tools.md](tools.md)); and step 5, the network by name through a gate
+**Status on 20 December 2026: version 0.2.0.** Phase 0 and the network by
+port were released as 0.1.0. The five steps agreed with the owner on 17
+December 2026 are released as 0.2.0, with the exposure guard on top: (1) the
+wall-clock limit of phase 5, the capacity of a machine in `rsandbox doctor`
+([scale.md](scale.md)), and the hardening of the suite; (2) phase 1 whole,
+but undo and the signature of a record; (3) every agent platform
+([integrations.md](integrations.md)); (4) the host's tools
+([tools.md](tools.md)); and (5) the network by name through a gate
 ([architecture](architecture.md), section 6). Each phase says what would
 show that it is finished.
 
-The plan from here, agreed with the owner on 17 December 2026, is one release
-at the end of five steps, and nothing pushed before all five are done: (1)
-what the source held before phase 1; (2) phase 1, a cell that can be read;
-(3) every agent platform, through a stdio server of rSandBox's own and two
-hooks; (4) the host's tools, as tested recipes and profiles; (5) the network
-by name, through a gate in the launcher. All five are in the source, as of
-19 December 2026.
+**The direction from 0.2.0 on is [direction.md](direction.md):** BSD's
+design built in Rust on top of the cells (jails, unveil, pledge, Capsicum,
+ZFS-style snapshots, DTrace-style receipts), a microVM tier for the riskiest
+calls, and five pillars: consequence-aware execution, the exposure guard
+(built in 0.2.0), transactional effects, per-call isolation, and signed
+receipts. Its six phases supersede the order of the phases below where the
+two differ; the phases below stay as the record of what each part means and
+what would show it is finished.
 
 ## Phase 0: the cell (done)
 
@@ -116,8 +116,8 @@ Landlock and the call filter hold it to its grants together
 * `--net PORTS`: TCP connections to those ports, and to no others, by no call.
 * `--listen PORTS`: those TCP ports bound and listened on; without the grant,
   `listen` is refused. One socket is not held by it: a socket that was never
-  bound can still listen, on a port the kernel picks (the README's "Limits,
-  stated plainly").
+  bound can still listen, on a port the kernel picks (the README's "Known
+  limits").
 * `--udp`: datagrams to and from every port.
 * No other socket: not netlink, not a packet socket; the user's abstract Unix
   sockets stay closed.
@@ -170,7 +170,7 @@ line, whole under `rsandbox verify`, with a copy in journald. `curl`,
 `pip`, `npm` and Python's `urllib`, which know nothing of rSandBox, reached
 through the gate from cells: `pip` and `npm` from a registry of the suite's
 own, and by hand from pypi.org and from registry.npmjs.org. Not done,
-and said in the README's "Limits, stated plainly": a rule names an address,
+and said in the README's "Known limits": a rule names an address,
 not what a shared server serves, and no datagram is carried.
 
 When the kernel's rules for UDP ports reach a release (Landlock ABI 10), `--udp`
@@ -285,11 +285,12 @@ their records say so.
 Version 0.1.0 was released on 17 December 2026: a working prototype, one
 static binary for x86-64 Linux, built from the tag by the release workflow
 ([changelog](../CHANGELOG.md)). Version 0.1.1 followed the same day, with no
-change to the program. The next release comes when the five steps above are
-done, and its number is settled then; nothing is pushed before. The suite
-will not have run on machines that are not virtual, and the next release will
-say so. Until the bare metal, everything here is a prototype, and the
-documents say so.
+change to the program. Version 0.2.0 was released on 20 December 2026, with
+the five steps above and the exposure guard; 0.1.1 was yanked on crates.io
+the same day. From 0.2.0 on, the release workflow publishes both crates to
+crates.io from the tag, so a GitHub release and a crates.io version are one
+tree. The suite has not run on machines that are not virtual. Until the bare
+metal, everything here is a prototype, and the documents say so.
 
 ## Not planned
 

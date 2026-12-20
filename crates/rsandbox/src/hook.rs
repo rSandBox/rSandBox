@@ -426,6 +426,7 @@ mod tests {
             effect,
             posture: Vec::new(),
             residue: Vec::new(),
+            exposure: None,
             reason: Some("Never this.".to_string()),
         };
         let args = grants(&[]);

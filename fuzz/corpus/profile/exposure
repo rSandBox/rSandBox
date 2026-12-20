@@ -1,0 +1,1 @@
+{"description": "x", "confidential": ["/srv/data"], "rules": [{"effect": "deny", "exposure": true, "reason": "Never both."}, {"effect": "allow", "exposure": false}]}

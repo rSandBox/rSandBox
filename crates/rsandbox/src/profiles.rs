@@ -84,6 +84,10 @@ pub struct Profile {
     /// What the profile asks of a cell's posture.
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Host paths that hold confidential data, as `--confidential` marks
+    /// them: they grant nothing.
+    #[serde(default)]
+    pub confidential: Vec<String>,
 }
 
 /// The profile that goes by `named`: one of the built-in ones, or a file.
@@ -171,6 +175,7 @@ impl Profile {
             nodev,
             time,
             rules,
+            confidential,
         } = self;
         let said =
             |field: &str, error: String| format!("the profile '{named}', in '{field}': {error}");
@@ -209,6 +214,11 @@ impl Profile {
         }
         if nodev {
             spec.dev = false;
+        }
+        for path in confidential {
+            let path = cell::absolute(&OsString::from(path), "confidential")
+                .map_err(|error| said("confidential", error))?;
+            spec.confidential.push(path);
         }
         spec.rules = rules;
         spec.profile = Some(Named {
@@ -253,6 +263,7 @@ mod tests {
             profile: None,
             rules: Vec::new(),
             approve: false,
+            confidential: Vec::new(),
             id: String::new(),
         }
     }
@@ -269,6 +280,7 @@ mod tests {
             sockets: Vec::new(),
             credentials: Vec::new(),
             looked_everywhere: true,
+            exposure: Default::default(),
         }
     }
 
@@ -312,11 +324,29 @@ mod tests {
             let asking = spec
                 .rules
                 .iter()
-                .find(|rule| rule.effect == Effect::RequireApproval)
+                .find(|rule| rule.effect == Effect::RequireApproval && rule.exposure.is_none())
                 .unwrap();
             assert!(asking.is_for(&reading(Posture::HasResidue)));
             assert!(!asking.is_for(&reading(Posture::FileReversible)));
             assert!(!asking.is_for(&reading(Posture::NothingToUndo)));
+            // And before a cell that is exposed, whatever its posture, with a
+            // reason that says why; never before one that is not.
+            let exposure = spec
+                .rules
+                .iter()
+                .find(|rule| rule.exposure == Some(true))
+                .unwrap();
+            assert_eq!(exposure.effect, Effect::RequireApproval, "{name}");
+            assert!(
+                exposure
+                    .reason
+                    .as_deref()
+                    .is_some_and(|why| why.contains("leaks"))
+            );
+            let mut exposed = reading(Posture::HasResidue);
+            exposed.exposure.exposed = true;
+            assert!(exposure.is_for(&exposed));
+            assert!(!exposure.is_for(&reading(Posture::HasResidue)));
             // The same text, read as a file, is the same profile.
             let path = std::env::temp_dir().join(format!(
                 "rsandbox-profile-{name}-{}.json",
@@ -374,6 +404,7 @@ mod tests {
             nodev: false,
             time: None,
             rules: Vec::new(),
+            confidential: Vec::new(),
         }
         .apply("x", &mut spec)
         .unwrap_err();
@@ -394,6 +425,7 @@ mod tests {
             nodev: false,
             time: None,
             rules: Vec::new(),
+            confidential: Vec::new(),
         }
         .apply("x", &mut spec)
         .unwrap_err();
@@ -416,6 +448,7 @@ mod tests {
             nodev: true,
             time: Some(600),
             rules: Vec::new(),
+            confidential: Vec::new(),
         }
         .apply("x", &mut spec)
         .unwrap();

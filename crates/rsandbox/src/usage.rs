@@ -68,6 +68,11 @@ GRANTS:
     --approve                    a person approved what the profile asks a person to
                                  approve. Without it such a cell is refused: nothing
                                  runs, and the exit is 3
+    --confidential PATH          mark a host path as confidential data; it grants
+                                 nothing. A cell that could reach it (or a store of
+                                 credentials) while it holds the network or could
+                                 reach a socket is exposed, and needs --approve
+                                 unless its profile has a rule for exposure
 
 LIMITS AND REPORTS:
     --time SECONDS               the longest the cell may live. At the end of it
@@ -148,6 +153,6 @@ WHAT A CELL IS:
 
     Exit codes: 125 when the cell could not be built, 127 when the command
     could not start, 128 plus the signal when the command was killed, 124
-    when the time limit ended it, 3 when its profile refused it and nothing
-    ran, 2 for a mistake in the options.
+    when the time limit ended it, 3 when its profile or the exposure guard
+    refused it and nothing ran, 2 for a mistake in the options.
 ";

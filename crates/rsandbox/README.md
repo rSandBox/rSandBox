@@ -20,9 +20,23 @@ hello from a cell
 
 A cell starts from an empty root and holds what was granted: files, read-only
 or writable; a tmpfs; environment variables; and, by grant, the host's
-network to named TCP ports. Read-only is held by two locks and a call filter,
-so that a bug in either would still leave the other.
+network to named TCP ports or, through a gate, to named domains. Read-only is
+held by two locks and a call filter, so that a bug in either would still
+leave the other.
 
+For agents, rSandBox also says before a call what it could change and
+whether it could leak secrets (`rsandbox plan`), refuses a cell that could
+reach confidential data while it holds a way out unless a person approves it
+(the exposure guard), applies profiles with rules, keeps a hash-chained
+record, and serves any agent harness as an MCP server (`rsandbox mcp`).
+
+**Upgrading from 0.1.x:** a cell that could reach secrets (a path marked
+`--confidential`, or a credential store such as `~/.ssh` or a `.env` file)
+while it holds the network or a socket is now refused with exit code 3
+unless `--approve` is given. Run your command lines through `rsandbox plan`
+first.
+
+* The manual: https://rsandbox.github.io
 * The repository, and the README that says what a cell is, what it needs and
   where its limits are: https://github.com/rsh1k/rSandBox
 * Static binaries for x86-64 Linux: https://github.com/rsh1k/rSandBox/releases
