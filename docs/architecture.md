@@ -476,7 +476,7 @@ ask any proxy:
 | What the program asks | What the gate does |
 |---|---|
 | `GET http://host:port/path HTTP/1.1`, a request in absolute form | carries it: the first line goes on with the address taken out, as a request to that one server, and the rest as it came; a connection the program keeps is read request by request |
-| `CONNECT host:port HTTP/1.1` | answers `200`, and from then on carries bytes both ways without reading them: TLS stays between the program and the server |
+| `CONNECT host:port HTTP/1.1` | answers `200`, and from then on carries bytes both ways; of a tunnel opened by name it reads the first message, which, where it is a TLS hello, must name that server (rule 7). TLS stays between the program and the server |
 | the fifth version of the protocol named after socks (RFC 1928) | asks for no identification; `CONNECT` only, by an address of either version or by name |
 | anything else | refused as the protocol takes it |
 
@@ -561,8 +561,22 @@ places without waiting for the answer; programs ask one at a time.
    is translated (`64:ff9b::7f00:1`).
 6. **`Host` is the place asked for**, over plain HTTP: a request whose
    address names one place and whose `Host` names another is refused. Under
-   TLS the gate cannot see the name in the handshake, and there a rule names
-   an address, not what a shared server serves.
+   TLS the request is not read; rule 7 holds what the gate can see there.
+7. **A TLS hello names the place asked for**, in a tunnel opened by name
+   (`CONNECT name:port`, or the protocol named after socks by name). What the
+   program says first is held until it is known whether it starts TLS. If
+   it does, the name of the server in its hello (SNI, RFC 6066) must be the
+   name the tunnel was opened to; otherwise the tunnel is closed before a
+   byte of it went on, and the line says `refused`, why, and the name the
+   hello gave (`tls`). A hello that names no server is refused the same way,
+   and so is one that is not written as the protocol writes it, or that the
+   program ends before it is whole. What does not start with TLS is carried
+   as it is, and so is a tunnel the program says nothing in. With Encrypted
+   Client Hello the name checked is the outer one, of the server that
+   decrypts. The hello is read by `src/tls.rs` (records of RFC 8446, section
+   5.1, put together; the hello of section 4.1.2), which holds at most
+   64 KiB and is fuzzed. A tunnel opened to an address is not held to a
+   name: its rule grants the address.
 
 A full stop at the end is allowed of a name, and of an address of the
 fourth version: each is itself without it, in a rule as in a request. A
@@ -578,12 +592,13 @@ not left reaching for nothing. The exit is `125`, and the sentence says so.
 
 **What a cell with a gate still can, stated:**
 
-* **Reach anything a shared server serves, over TLS.** A rule names an
-  address, not what the server at it serves: with `--reach
-  shared.example:443`, the cell reaches that address on 443 and may ask it,
-  over TLS, for any other name served there. TLS is carried, not read: the
-  gate does not look at the name in the handshake. Over plain HTTP it reads,
-  and `Host` has to be the place asked for.
+* **Ask a shared server for another name, inside TLS.** The hello has to
+  name the server the tunnel was opened to (rule 7), but what is inside the
+  encryption is not read: a request there may ask a server that serves
+  several names for another one in its `Host` (domain fronting), where the
+  server allows it. A tunnel opened to an address, which its rule grants,
+  may name any server. Over plain HTTP the gate reads, and `Host` has to be
+  the place asked for.
 * **Send requests without waiting for the answer.** The gate does not read
   answers: asked for two places on one connection, it moves the connection
   with each request, and the answer to the one before is lost.
@@ -849,8 +864,9 @@ taking between once and a half and twice as long.
   the server went, killed included.
 
 **Not held against:**
-* **A gate that reads inside TLS.** It carries the bytes: a cell may ask a
-  shared server on a granted address for any other name served there.
+* **A gate that reads inside TLS.** It reads the hello, not the encryption
+  after it: a request inside may ask a shared server for another name it
+  serves (rule 7, section 6).
 * **A cell saying a little through the names of a domain it was granted.**
   A label under it goes into a lookup (section 6).
 
@@ -1371,7 +1387,10 @@ cell's id, the digest of the line before it, and:
 * `ms`, how long it was open, and `sent` and `received`, the bytes that went
   each way;
 * `requests`, how many requests of the web the gate read on it to this
-  place: `0` on a tunnel, which it does not read, and on a request refused.
+  place: `0` on a tunnel, which it does not read, and on a request refused;
+* `tls`, the name of the server a tunnel's TLS hello gave, where the tunnel
+  was opened by name and spoke TLS: the name asked for, or, where the tunnel
+  was refused for it, the one the hello gave instead.
 
 The name asked for is plain text, as the program of a cell is in the line
 about the cell: where a cell went is what the record is for. No path, no

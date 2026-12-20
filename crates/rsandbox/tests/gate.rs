@@ -1596,3 +1596,53 @@ fn a_connection_the_program_keeps_carries_each_request_judged_with_its_address_t
         verified.out
     );
 }
+
+#[test]
+fn a_tunnel_to_a_name_speaks_tls_only_to_the_server_it_was_opened_to() {
+    if unavailable().is_some() {
+        return;
+    }
+    let host = Host::start();
+    let port = host.port.to_string();
+    let dir = scratch("tls");
+    let key = at(&dir.join("key"));
+    let record = at(&dir.join("record"));
+    let reach = [
+        "--reach",
+        &format!("localhost:{port}"),
+        "--reach",
+        &format!("127.0.0.0/8:{port}"),
+        "--record",
+        &record,
+        "--record-key",
+        &key,
+    ];
+    // A hello that names the server the tunnel was opened to goes through,
+    // and the other side answers.
+    let ran = checking(&reach, "gate-tls", &["localhost", &port, "localhost"]).output();
+    assert_eq!(note(&ran, "gate-tls"), format!("code=0 {}", answer()));
+    // One that names another server on the same address reaches nothing:
+    // the tunnel was made, and is closed before a byte of it went on.
+    let ran = checking(&reach, "gate-tls", &["localhost", &port, "other.example"]).output();
+    assert_eq!(note(&ran, "gate-tls"), "code=0");
+    assert!(
+        ran.err.contains(
+            "the TLS hello names other.example, not localhost, the name the tunnel was opened to"
+        ),
+        "{}",
+        ran.err
+    );
+    let lines: Vec<serde_json::Value> = text(Path::new(&record))
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a line of the record"))
+        .filter(|line: &serde_json::Value| line["kind"] == "connection")
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["tls"], "localhost", "{}", lines[0]);
+    assert_eq!(lines[0]["ended"], "closed", "{}", lines[0]);
+    assert_eq!(lines[1]["tls"], "other.example", "{}", lines[1]);
+    assert_eq!(lines[1]["ended"], "refused", "{}", lines[1]);
+    assert_eq!(lines[1]["sent"], 0, "{}", lines[1]);
+    let verified = plain(&["verify", &record]);
+    assert_eq!(verified.code(), 0, "{}", verified.describe());
+}

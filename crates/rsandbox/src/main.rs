@@ -28,6 +28,7 @@ mod probe;
 mod profiles;
 mod record;
 mod report;
+mod tls;
 mod usage;
 mod verify;
 

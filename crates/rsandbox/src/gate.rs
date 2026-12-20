@@ -25,6 +25,12 @@
 //!   address it looked at: nothing is resolved twice.
 //! * **An address is reached only where its range is granted**, and a port
 //!   only where the rule names it. A rule without a port is ports 80 and 443.
+//! * **A tunnel to a name speaks TLS to that name or not at all.** What a
+//!   program says first in a tunnel it opened by name is held until it is
+//!   known whether it starts TLS: if it does, its hello must name the server
+//!   the tunnel was opened to, or nothing of it reaches the other side
+//!   ([`tls`](crate::tls)). A program cannot open a tunnel to a granted name
+//!   and then ask the same address for another one.
 //! * **Every connection is a line** where a record is kept: where, how much,
 //!   how long, and why it was refused; never what went across.
 //!
@@ -1434,6 +1440,12 @@ struct Connection {
     /// The first line of the answer to a request that asked to upgrade the
     /// connection, until it came whole.
     answer: Vec<u8>,
+    /// The name a tunnel was opened to, until what the program said first
+    /// in it showed whether it speaks TLS, and to which server: nothing goes
+    /// to the other side until then.
+    hello: Option<Name>,
+    /// The server the tunnel's TLS hello named.
+    tls: Option<String>,
 }
 
 impl Connection {
@@ -1470,6 +1482,8 @@ impl Connection {
             moving: None,
             after: Vec::new(),
             answer: Vec::new(),
+            hello: None,
+            tls: None,
         }
     }
 
@@ -1565,6 +1579,8 @@ pub struct Ended {
     /// How many requests of the web the gate read on it: `0` on a tunnel,
     /// which it does not read.
     pub requests: u64,
+    /// The server a tunnel's TLS hello named, where it spoke TLS.
+    pub tls: Option<String>,
 }
 
 /// Where a line is written as each connection through the gate ends.
@@ -2154,6 +2170,9 @@ impl Gate {
         let connection = &mut self.open[at];
         connection.cell_done = true;
         match connection.step {
+            // What waited for its hello to be whole never will be: it is
+            // decided now.
+            Step::Relaying if connection.hello.is_some() => self.write_remote(at),
             Step::Relaying | Step::Waiting | Step::Resolving | Step::Connecting => self.over(at),
             // It is told why, and does not read it: it is over.
             Step::Leaving => {
@@ -2687,6 +2706,17 @@ impl Gate {
             connection.remote = Some(remote);
             connection.step = Step::Relaying;
             connection.deadline = u64::MAX;
+            // A tunnel to a name: what goes through it first is looked at.
+            if connection.leg.is_none() {
+                if let Some(Asked {
+                    via: Via::Connect | Via::Socks,
+                    place: Place::Name(name),
+                    ..
+                }) = &connection.asked
+                {
+                    connection.hello = Some(name.clone());
+                }
+            }
             // The answer, as the protocol takes it. A request of the web in
             // absolute form is answered by the other side: the gate says
             // nothing of its own there.
@@ -2849,6 +2879,9 @@ impl Gate {
 
     /// Write what waits for the other side to it.
     fn write_remote(&mut self, at: usize) -> io::Result<()> {
+        if self.open[at].hello.is_some() && !self.hello_shown(at)? {
+            return Ok(());
+        }
         let went = {
             let connection = &mut self.open[at];
             match &mut connection.remote {
@@ -2874,6 +2907,88 @@ impl Gate {
         }
         // A connection that goes to another place now can, once all was given.
         self.given(at)
+    }
+
+    /// Whether what the program said first in a tunnel to a name may go to
+    /// the other side: it is not TLS, or its hello names the server the
+    /// tunnel was opened to. `false` while the hello is not whole, and where
+    /// the tunnel was refused for it.
+    fn hello_shown(&mut self, at: usize) -> io::Result<bool> {
+        let connection = &mut self.open[at];
+        let Some(name) = connection.hello.clone() else {
+            return Ok(true);
+        };
+        let shown = crate::tls::hello(connection.to_remote.make_contiguous());
+        let full = connection.to_remote.len() >= crate::tls::HELLO_AT_MOST;
+        let why = match shown {
+            crate::tls::Hello::NotTls => None,
+            crate::tls::Hello::Named(named) if named == name.text() => {
+                connection.tls = Some(named);
+                None
+            }
+            crate::tls::Hello::Named(named) => {
+                connection.tls = Some(named.clone());
+                Some(format!(
+                    "the TLS hello names {named}, not {}, the name the tunnel was opened to",
+                    name.text()
+                ))
+            }
+            crate::tls::Hello::Unnamed => Some(format!(
+                "the TLS hello names no server; a tunnel to {} must name it",
+                name.text()
+            )),
+            crate::tls::Hello::Broken(why) => Some(why.to_string()),
+            // A program that said nothing and is done spoke no TLS.
+            crate::tls::Hello::More if connection.cell_done && connection.to_remote.is_empty() => {
+                None
+            }
+            crate::tls::Hello::More if connection.cell_done => {
+                Some("the program ended before its TLS hello was whole".to_string())
+            }
+            crate::tls::Hello::More if full => {
+                Some("the TLS hello is longer than the gate reads".to_string())
+            }
+            crate::tls::Hello::More => return Ok(false),
+        };
+        connection.hello = None;
+        match why {
+            None => Ok(true),
+            Some(why) => {
+                self.refuse_in_tunnel(at, why);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Refuse a tunnel that was opened already, for what went into it.
+    /// Nothing of it reached the other side, which is let go of; the
+    /// program's protocol has no answer after a tunnel was made, so its side
+    /// is closed, and the line says why.
+    fn refuse_in_tunnel(&mut self, at: usize, why: String) {
+        let end = End::Refused(why);
+        let (via, said) = {
+            let connection = &mut self.open[at];
+            connection.remote = None;
+            connection.to_remote.clear();
+            connection.to_cell.clear();
+            connection.remote_done = true;
+            connection.told_remote = true;
+            connection.cell_done = true;
+            connection.told_cell = true;
+            let _ = connection.cell.shutdown(Shutdown::Both);
+            connection.step = Step::Leaving;
+            connection.end = Some(end.clone());
+            let via = connection
+                .asked
+                .as_ref()
+                .map_or(Via::Connect, |asked| asked.via);
+            let said = connection
+                .asked
+                .as_ref()
+                .map_or_else(String::new, Asked::said);
+            (via, said)
+        };
+        self.note(via, &said, &end);
     }
 
     /// The other side is gone for good, by a reset: what came from it is
@@ -3396,6 +3511,7 @@ impl Gate {
             sent: connection.sent,
             received: connection.received,
             requests: connection.requests,
+            tls: connection.tls.clone(),
         }
     }
 
@@ -6610,5 +6726,195 @@ mod scenes {
         let line = line(&opened, 0);
         assert_eq!(line.ended, "closed");
         assert_eq!(line.requests, 1);
+    }
+
+    /// What a server took on a tunnel, until the other side closed it: what
+    /// came, or nothing where the connection was reset.
+    fn taken_until_closed(stream: &mut TcpStream) -> Vec<u8> {
+        let mut held = Vec::new();
+        let _ = stream.read_to_end(&mut held);
+        held
+    }
+
+    #[test]
+    fn a_tunnel_to_a_name_carries_tls_only_to_the_server_it_names() {
+        let hello = crate::tls::written(Some("tls.test"), &[], 1 << 14);
+        let other = crate::tls::written(Some("other.test"), &[], 1 << 14);
+        let unnamed = crate::tls::written(None, &[], 1 << 14);
+        let plain = b"SSH-2.0-OpenSSH_9.9\r\n".to_vec();
+        // One server for each tunnel, each saying what it took.
+        let mut servers = Vec::new();
+        let mut ports = Vec::new();
+        for _ in 0..5 {
+            let (sender, taken) = mpsc::channel();
+            let (port, server) = served(move |stream| {
+                sender.send(taken_until_closed(stream)).unwrap();
+            });
+            servers.push((server, taken));
+            ports.push(port);
+        }
+        let rules: Vec<String> = ports
+            .iter()
+            .flat_map(|port| [format!("tls.test:{port}"), format!("127.0.0.0/8:{port}")])
+            .collect();
+        let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+        let mut opened = opened(&rules, false);
+        remembered(
+            &mut opened,
+            "tls.test",
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
+        // Each tunnel in turn: what the program says, whether it is carried,
+        // and how it says it (by socks, or by CONNECT), in pieces or whole.
+        let cases: [(&str, Vec<u8>, bool, bool, bool); 5] = [
+            ("named", hello.clone(), true, false, false),
+            ("named, in pieces", hello.clone(), true, false, true),
+            ("another server", other.clone(), false, true, false),
+            ("no server", unnamed.clone(), false, false, false),
+            ("not TLS", plain.clone(), true, false, false),
+        ];
+        for (at, (what, says, carried, by_connect, in_pieces)) in cases.iter().enumerate() {
+            let port = ports[at];
+            let sent = says.clone();
+            let (by_connect, in_pieces) = (*by_connect, *in_pieces);
+            let asking = program(opened.port, move |stream| {
+                if by_connect {
+                    let asked = format!(
+                        "CONNECT tls.test:{port} HTTP/1.1\r\nHost: tls.test:{port}\r\n\r\n"
+                    );
+                    stream.write_all(asked.as_bytes()).unwrap();
+                    assert!(head(stream).starts_with(b"HTTP/1.1 200 "));
+                } else {
+                    stream.write_all(&by_name(b"tls.test", port)).unwrap();
+                    assert_eq!(take(stream, 2), [5, 0]);
+                    assert_eq!(take(stream, 10), made([127, 0, 0, 1], port));
+                }
+                if in_pieces {
+                    for piece in sent.chunks(7) {
+                        stream.write_all(piece).unwrap();
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    stream.write_all(&sent).unwrap();
+                }
+                stream.shutdown(Shutdown::Write).unwrap();
+                // A refused tunnel is closed: nothing comes back.
+                assert!(taken_until_closed(stream).is_empty());
+            });
+            drive(
+                &mut opened.gate,
+                |gate| gate.told().connections == at as u64 + 1,
+                what,
+            );
+            asking.join().unwrap();
+            let taken = servers[at].1.recv().unwrap();
+            let line = line(&opened, at);
+            if *carried {
+                assert_eq!(taken, *says, "{what}");
+                assert_eq!(line.ended, "closed", "{what}: {line:?}");
+                assert_eq!(line.sent, says.len() as u64, "{what}");
+            } else {
+                assert!(taken.is_empty(), "{what}: the other side took {taken:?}");
+                assert_eq!(line.ended, "refused", "{what}: {line:?}");
+                assert_eq!(line.sent, 0, "{what}");
+            }
+        }
+        let tls: Vec<Option<String>> = (0..5).map(|at| line(&opened, at).tls).collect();
+        assert_eq!(
+            tls,
+            [
+                Some("tls.test".to_string()),
+                Some("tls.test".to_string()),
+                Some("other.test".to_string()),
+                None,
+                None
+            ]
+        );
+        assert_eq!(
+            line(&opened, 2).why.as_deref(),
+            Some("the TLS hello names other.test, not tls.test, the name the tunnel was opened to")
+        );
+        assert_eq!(
+            line(&opened, 3).why.as_deref(),
+            Some("the TLS hello names no server; a tunnel to tls.test must name it")
+        );
+        assert_eq!(opened.gate.told().refused, 2);
+        for (server, _) in servers {
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tunnel_whose_hello_never_ends_is_refused_when_the_program_ends() {
+        let (sender, taken) = mpsc::channel();
+        let (port, server) = served(move |stream| {
+            sender.send(taken_until_closed(stream)).unwrap();
+        });
+        let mut opened = opened(
+            &[&format!("tls.test:{port}"), &format!("127.0.0.0/8:{port}")],
+            false,
+        );
+        remembered(
+            &mut opened,
+            "tls.test",
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
+        let hello = crate::tls::written(Some("tls.test"), &[], 1 << 14);
+        let asking = program(opened.port, move |stream| {
+            stream.write_all(&by_name(b"tls.test", port)).unwrap();
+            assert_eq!(take(stream, 2), [5, 0]);
+            assert_eq!(take(stream, 10), made([127, 0, 0, 1], port));
+            stream.write_all(&hello[..hello.len() - 1]).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            assert!(taken_until_closed(stream).is_empty());
+        });
+        drive(
+            &mut opened.gate,
+            |gate| gate.told().connections == 1,
+            "the refusal",
+        );
+        asking.join().unwrap();
+        assert!(taken.recv().unwrap().is_empty());
+        let line = line(&opened, 0);
+        assert_eq!(line.ended, "refused");
+        assert_eq!(
+            line.why.as_deref(),
+            Some("the program ended before its TLS hello was whole")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_tunnel_the_program_says_nothing_in_is_no_tls_and_is_carried() {
+        let (port, server) = served(|stream| {
+            stream.write_all(b"first").unwrap();
+        });
+        let mut opened = opened(
+            &[&format!("tls.test:{port}"), &format!("127.0.0.0/8:{port}")],
+            false,
+        );
+        remembered(
+            &mut opened,
+            "tls.test",
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
+        let asking = program(opened.port, move |stream| {
+            stream.write_all(&by_name(b"tls.test", port)).unwrap();
+            assert_eq!(take(stream, 2), [5, 0]);
+            assert_eq!(take(stream, 10), made([127, 0, 0, 1], port));
+            // The other side speaks first, and the program says nothing.
+            assert_eq!(all(stream), b"first");
+        });
+        drive(
+            &mut opened.gate,
+            |gate| gate.told().connections == 1,
+            "the tunnel",
+        );
+        asking.join().unwrap();
+        server.join().unwrap();
+        let line = line(&opened, 0);
+        assert_eq!(line.ended, "closed", "{line:?}");
+        assert_eq!((line.sent, line.received), (0, 5));
+        assert_eq!(line.tls, None);
     }
 }

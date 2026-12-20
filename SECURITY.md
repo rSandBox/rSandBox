@@ -73,9 +73,11 @@ The interesting failures are the ones that break the promise quietly:
 
 ## What is not in scope
 
-- **A gate that reads inside TLS**, and so one that holds a cell to a
-  single name on an address a shared server serves only over plain HTTP: a
-  rule names an address ([README](README.md#known-limits)).
+- **A gate that reads inside TLS.** The gate holds a tunnel opened by name
+  to a TLS hello that names that server, but does not read what is inside
+  the encryption, so a request there may ask a shared server for another
+  name it serves ([README](README.md#known-limits)). A hello that gets past
+  the check while naming another server is in scope.
 - **An exploit of the Linux kernel itself.** The kernel is shared with the
   host. A cell was never meant to survive one.
 - **What the launcher's caller hands over on purpose.** A writable grant is

@@ -228,7 +228,9 @@ Before connecting, the gate checks that:
 - an address needs a rule for its range, and a name rule grants no address;
 - a granted public name that resolves to a private, loopback or metadata
   address is refused, unless that range is granted too;
-- over plain HTTP, `Host` matches the destination requested.
+- over plain HTTP, `Host` matches the destination requested;
+- in a tunnel opened by name, a TLS hello names that same server (SNI), or
+  the tunnel is closed before a byte of it goes on.
 
 Every connection is a line in the record (destination, outcome, bytes, never
 the content). `--reach` needs Linux 6.12 and cannot be combined with `--net`,
@@ -520,9 +522,11 @@ Stated plainly, so nobody relies on what is not there:
 - **A cell sharing the network can read `/proc/net`** (the host's socket
   table).
 - **UDP is all or nothing,** and names do not resolve over TCP alone.
-- **Through the gate,** a TLS connection to a granted address may ask for any
-  name served there, and only TCP is carried (no QUIC). At most 256
-  connections per cell.
+- **Through the gate, what is inside TLS is not read.** A tunnel opened by
+  name must name that server in its TLS hello, but a request inside the
+  encryption may still ask a shared server for another name it serves
+  (domain fronting), and a tunnel opened to a granted address may name any
+  server. Only TCP is carried (no QUIC). At most 256 connections per cell.
 - **The exposure guard reads grants, not data flows, one cell at a time.** It
   does not follow data written by one cell and read by a later one. A socket
   deeper in a writable directory than `plan` looks, or one that appears after

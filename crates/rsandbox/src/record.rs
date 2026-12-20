@@ -438,6 +438,11 @@ pub struct Connection {
     pub received: u64,
     /// How many requests of the web the gate read on it: `0` on a tunnel.
     pub requests: u64,
+    /// The server a tunnel's TLS hello named, where it spoke TLS: the name
+    /// the tunnel was opened to, or, where the tunnel was refused for it,
+    /// the one it named instead.
+    #[serde(default)]
+    pub tls: Option<String>,
 }
 
 impl Connection {
@@ -465,6 +470,7 @@ impl Connection {
             sent: ended.sent,
             received: ended.received,
             requests: ended.requests,
+            tls: ended.tls.clone(),
         })
     }
 

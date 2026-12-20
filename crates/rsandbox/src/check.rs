@@ -997,6 +997,27 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             let said = came(&mut gate).map_err(|error| error.to_string())?;
             Ok(format!("code={} {said}", answer[1]))
         }
+        // The protocol named after socks to a name, and then the hello of TLS
+        // naming a server: what the other side sends back.
+        "gate-tls" => {
+            let [dest, port, server] = rest else {
+                return Err("gate-tls takes a name, a port, and the server to name".to_string());
+            };
+            let port = port_of(&port.to_string_lossy())?;
+            let dest = dest.to_string_lossy().into_owned();
+            let mut asked = vec![5, 1, 0, 5, 1, 0, 3, dest.len() as u8];
+            asked.extend(dest.as_bytes());
+            asked.extend(port.to_be_bytes());
+            let mut gate = gate()?;
+            gate.write_all(&asked).map_err(|error| error.to_string())?;
+            let mut answer = [0u8; 12];
+            gate.read_exact(&mut answer)
+                .map_err(|error| format!("the gate answered no request: {error}"))?;
+            let hello = crate::tls::written(Some(&server.to_string_lossy()), &[], 1 << 14);
+            gate.write_all(&hello).map_err(|error| error.to_string())?;
+            let said = came(&mut gate).unwrap_or_default();
+            Ok(format!("code={} {said}", answer[3]))
+        }
         // Bytes of the check's own, in hexadecimal: what is no request.
         "gate-raw" => {
             let hex = one(name, rest)?;

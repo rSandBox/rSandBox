@@ -68,7 +68,10 @@ exception:
   address ranges, through a proxy (gate) in the launcher that speaks HTTP,
   `CONNECT` and SOCKS5. The cell has no route of its own. With `--record`,
   each connection is a line: destination, address reached, outcome, bytes.
-  Needs Linux 6.12.
+  A tunnel opened by name that starts TLS must name that server in its
+  hello (SNI), or it is closed before a byte goes on and its line says the
+  name it gave: a cell cannot open a tunnel to a granted name and then ask
+  the same address for another service. Needs Linux 6.12.
 * **Limits and reports.** `--time SECONDS` (exit `124` at the end);
   `--memory SIZE` and `--cpus N`, kept by cgroup v2 in a cgroup of the
   cell's own, below a scope this user's systemd delegates (a cell over its

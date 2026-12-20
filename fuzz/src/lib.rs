@@ -44,6 +44,8 @@ pub mod profiles;
 pub mod record;
 #[path = "../../crates/rsandbox/src/report.rs"]
 pub mod report;
+#[path = "../../crates/rsandbox/src/tls.rs"]
+pub mod tls;
 #[path = "../../crates/rsandbox/src/usage.rs"]
 pub mod usage;
 #[path = "../../crates/rsandbox/src/verify.rs"]
@@ -72,7 +74,7 @@ mod declared {
             [
                 "bus", "capacity", "cell", "check", "doctor", "gate", "hook", "limits", "main",
                 "mcp", "notice", "platform", "posture", "probe", "profiles", "record", "report",
-                "usage", "verify",
+                "tls", "usage", "verify",
             ],
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );
@@ -112,5 +114,30 @@ mod declared {
             seeds += 1;
         }
         assert!(seeds >= 3);
+    }
+
+    /// Each seed of the `tls` target is a hello as a client writes one, and
+    /// reads as such: whole, cut into records, naming a server or not.
+    #[test]
+    fn every_seed_of_tls_is_a_hello() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/tls");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(dir).expect("the seeds of tls").flatten() {
+            let bytes = std::fs::read(entry.path()).expect("a seed");
+            let shown = super::tls::hello(&bytes);
+            assert!(
+                matches!(
+                    shown,
+                    super::tls::Hello::Named(_) | super::tls::Hello::Unnamed
+                ),
+                "{}: {shown:?}",
+                entry.path().display()
+            );
+            seeds += 1;
+        }
+        assert!(seeds >= 4);
+        // The seeds are what the writer of the tests writes.
+        let named = std::fs::read(format!("{dir}/named")).expect("the seed named");
+        assert_eq!(named, super::tls::written(Some("example.com"), &[], 1 << 14));
     }
 }
