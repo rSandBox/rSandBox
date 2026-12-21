@@ -24,6 +24,7 @@ pub fn report() -> Report {
         version: env!("CARGO_PKG_VERSION").to_string(),
         system,
         probes: probes(),
+        capacity: crate::capacity::read(),
     }
 }
 
@@ -106,6 +107,7 @@ fn probes() -> Vec<Probe> {
     });
 
     probes.push(cgroups());
+    probes.push(cell_limits());
 
     let filesystems = filesystems();
     probes.push(if filesystems.iter().any(|f| f == "overlay") {
@@ -254,6 +256,16 @@ fn cgroups() -> Probe {
     }
 }
 
+/// Whether `--memory` and `--cpus` could be kept, and how. A cell without
+/// them runs either way, so their absence limits; it is not missing.
+fn cell_limits() -> Probe {
+    let name = "cell limits (--memory, --cpus)";
+    match crate::limits::probe() {
+        Ok(how) => Probe::new(name, Status::Ok, how),
+        Err(why) => Probe::new(name, Status::Limited, why),
+    }
+}
+
 fn filesystems() -> Vec<String> {
     util::read_text("/proc/filesystems")
         .map(|text| {
@@ -295,8 +307,8 @@ fn namespaces_restricted() -> bool {
 /// What to do about that setting.
 const NAMESPACE_ADVICE: &str = "this system's AppArmor lets only programs with a profile \
      create user namespaces (kernel.apparmor_restrict_unprivileged_userns is 1): give \
-     this program a profile, or lift the setting as an administrator; \
-     docs/architecture.md says how";
+     this program the one it prints, with `rsandbox apparmor | sudo tee \
+     /etc/apparmor.d/rsandbox` and `sudo apparmor_parser -r /etc/apparmor.d/rsandbox`";
 
 /// A `/proc` for a PID namespace of its own, as every cell mounts one. Without
 /// it there is no cell.

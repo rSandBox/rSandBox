@@ -1,0 +1,1 @@
+{"description": "x", "rules": [{"effect": "deny", "posture": ["has-residue"], "residue": ["network"], "reason": "No network."}]}

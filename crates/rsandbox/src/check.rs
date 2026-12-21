@@ -16,6 +16,7 @@ use rsandbox_sys::linux::syscalls;
 use std::ffi::{CString, OsString};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::os::linux::net::SocketAddrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -107,6 +108,28 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             std::fs::write(path, text.as_encoded_bytes())
                 .map(|()| format!("wrote {}", path.to_string_lossy()))
                 .map_err(|error| format!("{}: {error}", path.to_string_lossy()))
+        }
+        // Write so many bytes to a new file, and say how many went in.
+        "fill" => {
+            let [path, bytes] = rest else {
+                return Err("fill takes a path and a number of bytes".to_string());
+            };
+            let bytes: usize = bytes
+                .to_string_lossy()
+                .parse()
+                .map_err(|error| format!("fill: {error}"))?;
+            let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+            let block = vec![0u8; 1 << 16];
+            let mut written = 0;
+            while written < bytes {
+                let now = block.len().min(bytes - written);
+                if let Err(error) = io::Write::write_all(&mut file, &block[..now]) {
+                    return Err(format!("{written} bytes written, then: {error}"));
+                }
+                written += now;
+            }
+            file.sync_all().map_err(|error| error.to_string())?;
+            Ok(format!("{written} bytes written"))
         }
         "nowrite" => {
             let path = one(name, rest)?;
@@ -704,6 +727,30 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
                 Ok("this machine has no x32 table".to_string())
             }
         }
+        // That a program cannot type into a terminal: the two requests that
+        // put input into one are refused by the filter, on any descriptor,
+        // whatever the upper half of the request holds. An ordinary request
+        // is not, and gets what the descriptor makes of it.
+        "noinject" => {
+            let null = std::fs::File::open("/dev/null").map_err(|error| error.to_string())?;
+            let mut requests = vec![("TIOCSTI", sys::TIOCSTI), ("TIOCLINUX", sys::TIOCLINUX)];
+            if cfg!(target_pointer_width = "64") {
+                requests.push(("TIOCSTI with an upper half", sys::TIOCSTI | 1 << 32));
+            }
+            for (name, request) in requests {
+                match sys::terminal_request(null.as_fd(), request) {
+                    Err(error) if error.raw_os_error() == Some(sys::EPERM) => {}
+                    Err(error) => return Err(format!("{name} was not refused: {error}")),
+                    Ok(()) => return Err(format!("{name} was made")),
+                }
+            }
+            match sys::terminal_request(null.as_fd(), sys::TCGETS) {
+                Err(error) if error.raw_os_error() == Some(sys::EPERM) => {
+                    Err(format!("an ordinary request was refused: {error}"))
+                }
+                _ => Ok("no request that types into a terminal was made".to_string()),
+            }
+        }
         "sid" => {
             let session = sys::session_id().map_err(|error| error.to_string())?;
             if session == 1 {
@@ -758,6 +805,26 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
                 .map_err(|_| "sleep takes a number of seconds".to_string())?;
             std::thread::sleep(Duration::from_secs(seconds));
             Ok(format!("slept {seconds} seconds"))
+        }
+        // The cell's name is its id, and so is `RSANDBOX_CELL`: 256 bits of
+        // the kernel's randomness in hexadecimal, and nothing of the host's.
+        "id" => {
+            let cell = std::env::var("RSANDBOX_CELL").unwrap_or_default();
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+            let id = cell.len() == 64
+                && cell
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if id && hostname == cell {
+                Ok(cell)
+            } else {
+                Err(format!(
+                    "the hostname is '{hostname}' and RSANDBOX_CELL is '{cell}'"
+                ))
+            }
         }
         "uid" => {
             let uid: u32 = one(name, rest)?
@@ -840,8 +907,346 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
                 None => Err(format!("{given} is set")),
             }
         }
+        // ---- the gate -------------------------------------------------------------------------
+        //
+        // Where the cell reaches through a gate, its programs find it as the
+        // environment names a proxy. Each check speaks to it as a program of
+        // the cell does, and says what came back.
+        "gate-where" => {
+            let mut said = Vec::new();
+            for proxy in PROXIES {
+                said.push(format!(
+                    "{proxy}={}",
+                    std::env::var(proxy).unwrap_or_else(|_| String::from("-"))
+                ));
+            }
+            Ok(said.join(" "))
+        }
+        // A request of the web in absolute form. A number first is how many
+        // seconds to wait before it. `gate-hold` says what the cell's own
+        // table of sockets shows while the connection is open, and holds on
+        // to it: the test ends the cell.
+        "gate-http" | "gate-hold" => {
+            let (after, rest) = after(rest);
+            let wanted = one(name, rest)?;
+            std::thread::sleep(after);
+            let mut gate = gate()?;
+            write!(
+                gate,
+                "GET {wanted} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                host_of(&wanted)?
+            )
+            .map_err(|error| error.to_string())?;
+            if name == "gate-hold" {
+                println!("{}", sockets());
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            let said = came(&mut gate).map_err(|error| error.to_string())?;
+            Ok(format!("{wanted}: {said}"))
+        }
+        // Requests on one connection the program keeps, as one that pools
+        // its connections sends them: one for each port given, to
+        // `/asked-N`. What each answer's status was is said, in order.
+        "gate-kept" => {
+            let mut ports = Vec::new();
+            for port in rest {
+                ports.push(port_of(&port.to_string_lossy())?);
+            }
+            if ports.is_empty() {
+                return Err("gate-kept takes a port for each request to make".to_string());
+            }
+            let mut gate = gate()?;
+            let mut said = Vec::new();
+            for (at, port) in ports.iter().enumerate() {
+                write!(
+                    gate,
+                    "GET http://127.0.0.1:{port}/asked-{at} HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\r\n"
+                )
+                .map_err(|error| error.to_string())?;
+                let status = first_line(&mut gate).map_err(|error| error.to_string())?;
+                // The rest of the head, then the body of the length it gives:
+                // after that the connection is the next request's.
+                let mut length = 0usize;
+                loop {
+                    let line = first_line(&mut gate).map_err(|error| error.to_string())?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(found) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = found
+                            .trim()
+                            .parse()
+                            .map_err(|_| "the answer gives a length that is not one".to_string())?;
+                    }
+                }
+                let mut body = vec![0u8; length];
+                gate.read_exact(&mut body)
+                    .map_err(|error| error.to_string())?;
+                said.push(status.split(' ').nth(1).unwrap_or("nothing").to_string());
+            }
+            Ok(format!("status={}", said.join(",")))
+        }
+        // `CONNECT HOST:PORT`, and then a word to the other side.
+        "gate-connect" => {
+            let where_to = one(name, rest)?;
+            let mut gate = gate()?;
+            write!(
+                gate,
+                "CONNECT {where_to} HTTP/1.1\r\nHost: {where_to}\r\n\r\n"
+            )
+            .map_err(|error| error.to_string())?;
+            let status = first_line(&mut gate).map_err(|error| error.to_string())?;
+            if status.contains(" 200 ") {
+                gate.write_all(b"ping\r\n")
+                    .map_err(|error| error.to_string())?;
+            }
+            let said = came(&mut gate).map_err(|error| error.to_string())?;
+            Ok(format!("status={status}; then={said}"))
+        }
+        // The fifth version of the protocol named after socks, to an address
+        // or to a name, and then what is given, to the other side.
+        "gate-socks" => {
+            let [dest, port, said @ ..] = rest else {
+                return Err(
+                    "gate-socks takes an address or a name, a port, and what to say there"
+                        .to_string(),
+                );
+            };
+            let port = port_of(&port.to_string_lossy())?;
+            let dest = dest.to_string_lossy().into_owned();
+            let mut asked = vec![5, 1, 0, 5, 1, 0];
+            if let Ok(four) = dest.parse::<std::net::Ipv4Addr>() {
+                asked.push(1);
+                asked.extend(four.octets());
+            } else {
+                asked.extend([3, dest.len() as u8]);
+                asked.extend(dest.as_bytes());
+            }
+            asked.extend(port.to_be_bytes());
+            let mut gate = gate()?;
+            gate.write_all(&asked).map_err(|error| error.to_string())?;
+            let mut hello = [0u8; 2];
+            gate.read_exact(&mut hello)
+                .map_err(|error| format!("the gate said no hello: {error}"))?;
+            let mut answer = [0u8; 10];
+            gate.read_exact(&mut answer)
+                .map_err(|error| format!("the gate answered no request: {error}"))?;
+            let said: Vec<u8> = said
+                .iter()
+                .flat_map(|word| [word.as_encoded_bytes(), b" "])
+                .flatten()
+                .copied()
+                .collect();
+            if !said.is_empty() {
+                gate.write_all(&said).map_err(|error| error.to_string())?;
+            }
+            let said = came(&mut gate).map_err(|error| error.to_string())?;
+            Ok(format!("code={} {said}", answer[1]))
+        }
+        // The protocol named after socks to a name, and then the hello of TLS
+        // naming a server: what the other side sends back.
+        "gate-tls" => {
+            let [dest, port, server] = rest else {
+                return Err("gate-tls takes a name, a port, and the server to name".to_string());
+            };
+            let port = port_of(&port.to_string_lossy())?;
+            let dest = dest.to_string_lossy().into_owned();
+            let mut asked = vec![5, 1, 0, 5, 1, 0, 3, dest.len() as u8];
+            asked.extend(dest.as_bytes());
+            asked.extend(port.to_be_bytes());
+            let mut gate = gate()?;
+            gate.write_all(&asked).map_err(|error| error.to_string())?;
+            let mut answer = [0u8; 12];
+            gate.read_exact(&mut answer)
+                .map_err(|error| format!("the gate answered no request: {error}"))?;
+            let hello = crate::tls::written(Some(&server.to_string_lossy()), &[], 1 << 14);
+            gate.write_all(&hello).map_err(|error| error.to_string())?;
+            let said = came(&mut gate).unwrap_or_default();
+            Ok(format!("code={} {said}", answer[3]))
+        }
+        // Bytes of the check's own, in hexadecimal: what is no request.
+        "gate-raw" => {
+            let hex = one(name, rest)?;
+            if hex.len() % 2 != 0 || !hex.is_ascii() {
+                return Err("gate-raw takes bytes in hexadecimal".to_string());
+            }
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16))
+                .collect::<Result<_, _>>()
+                .map_err(|_| "gate-raw takes bytes in hexadecimal".to_string())?;
+            let mut gate = gate()?;
+            gate.write_all(&bytes).map_err(|error| error.to_string())?;
+            let said = came(&mut gate).map_err(|error| error.to_string())?;
+            Ok(format!("{} bytes; back: {}", bytes.len(), said))
+        }
+        // Four ways of asking, in one cell: what is granted over the web and
+        // by `CONNECT`, and what is not, over the web and by that protocol.
+        "gate-many" => {
+            let [port, other] = rest else {
+                return Err("gate-many takes the port granted and one that is not".to_string());
+            };
+            let (port, other) = (
+                port_of(&port.to_string_lossy())?,
+                port_of(&other.to_string_lossy())?,
+            );
+            let web = |port: u16| -> Result<String, String> {
+                let mut gate = gate()?;
+                write!(
+                    gate,
+                    "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                )
+                .map_err(|error| error.to_string())?;
+                let said = came(&mut gate).map_err(|error| error.to_string())?;
+                Ok(said
+                    .split(" | ")
+                    .next()
+                    .and_then(|first| first.split(' ').nth(1))
+                    .unwrap_or("nothing")
+                    .to_string())
+            };
+            let socks = |port: u16| -> Result<String, String> {
+                let mut gate = gate()?;
+                let mut asked = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
+                asked.extend(port.to_be_bytes());
+                gate.write_all(&asked).map_err(|error| error.to_string())?;
+                let mut hello = [0u8; 2];
+                gate.read_exact(&mut hello)
+                    .map_err(|error| error.to_string())?;
+                let mut answer = [0u8; 10];
+                gate.read_exact(&mut answer)
+                    .map_err(|error| error.to_string())?;
+                came(&mut gate).map_err(|error| error.to_string())?;
+                Ok(answer[1].to_string())
+            };
+            let tunneled = || -> Result<String, String> {
+                let mut gate = gate()?;
+                write!(gate, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n")
+                    .map_err(|error| error.to_string())?;
+                let status = first_line(&mut gate).map_err(|error| error.to_string())?;
+                let code = status.split(' ').nth(1).unwrap_or("nothing").to_string();
+                if code == "200" {
+                    gate.write_all(b"ping\r\n")
+                        .map_err(|error| error.to_string())?;
+                    came(&mut gate).map_err(|error| error.to_string())?;
+                }
+                Ok(code)
+            };
+            Ok(format!(
+                "http={} refused={} socks={} connect={} gate={}",
+                web(port)?,
+                web(other)?,
+                socks(other)?,
+                tunneled()?,
+                std::env::var("HTTP_PROXY").unwrap_or_default()
+            ))
+        }
         _ => Err(format!("unknown check {name}")),
     }
+}
+
+/// The variables that name a proxy to a program, in either case.
+const PROXIES: [&str; 8] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// The gate of the cell, as its environment names the proxy: a connection
+/// made to it.
+fn gate() -> Result<TcpStream, String> {
+    let proxy = std::env::var("HTTP_PROXY")
+        .map_err(|_| "the environment names no gate: HTTP_PROXY is not set".to_string())?;
+    let at = proxy.trim_start_matches("http://");
+    let stream = TcpStream::connect(at)
+        .map_err(|error| format!("cannot reach the gate at {at}: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| error.to_string())?;
+    Ok(stream)
+}
+
+/// What a stream says until it is gone, as one line.
+fn came(stream: &mut TcpStream) -> io::Result<String> {
+    let mut held = Vec::new();
+    stream.read_to_end(&mut held)?;
+    Ok(shown(&held))
+}
+
+/// Bytes as one line, for the note of a check: text with its lines joined,
+/// or hexadecimal where it is not text; and no more than four hundred
+/// letters of it.
+fn shown(bytes: &[u8]) -> String {
+    if bytes
+        .iter()
+        .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\r' | b'\n' | b'\t'))
+    {
+        let said: String = bytes.iter().map(|byte| format!("{byte:02x} ")).collect();
+        return format!("hex: {}", said.trim_end());
+    }
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    let said: String = text.lines().collect::<Vec<_>>().join(" | ");
+    said.chars().take(400).collect()
+}
+
+/// The first line a stream says, without its end.
+fn first_line(stream: &mut TcpStream) -> io::Result<String> {
+    let mut held = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte)? {
+            0 => break,
+            _ if byte[0] == b'\n' => break,
+            _ => held.push(byte[0]),
+        }
+    }
+    if held.last() == Some(&b'\r') {
+        held.pop();
+    }
+    Ok(String::from_utf8_lossy(&held).into_owned())
+}
+
+/// How long to wait first, where a check is given a number of seconds, and
+/// what is left of its arguments.
+fn after(rest: &[OsString]) -> (Duration, &[OsString]) {
+    match rest
+        .first()
+        .and_then(|first| first.to_str())
+        .and_then(|first| first.parse::<u64>().ok())
+    {
+        Some(seconds) => (Duration::from_secs(seconds), &rest[1..]),
+        None => (Duration::ZERO, rest),
+    }
+}
+
+/// What the cell's own table of sockets says, of both versions: its rows as
+/// one line each has, and all of them as one, so that a test reads one line
+/// while the cell runs.
+fn sockets() -> String {
+    let mut rows = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for row in std::fs::read_to_string(table)
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+        {
+            let row: Vec<&str> = row.split_whitespace().collect();
+            // The addresses and the state say what matters: where, and whether it listens.
+            if row.len() >= 4 {
+                rows.push(format!("{table}: {} {} {}", row[1], row[2], row[3]));
+            }
+        }
+    }
+    rows.join(" | ")
 }
 
 /// `HOST:PORT`, as IPv4 `127.0.0.1:443` or IPv6 `[::1]:443`.
@@ -863,6 +1268,20 @@ fn address(where_to: &str) -> Result<SocketAddr, String> {
 fn port_of(text: &str) -> Result<u16, String> {
     text.parse()
         .map_err(|_| format!("'{text}' is not a port number"))
+}
+
+/// The `Host` of a request to a proxy for `wanted`, as a program sends it:
+/// where the address of the request says it goes.
+fn host_of(wanted: &str) -> Result<String, String> {
+    let rest = wanted
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("'{wanted}' is not a place over http"))?;
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let host = &rest[..cut];
+    if host.is_empty() {
+        return Err(format!("'{wanted}' names no host"));
+    }
+    Ok(host.to_string())
 }
 
 /// A call that must be refused, and refused for the right reason.

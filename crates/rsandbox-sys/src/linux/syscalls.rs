@@ -97,6 +97,8 @@ pub enum Call {
     Iopl,
     /// `clone(2)`: create a process or thread; refused when it asks for namespaces.
     Clone,
+    /// `ioctl(2)`: control a device; refused for the two requests that put input into a terminal.
+    Ioctl,
     /// `socket(2)`: make a socket; looked at by its family and type where the network is the host's.
     Socket,
     /// `listen(2)`: wait for connections on a socket; refused where the network is the host's and nothing may listen.
@@ -119,7 +121,7 @@ pub enum Call {
 
 impl Call {
     /// Every call this table knows.
-    pub const ALL: [Call; 52] = [
+    pub const ALL: [Call; 53] = [
         Call::Mount,
         Call::Umount,
         Call::Umount2,
@@ -163,6 +165,7 @@ impl Call {
         Call::Ioperm,
         Call::Iopl,
         Call::Clone,
+        Call::Ioctl,
         Call::Socket,
         Call::Listen,
         Call::Socketcall,
@@ -221,6 +224,7 @@ impl Call {
             | Self::Iopl => Some(libc::EPERM),
             Self::Clone3 => Some(libc::ENOSYS),
             Self::Clone
+            | Self::Ioctl
             | Self::LandlockCreateRuleset
             | Self::LandlockAddRule
             | Self::LandlockRestrictSelf
@@ -287,6 +291,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Ioperm, 173),
     (Call::Iopl, 172),
     (Call::Clone, 56),
+    (Call::Ioctl, 16),
     (Call::Socket, 41),
     (Call::Listen, 50),
     (Call::Sendto, 44),
@@ -342,6 +347,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Ioperm, 101),
     (Call::Iopl, 110),
     (Call::Clone, 120),
+    (Call::Ioctl, 54),
     (Call::Socket, 359),
     (Call::Listen, 363),
     (Call::Socketcall, 102),
@@ -394,6 +400,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 103),
     (Call::Clone3, 435),
     (Call::Clone, 120),
+    (Call::Ioctl, 54),
     (Call::Socket, 281),
     (Call::Listen, 284),
     (Call::Sendto, 290),
@@ -452,6 +459,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 116),
     (Call::Clone3, 435),
     (Call::Clone, 220),
+    (Call::Ioctl, 29),
     (Call::Socket, 198),
     (Call::Listen, 201),
     (Call::Sendto, 206),
@@ -503,6 +511,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 103),
     (Call::Clone3, 435),
     (Call::Clone, 120),
+    (Call::Ioctl, 54),
     (Call::Socket, 326),
     (Call::Listen, 329),
     (Call::Socketcall, 102),
@@ -554,6 +563,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 103),
     (Call::Clone3, 435),
     (Call::Clone, 120),
+    (Call::Ioctl, 54),
     (Call::Socket, 326),
     (Call::Listen, 329),
     (Call::Socketcall, 102),
@@ -607,6 +617,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 103),
     (Call::Clone3, 435),
     (Call::Clone, 120),
+    (Call::Ioctl, 54),
     (Call::Socket, 359),
     (Call::Listen, 363),
     (Call::Socketcall, 102),
@@ -658,6 +669,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 4103),
     (Call::Clone3, 4435),
     (Call::Clone, 4120),
+    (Call::Ioctl, 4054),
     (Call::Socket, 4183),
     (Call::Listen, 4174),
     (Call::Socketcall, 4102),
@@ -708,6 +720,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 6101),
     (Call::Clone3, 6435),
     (Call::Clone, 6055),
+    (Call::Ioctl, 6015),
     (Call::Socket, 6040),
     (Call::Listen, 6049),
     (Call::Sendto, 6043),
@@ -757,6 +770,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 5101),
     (Call::Clone3, 5435),
     (Call::Clone, 5055),
+    (Call::Ioctl, 5015),
     (Call::Socket, 5040),
     (Call::Listen, 5049),
     (Call::Sendto, 5043),
@@ -806,6 +820,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringRegister, 427),
     (Call::Syslog, 207),
     (Call::Clone, 217),
+    (Call::Ioctl, 54),
     (Call::Socket, 97),
     (Call::Listen, 354),
     (Call::Socketcall, 206),
@@ -857,6 +872,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringRegister, 427),
     (Call::Syslog, 207),
     (Call::Clone, 217),
+    (Call::Ioctl, 54),
     (Call::Socket, 97),
     (Call::Listen, 354),
     (Call::Socketcall, 206),
@@ -908,6 +924,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Syslog, 103),
     (Call::Clone3, 435),
     (Call::Clone, 120),
+    (Call::Ioctl, 54),
     (Call::Socket, 356),
     (Call::Listen, 360),
     (Call::Socketcall, 102),

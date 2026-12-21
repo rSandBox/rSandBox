@@ -1,0 +1,27 @@
+{
+  "description": "A shell with the system's programs and nothing of any user's: to run them in a directory granted beside it. No limit on time.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+  "tmpfs": ["/tmp"],
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "pids": 256,
+  "rules": [
+    {
+      "effect": "require_approval",
+      "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: a person should own that, or give the reading and the reaching out to two cells."
+    },
+    {
+      "effect": "allow",
+      "posture": ["nothing-to-undo", "file-reversible"]
+    },
+    {
+      "effect": "require_approval",
+      "posture": ["has-residue"],
+      "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that."
+    }
+  ]
+}

@@ -66,6 +66,11 @@ const IPPROTO_UDP: u32 = libc::IPPROTO_UDP as u32;
 const MSG_FASTOPEN: u32 = libc::MSG_FASTOPEN as u32;
 /// The calls that take the flag of Fast Open, and the argument of each that
 /// holds the flags.
+/// The `ioctl` requests that put input into a terminal: `TIOCSTI`, a byte
+/// as if typed, and `TIOCLINUX`, of which one form pastes the console's
+/// selection. Each fits in the 32 bits the kernel reads of a request.
+const TERMINAL_INPUT: [u32; 2] = [libc::TIOCSTI as u32, libc::TIOCLINUX as u32];
+
 const FAST_OPEN: [(Call, u32); 3] = [(Call::Sendto, 3), (Call::Sendmsg, 2), (Call::Sendmmsg, 3)];
 
 /// The number of `call` on this machine, where it has one.
@@ -162,11 +167,19 @@ pub fn low_half(base: u32, big_endian: bool) -> u32 {
 ///    refusal.
 /// 5. A plain fork stays allowed; `clone` is refused when it asks for a
 ///    namespace. `clone3` answers `ENOSYS`, so the C library falls back.
-/// 6. Where the network is the host's, `socket` is looked at by its family,
+/// 6. `ioctl` is refused for the two requests that put input into a
+///    terminal, `TIOCSTI` and `TIOCLINUX`, on any descriptor: a program of a
+///    cell holding the terminal it was started from could otherwise type a
+///    command into the shell that started it, to run outside the cell when
+///    the cell ends. The kernel already refuses `TIOCSTI` on a terminal that
+///    is not the caller's own, and the cell has a session of its own; this
+///    holds on every kernel whatever its settings. The request is read from
+///    the lower half of its argument alone, as the kernel reads it.
+/// 7. Where the network is the host's, `socket` is looked at by its family,
 ///    type and protocol; `listen` is refused unless something may listen; and
 ///    a send with the flag of Fast Open, which starts a connection that no
 ///    rule of Landlock sees, is refused ([`sockets`]).
-/// 7. Everything else passes.
+/// 8. Everything else passes.
 ///
 /// `None` on an architecture rSandBox has no table for.
 pub fn cell_program(network: Network) -> Option<Vec<libc::sock_filter>> {
@@ -220,6 +233,20 @@ pub fn cell_program(network: Network) -> Option<Vec<libc::sock_filter>> {
         program.push(load(flags));
         program.push(any_bit(NAMESPACE_FLAGS, 0, 1));
         program.push(refused(libc::EPERM));
+        // The rules after this one test the call's number, and the flags of
+        // a clone are not it.
+        program.push(load(number));
+    }
+    let control = Call::Ioctl.number();
+    if control >= 0 {
+        let request = low_half(arguments + 8, cfg!(target_endian = "big"));
+        let [inject, console] = TERMINAL_INPUT;
+        program.push(equal(control as u32, 0, 4));
+        program.push(load(request));
+        program.push(equal(inject, 1, 0));
+        program.push(equal(console, 0, 1));
+        program.push(refused(libc::EPERM));
+        program.push(load(number));
     }
     if let Network::Shared { udp, listen } = network {
         sockets(
@@ -329,6 +356,21 @@ fn sockets(
     block.push(refused(libc::EACCES));
     debug_assert_eq!(block.len(), end);
     program.extend(block);
+}
+
+/// A program as the kernel takes it, an instruction at a time: its code,
+/// its two jumps and its value, little-endian whatever the machine, so that
+/// the same program has the same bytes everywhere. What the record's digest
+/// of the filter is taken over.
+pub fn bytes_of(program: &[libc::sock_filter]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(program.len() * 8);
+    for instruction in program {
+        bytes.extend(instruction.code.to_le_bytes());
+        bytes.push(instruction.jt);
+        bytes.push(instruction.jf);
+        bytes.extend(instruction.k.to_le_bytes());
+    }
+    bytes
 }
 
 /// Install `program` as the system-call filter of the calling process.
@@ -654,6 +696,73 @@ mod tests {
                 errno(libc::EPERM),
                 "clone with {flag:#x} must be refused"
             );
+        }
+    }
+
+    #[test]
+    fn a_clone_is_not_taken_for_another_call_by_its_flags() {
+        // The flags of a clone that asks for no namespace go on to the rules
+        // after it. Where they equal the number of a call those rules refuse,
+        // the clone must still pass: here, an exit signal numbered as
+        // `listen` is, where the network is shared and nothing may listen.
+        let program = cell_program(Network::Shared {
+            udp: false,
+            listen: false,
+        })
+        .unwrap();
+        let arch = arch_of(&program);
+        let clone = Call::Clone.number() as u32;
+        for flags in [Call::Listen.number(), Call::Ioctl.number()] {
+            let Ok(flags) = u32::try_from(flags) else {
+                continue;
+            };
+            let (first, second) = if cfg!(target_arch = "s390x") {
+                (0, flags)
+            } else {
+                (flags, 0)
+            };
+            assert_eq!(run(&program, arch, clone, first, second, 0), ALLOW);
+        }
+    }
+
+    #[test]
+    fn the_requests_that_type_into_a_terminal_are_refused() {
+        for program in [
+            own(),
+            cell_program(Network::Shared {
+                udp: true,
+                listen: true,
+            })
+            .unwrap(),
+        ] {
+            let arch = arch_of(&program);
+            let ioctl = Call::Ioctl.number() as u32;
+            for request in TERMINAL_INPUT {
+                assert_eq!(
+                    run(&program, arch, ioctl, 0, request, 0),
+                    errno(libc::EPERM),
+                    "{request:#x}"
+                );
+            }
+            // Every other request passes: the ones a terminal is driven with,
+            // and the ones of any other device.
+            for request in [
+                libc::TCGETS as u32,
+                libc::TCSETS as u32,
+                libc::TIOCGWINSZ as u32,
+                libc::TIOCSWINSZ as u32,
+                libc::FIONREAD as u32,
+                libc::TIOCSCTTY as u32,
+            ] {
+                assert_eq!(
+                    run(&program, arch, ioctl, 0, request, 0),
+                    ALLOW,
+                    "{request:#x}"
+                );
+            }
+            // The two requests are of `ioctl` alone.
+            let read = libc::SYS_read as u32;
+            assert_eq!(run(&program, arch, read, 0, TERMINAL_INPUT[0], 0), ALLOW);
         }
     }
 

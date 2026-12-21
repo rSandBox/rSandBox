@@ -14,7 +14,10 @@ release. The cell tests
 need a kernel that lets an ordinary user create a user namespace; where the
 host does not, they say so and skip, and `rsandbox doctor` says why. The tests
 of the network by grant need Landlock ABI version 6 as well, and say why they
-return where there is none.
+return where there is none. The tests of the host's tools (`tests/tools.rs`)
+run each recipe where the tool is on the host and say why they return where
+it is not; with `RSANDBOX_REQUIRE_TOOLS=1` a tool that is missing fails the
+run, so set it on a machine known to have them.
 
 ```console
 $ cargo build
@@ -23,11 +26,25 @@ $ cargo test --release
 $ cargo fmt --all --check
 $ cargo clippy --locked --all-targets -- -D warnings
 $ cargo clippy --locked --release --all-targets -- -D warnings
+$ rustup toolchain install 1.85.0 --profile minimal --no-self-update
+$ cargo +1.85.0 check --locked --all-targets             # the oldest Rust the project builds with
+$ cargo +1.85.0 check --locked --manifest-path fuzz/Cargo.toml --all-targets
+$ cargo test --locked --manifest-path fuzz/Cargo.toml   # the fuzz crate builds the program by path
+$ python3 -I tools/unsafe-count.py                      # the count of `unsafe` blocks is held
 ```
 
 Those are the commands CI runs, so a green run on your machine means a green
 one there. To be sure the suite passes one test at a time as well as all at
-once, as CI also checks: `cargo test -- --test-threads=1`.
+once, as CI also checks: `cargo test -- --test-threads=1`. With
+`RSANDBOX_REQUIRE_CELLS=1` in the environment, as in CI, a host that cannot
+run cells fails the run instead of the tests returning.
+
+To fuzz by hand, the nightly toolchain and cargo-fuzz are needed, and only
+for that ([rust.md](docs/rust.md), section 7):
+
+```console
+$ cd fuzz && cargo +nightly fuzz run parse -- -max_total_time=600
+```
 
 On Windows, run all of this in WSL2; that is how the first cells were built.
 
@@ -87,14 +104,98 @@ read under `cfg(debug_assertions)` and nowhere else. A release binary must have
 no way to open a lock.
 
 **`unsafe` lives in one crate.** `rsandbox-sys` is the only place a raw Linux
-call is made: one call per function, a `// SAFETY:` line on every block. Every
-other file carries `#![forbid(unsafe_code)]`; CI refuses an `unwrap` or an
-`expect`.
+call is made: one call per function, with the three exceptions that
+[docs/rust.md](docs/rust.md) names, and a `// SAFETY:` line on every block.
+Every other file carries `#![forbid(unsafe_code)]`; CI refuses an `unwrap` or
+an `expect`.
 
 **It fails closed, and says why.** A cell that cannot be built is not built,
 and the error is one sentence a person or a model can act on. No silent
 fallback to a weaker cell; the one warning there is (a kernel without Landlock)
-is printed where the caller reads it.
+is printed where the caller reads it. A profile's rule that needs a person
+refuses the cell with exit code 3 the same way: the launcher never asks,
+because a harness has no one to ask.
+
+**What is given to a cell is never kept as text.** The arguments and the
+values of the environment go into the record as keyed digests and nowhere
+else, and the launcher writes over its own command line once it has read its
+options, before anything is forked, written or sent to journald. Anything
+new that prints, writes or sends something of the command line comes after
+that, or does not exist. `--send-journal` refuses the cell where the command
+line could not be hidden, and that is on purpose: journald keeps a sender's
+command line for good.
+
+**A record takes a line whole, under its lock, or not at all.** The digest of
+the line before is read under `flock` when the line is written, so that
+launchers that end together chain one after the other; the file is looked at
+before anything is built, so that a file that is no record is refused before
+anything runs; and nothing is ever appended after a line that is not one of
+rSandBox's. The place a line goes to is opened before the cell is built, and
+whatever goes wrong after that is written into the line: a caller that asked
+for a line must get one, whatever happened.
+
+**The posture is read from the grants, as the cell will see them.**
+`rsandbox plan` and a profile's rules read what `Plan::resolve` resolved, the
+same grants the cell is built from, and look at no link. A new kind of grant,
+or a new way for a cell to leave something behind, has to be read there too;
+otherwise `plan` says less than the cell can do, and a rule lets through what
+it should have asked a person about.
+
+**A profile is what its file says.** Each built-in profile is a JSON file in
+`crates/rsandbox/profiles/`, read as any file of a profile is; a unit test
+reads each back and holds it to what a profile may hold
+(`every_built_in_profile_reads_and_grants_no_more_than_it_says`). A copy of
+each is a seed of the `profile` target in `fuzz/corpus/profile/`, and a test
+of the fuzz crate fails when a profile ships without its seed, or with one
+that is not its file. What a tool of the host was found to need goes into the
+file, where a reader of the profile sees it
+([docs/tools.md](docs/tools.md)).
+
+**The server's cell is its command line.** `rsandbox mcp` reads its grants
+once, before the first message, and starts every cell from them:
+`rsandbox run <the server's grants> [--time t] [--cwd d] --result 3 --
+<the command>`. A tool call names `command`, `time` and `cwd`, and nothing
+else (`run_args`); `time` can only be made smaller. Anything else that a
+call can change is a widening of the cell: it does not go in, and a test
+says so (`nothing_a_call_names_widens_the_cell`).
+
+**No cell is built where there is more than one thread.** A cell is built
+between `fork` and `exec`, which is sound only in a process with one thread.
+The server has threads, so it builds nothing itself: it starts each cell as
+a child process, tied to the thread that started it
+(`sys::ends_with_this_thread`) and given the pipe its line comes on
+(`sys::give_descriptor`). Both run code between the fork and the `exec`,
+where no lock may be taken and nothing may be allocated; anything new there
+makes its calls and touches nothing else.
+
+**The server says no value.** Its instructions and its tool descriptions
+name each grant, and each variable of the environment, by key. Anything new
+that describes the cell to a client comes after that rule, and a test reads
+what it says (`the_tools_and_the_instructions_say_the_cell_and_no_more`).
+
+**Each revision of the protocol gets its own shape, and no other.** A
+request that carries the newest revision's version in `params._meta` is
+answered with `resultType` and the rest that revision adds; any other
+request is answered as the earlier revisions are, where `server/discover`
+is no method and none of those fields stand. A change to either is a change
+to a test (`two_protocols_are_served` in `mcp.rs`), and the `mcp` fuzz target
+checks the shape of every answer against the revision of its request.
+
+**A hook is no boundary, and fails closed.** For a call of the shell tool,
+`rsandbox hook` has three ways out: the same call in a cell, a question to a
+person where the harness can be asked, or a sentence that ends the call
+(exit 2). Whatever keeps it from answering is the third. Never add a path
+that exits 0 without an answer for such a call, and never one that lets a
+cell its profile needs a person for run where nobody can be asked. A harness
+that does not run the hook runs the command bare, which is why the server is
+the boundary and the hook is not; say so wherever the hook is documented.
+
+**A failure after the fork is news.** The launcher cannot see why a cell
+failed in the stage, in `init` or at the exec of the command. The sentence
+goes back over the pipe the launcher made (`fail(news, code, message)`), and
+the line of `--result` says `failed` with it. A new failure point after the
+fork calls `fail`: an `eprintln!` and an exit code alone report a command
+that never ran as one that did.
 
 **The table of system calls is generated.** Do not edit
 `crates/rsandbox-sys/src/linux/syscalls.rs` by hand; the header of
@@ -109,6 +210,19 @@ another system, or a graphical interface, is not a change to rSandBox.
 * **A test should fail if the change is reverted.** Several bugs here were
   found by tests that passed without exercising anything. Check yours by
   reverting.
+* **A test that returns early is a test that passed without testing.** The
+  tests of the network by grant asked the doctor's report whether the kernel
+  could hold a network grant, by looking for one spelling of the text while
+  another was printed; the answer was always no, and for two releases they
+  returned without running, on every kernel. Read the report as JSON
+  (`doctor_report()` in `tests/cell.rs`), make the reason for returning a
+  sentence that is printed, and run with `RSANDBOX_REQUIRE_CELLS=1` so that
+  what cannot run fails.
+* **To break a cell at one step, or kill its launcher there**: in a debug
+  build, `RSANDBOX_TEST_FAIL=<step>` stops the cell before that step, and
+  `RSANDBOX_TEST_HOLD=<step>` with `RSANDBOX_TEST_HOLD_FILE=PATH` holds it
+  there until the file exists. `rsandbox __points` lists the steps. The
+  matrices in `tests/cell.rs` cover every step; a new step belongs in them.
 * **To look at a cell from within**, add a check to `rsandbox __check` in
   `crates/rsandbox/src/check.rs` and call it from a test in
   `crates/rsandbox/tests/cell.rs`. A check prints what it saw and fails when a
@@ -124,9 +238,43 @@ another system, or a graphical interface, is not a change to rSandBox.
   the Rust toolchain publishes for desktops and servers; run
   `cargo check --locked --all-targets --target <target>` yourself for any
   you suspect.
+* **The server and the hooks** are tested from `tests/mcp.rs` and
+  `tests/hook.rs`: a `Client` that drives the server over pipes, in either
+  revision of the protocol, and `hooked()`, which feeds a hook one request
+  and reads its exit, its output and its error. A change to what the server
+  answers is a change to a test there. A change to the protocol, or to what
+  a harness sends, is read in the specification or on the vendor's page
+  first, and the page and the day go into
+  [docs/integrations.md](docs/integrations.md).
+* **The host's tools** are tested from `tests/tools.rs`: each recipe of
+  [docs/tools.md](docs/tools.md) is run in a cell as that document writes it,
+  through `Cell::profile(name, dir)`, and `tool(what, names)` finds a tool by
+  any of its names or says that it is missing. A change to a recipe is a
+  change to its test and to the document, whose console blocks are run as
+  written before a release. A tool that will not run in a cell is a finding
+  for that document, not a reason to widen a profile.
 * **If your change could cost time**, measure it. A cell starts in about
   three milliseconds and the documents say so with numbers; a change that
   makes that slower needs a reason, and a new number.
+* **If your change reads what a caller gives** — the options, a message of
+  a client of the server, a request of a harness, or the text of a file —
+  fuzz it: a target in `fuzz/fuzz_targets/` that feeds it bytes and
+  asserts what must hold of the result. A new module of the program is added
+  to `fuzz/src/lib.rs` in the same commit; a test fails there if it is not.
+  The seeds of a target go in `fuzz/corpus/<target>/`, and a new target is
+  run over its seeds before it is let loose:
+
+  ```console
+  $ cd fuzz && cargo +nightly fuzz run NAME /var/tmp/corpus/NAME corpus/NAME -- -runs=0
+  ```
+
+  An oracle is code too, and the fuzzer checks it: the first run of the
+  server's target found its oracle reading the revision off the answer's
+  text, which never holds it. Whatever a run finds is kept as a seed.
+* **If your change adds an `unsafe` block**, `tools/unsafe-count.py` fails
+  until the number in [docs/rust.md](docs/rust.md) moves with it. That is on
+  purpose: the number is where the boundary is, and the reason belongs next
+  to it.
 
 ## What is welcome
 
@@ -145,6 +293,16 @@ valuable things right now:
   is a security issue and belongs in [SECURITY.md](SECURITY.md). The network
   is held against what was measured on two kernels; another kernel may let
   something else past Landlock, as Fast Open does on 6.18.
+* **A report from an agent harness** that ran against `rsandbox mcp` or a
+  hook: Claude Code, Codex, Gemini CLI, or any other with a client of the
+  Model Context Protocol. None was run here, and [docs/integrations.md](docs/integrations.md)
+  says, for each, what its page promises and what was not tried.
+* **A report from a machine that has the tools this one had not**: xdotool
+  and scrot, a GPU's render node, a camera, an ALSA control, Playwright or
+  Puppeteer, or an npm the system's places keep.
+  [docs/tools.md](docs/tools.md) lists what was not run; run
+  `RSANDBOX_REQUIRE_TOOLS=1 cargo test --test tools` there and report what
+  passed, with `rsandbox doctor` output and `uname -a`.
 * **Packaging**, and an AppArmor profile for the systems that want one before
   they let a program create a user namespace.
 
@@ -174,11 +332,11 @@ in [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## Releases
 
-A release is a tag on a commit of `main` that CI has passed, a binary built
-from that tag by the release workflow
-([`.github/workflows/release.yml`](.github/workflows/release.yml)), never on
-a developer's machine, and the crates published to crates.io from that same
-commit.
+A release is a tag on a commit of `main` that CI has passed. The release
+workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml))
+builds the binary from that tag, never on a developer's machine, and
+publishes both crates to crates.io from the same tag. A GitHub release and a
+crates.io version are therefore always the same code.
 
 1. Set the version in `Cargo.toml`: one line, which both crates take, and
    `rsandbox --version` prints. The dependency of `rsandbox` on
@@ -186,15 +344,7 @@ commit.
    of [CHANGELOG.md](CHANGELOG.md) under the heading `## X.Y.Z`. The workflow
    takes the release notes from under that heading, and refuses a tag that
    names another version. Commit, push, and let CI pass.
-2. Publish `rsandbox-sys`: it has to be on crates.io before `rsandbox` can
-   be checked against it, or published.
-
-   ```console
-   $ cargo publish --locked -p rsandbox-sys --dry-run
-   $ cargo publish --locked -p rsandbox-sys
-   ```
-
-3. Tag the commit and push the tag:
+2. Tag the commit and push the tag:
 
    ```console
    $ git tag -a vX.Y.Z -m "rSandBox X.Y.Z"
@@ -204,33 +354,43 @@ commit.
    The workflow builds the static x86-64 binary against musl, runs the whole
    suite on the file it packs, packs it with the README, the licence and the
    notices of third-party code (`tools/release.sh`, `tools/licences.py`),
-   attests it, and publishes it.
-4. Publish `rsandbox`:
-
-   ```console
-   $ cargo publish --locked -p rsandbox --dry-run
-   $ cargo publish --locked -p rsandbox
-   ```
-
-5. Check what was published: the tarball and `SHA256SUMS` are on the release
+   attests it, and publishes the GitHub release. A second job then packs
+   both crates, builds what it packed, and publishes `rsandbox-sys` and then
+   `rsandbox` to crates.io. A crate whose version is on crates.io already is
+   passed over, so a run that failed halfway can be run again ("Re-run
+   failed jobs").
+3. Check what was published: the tarball and `SHA256SUMS` are on the release
    page, the notes read right, the attestation verifies, both crates are on
    crates.io, and the crate installs:
 
    ```console
-   $ gh attestation verify rsandbox-X.Y.Z-x86_64-unknown-linux-musl.tar.gz -R rsh1k/rSandBox
+   $ gh attestation verify rsandbox-X.Y.Z-x86_64-unknown-linux-musl.tar.gz -R rSandBox/rSandBox
    $ cargo install --locked rsandbox
    ```
 
-A dry run packs the crate and builds what it packed, and stops there; it is
-what stands between a mistake and a version on crates.io, where a version can
-be yanked and never removed. Publishing takes a token for crates.io with the
-right to publish new crates and new versions. `cargo login` keeps it in the
-credential file of the machine that publishes; it is never written into the
-repository, nor anywhere a transcript keeps it.
+**No token for crates.io is kept anywhere.** Publishing uses crates.io
+Trusted Publishing. On crates.io, each crate's settings trust the repository
+`rSandBox/rSandBox`, the workflow `release.yml` and the GitHub environment
+`crates-io`. The job proves which run it is with the run's OpenID Connect
+token, gets a crates.io token for that job only, and the token is revoked
+when the job ends. A crate added to the workspace needs the same trusted
+publisher set on crates.io, by an owner of the crate, before its first
+release.
 
-To rehearse without publishing, start the workflow by hand on `main`
-(Actions, "Run workflow"). The same run does everything but the last step,
-and leaves the tarball as an artifact of the run.
+A version on crates.io can be yanked, never removed or replaced. Yanking
+stops new projects from resolving to it; a project whose `Cargo.lock`
+already names it keeps it. An owner of the crate yanks from a machine logged
+in with `cargo login`, and `--undo` reverses it:
+
+```console
+$ cargo yank --version X.Y.Z rsandbox
+$ cargo yank --version X.Y.Z rsandbox-sys
+```
+
+To rehearse without publishing, start the workflow by hand (Actions, "Run
+workflow"). The same run does everything but publish: it builds, tests,
+packs and attests the binary and leaves the tarball as an artifact of the
+run, and it packs both crates and builds what it packed.
 
 Both workflows name each action by the commit its version was at when it was
 written, never by a tag, which can be moved to other code. To update one,

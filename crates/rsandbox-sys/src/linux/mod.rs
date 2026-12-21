@@ -10,6 +10,7 @@
 //! The numbers of the calls are in [`syscalls`], one row per machine
 //! architecture, generated from the kernel's own tables.
 
+pub mod gate;
 pub mod landlock;
 pub mod seccomp;
 pub mod signal;
@@ -18,7 +19,7 @@ pub mod syscalls;
 use std::ffi::CStr;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 /// `CLONE_NEWUSER`: a new user namespace.
 pub const CLONE_NEWUSER: libc::c_int = libc::CLONE_NEWUSER;
@@ -128,6 +129,16 @@ pub const EROFS: i32 = libc::EROFS;
 pub const ELOOP: i32 = libc::ELOOP;
 /// `ENOTDIR`: a file is where a directory should be.
 pub const ENOTDIR: i32 = libc::ENOTDIR;
+/// `ENOSPC`: what the kernel answers when a user's quota of namespaces is used up.
+pub const ENOSPC: i32 = libc::ENOSPC;
+/// `EAGAIN`: what the kernel answers to `fork` when no more processes may run.
+pub const EAGAIN: i32 = libc::EAGAIN;
+/// `ENOMEM`: out of memory.
+pub const ENOMEM: i32 = libc::ENOMEM;
+/// `EMFILE`: this process holds all the descriptors it may.
+pub const EMFILE: i32 = libc::EMFILE;
+/// `ENFILE`: the system holds all the descriptors it may.
+pub const ENFILE: i32 = libc::ENFILE;
 /// `SIGTERM`: the signal that asks a process to end.
 pub const SIGTERM: libc::c_int = libc::SIGTERM;
 /// `SIGINT`: what Ctrl-C sends.
@@ -404,6 +415,48 @@ pub fn stream_socket(domain: libc::c_int) -> io::Result<OwnedFd> {
     socket_of(domain, libc::SOCK_STREAM)
 }
 
+/// The `ioctl` request that puts a byte into a terminal's input, as if it
+/// had been typed.
+// The C library types a request as it likes: an unsigned long with glibc, an
+// int with musl.
+#[allow(clippy::unnecessary_cast)]
+pub const TIOCSTI: u64 = libc::TIOCSTI as u64;
+/// The `ioctl` request of the Linux console, one of whose forms pastes the
+/// console's selection into its input.
+// The C library types a request as it likes: an unsigned long with glibc, an
+// int with musl.
+#[allow(clippy::unnecessary_cast)]
+pub const TIOCLINUX: u64 = libc::TIOCLINUX as u64;
+/// The `ioctl` request that reads a terminal's settings: one any program
+/// may make.
+// The C library types a request as it likes: an unsigned long with glibc, an
+// int with musl.
+#[allow(clippy::unnecessary_cast)]
+pub const TCGETS: u64 = libc::TCGETS as u64;
+
+/// Make the `ioctl` request `request` on `fd`, with a pointer to one byte,
+/// as a program typing into a terminal does. The request goes to the kernel
+/// whole, as a full register, upper half included: the kernel reads only the
+/// lower 32 bits of it, and a filter that read more could be passed.
+pub fn terminal_request(fd: BorrowedFd<'_>, request: u64) -> io::Result<()> {
+    let byte = b'x';
+    // SAFETY: the descriptor is borrowed, so open for the call; the third
+    // argument points at one byte that lives across the call, and the
+    // requests a caller makes read at most one byte through it.
+    let made = unsafe {
+        libc::syscall(
+            libc::SYS_ioctl,
+            fd.as_raw_fd(),
+            request as libc::c_ulong,
+            std::ptr::addr_of!(byte),
+        )
+    };
+    if made < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
 /// Listen on a stream socket of the internet family that was never bound, as
 /// the kernel lets a program: it gives the socket a port of its own choosing,
 /// on every address. Returns that port.
@@ -448,38 +501,7 @@ pub enum FastOpen {
 /// socket that was never connected. Where nothing refuses the call, the kernel
 /// starts a connection to `address`. Says what the call answered.
 pub fn fast_open(socket: &OwnedFd, address: SocketAddr, way: FastOpen) -> io::Result<usize> {
-    // SAFETY: a zeroed `sockaddr_storage` is a valid value for the kernel to read.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let length = match address {
-        SocketAddr::V4(four) => {
-            // SAFETY: a `sockaddr_in` fits in a `sockaddr_storage` and is
-            // written here field by field.
-            let sin = unsafe {
-                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>()
-            };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = address.port().to_be();
-            sin.sin_addr = libc::in_addr {
-                s_addr: u32::from_ne_bytes(four.ip().octets()),
-            };
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
-        }
-        SocketAddr::V6(six) => {
-            // SAFETY: a `sockaddr_in6` fits in a `sockaddr_storage` and is
-            // written here field by field.
-            let sin = unsafe {
-                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
-            };
-            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin.sin6_port = address.port().to_be();
-            sin.sin6_addr = libc::in6_addr {
-                s6_addr: six.ip().octets(),
-            };
-            sin.sin6_flowinfo = six.flowinfo();
-            sin.sin6_scope_id = six.scope_id();
-            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
-        }
-    };
+    let (_, mut storage, length) = gate::raw_address(&address);
     let byte = b"x";
     let mut vector = libc::iovec {
         iov_base: byte.as_ptr() as *mut libc::c_void,
@@ -581,6 +603,151 @@ impl Exit {
 pub fn process_id() -> libc::pid_t {
     // SAFETY: getpid takes no arguments and cannot fail.
     unsafe { libc::getpid() }
+}
+
+/// Nanoseconds of the kernel's monotonic clock. It is the same clock in every
+/// process of the machine, it never stands still and never goes back, and
+/// nothing sets it: so two processes of one cell can measure against it.
+pub fn monotonic_ns() -> io::Result<u64> {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+/// Nanoseconds of the kernel's real clock: what a wall clock reads, and what
+/// a record is dated by. An administrator can set it, so it is no use for
+/// measuring how long anything took.
+pub fn realtime_ns() -> io::Result<u64> {
+    clock_ns(libc::CLOCK_REALTIME)
+}
+
+fn clock_ns(clock: libc::clockid_t) -> io::Result<u64> {
+    // SAFETY: a zeroed `timespec` is a valid value for the kernel to overwrite.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: the clock is one every Linux has, and `now` is a valid,
+    // writable struct.
+    if unsafe { libc::clock_gettime(clock, &mut now) } < 0 {
+        return Err(last_error());
+    }
+    Ok(now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64)
+}
+
+/// Fill `buffer` with bytes the kernel draws from its own pool of
+/// randomness: all of them, or an error. Nothing else is mixed in, and
+/// nothing is read from a file that could be swapped for another.
+pub fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let rest = &mut buffer[filled..];
+        // SAFETY: `rest` is valid and writable for as many bytes as are
+        // named, the flags are none, and the kernel writes at most those
+        // bytes or answers -1.
+        let drawn = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if drawn < 0 {
+            let error = last_error();
+            // A signal came between asking and being answered: ask again.
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        filled += drawn as usize;
+    }
+    Ok(())
+}
+
+/// Give the calling process's UTS namespace this name, which is what
+/// `hostname` says in it from now on. Up to 64 bytes.
+pub fn set_hostname(name: &CStr) -> io::Result<()> {
+    // SAFETY: `name` is a valid string, and its length is passed with it.
+    if unsafe { libc::sethostname(name.as_ptr(), name.to_bytes().len()) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Hold the open file for this process alone, waiting for as long as another
+/// holds it. The hold ends when the descriptor is closed.
+pub fn lock_alone(file: &impl AsFd) -> io::Result<()> {
+    // SAFETY: the descriptor is open, as the borrow of it says, and `flock`
+    // takes nothing else.
+    if unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Make `/proc/<pid>/cmdline` say `title` and nothing else of this process,
+/// from now on: so do `ps`, and journald, which notes the command line of
+/// whoever sends it a line. Whatever this process starts by `fork` shows the
+/// same; what it starts by `exec` shows its own.
+///
+/// The kernel keeps two addresses for each process, `arg_start` and `arg_end`,
+/// between which lie the strings it was started with, in its own stack. It
+/// reports them to the process itself in `/proc/self/stat`. They are read here,
+/// and the bytes between them are compared with what the kernel reports as
+/// the command line: only when they are the same, byte for byte, is anything
+/// written. `title` takes the place of the first string, as much of it as
+/// fits, and the rest is filled with zero bytes. Nothing else is touched: the
+/// environment lies after `arg_end`.
+///
+/// This is the one function here that is not one call: it reads two files of
+/// procfs and writes memory of its own.
+pub fn hide_command_line(title: &[u8]) -> io::Result<()> {
+    let shown = std::fs::read("/proc/self/cmdline")
+        .map_err(|error| io::Error::other(format!("/proc/self/cmdline: {error}")))?;
+    let (start, end) = argument_span()?;
+    let Some(len) = end.checked_sub(start) else {
+        return Err(io::Error::other("/proc/self/stat names no command line"));
+    };
+    if len != shown.len() {
+        return Err(io::Error::other(
+            "the command line the kernel reports is not where it says it is",
+        ));
+    }
+    let place = start as *mut u8;
+    let kept = title.len().min(len);
+    // SAFETY: `place..place+len` is the span the kernel reports for this very
+    // process, which it does for nobody else, and `len` is the length of what
+    // it reports as this process's command line. The bytes are read and
+    // compared with that first; only when they are all the same is this the
+    // span of the strings in this process's own stack, which is valid for
+    // reads and writes for exactly `len` bytes. No reference of Rust reaches
+    // it: the arguments are copied out of it before `main` runs. `kept` is at
+    // most `len`, so both writes stay inside.
+    unsafe {
+        if std::slice::from_raw_parts(place, len) != shown {
+            return Err(io::Error::other(
+                "the command line the kernel reports is not where it says it is",
+            ));
+        }
+        std::ptr::copy_nonoverlapping(title.as_ptr(), place, kept);
+        std::ptr::write_bytes(place.add(kept), 0, len - kept);
+    }
+    Ok(())
+}
+
+/// Where the kernel says this process's command line lies: `arg_start` and
+/// `arg_end`, two of the fields after the name in `/proc/self/stat`.
+fn argument_span() -> io::Result<(usize, usize)> {
+    let stat = std::fs::read_to_string("/proc/self/stat")
+        .map_err(|error| io::Error::other(format!("/proc/self/stat: {error}")))?;
+    let after = stat
+        .rsplit_once(')')
+        .map(|(_, after)| after)
+        .ok_or_else(|| io::Error::other("/proc/self/stat has no name in it"))?;
+    // The state is the third field; `arg_start` is the forty-eighth and
+    // `arg_end` the forty-ninth.
+    let field = |place: usize| {
+        after
+            .split_whitespace()
+            .nth(place)
+            .and_then(|field| field.parse::<usize>().ok())
+    };
+    match (field(45), field(46)) {
+        (Some(start), Some(end)) => Ok((start, end)),
+        _ => Err(io::Error::other(
+            "/proc/self/stat does not say where the command line is",
+        )),
+    }
 }
 
 /// The process ID of the calling process's parent.
@@ -826,6 +993,32 @@ pub fn link_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
     Ok(info.st_mode & libc::S_IFMT == libc::S_IFLNK)
 }
 
+/// Whether anything at all is under `dir` by the name `name`. Asked through
+/// the descriptor, so it is the same from inside a cell, where no path of the
+/// host can be named, as from the host.
+pub fn there_at(dir: &impl AsFd, name: &CStr) -> io::Result<bool> {
+    // SAFETY: a zeroed `stat` is a valid value for the kernel to overwrite.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open descriptor, `name` a valid string and `info` a
+    // valid, writable struct.
+    if unsafe {
+        libc::fstatat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            &mut info,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } >= 0
+    {
+        return Ok(true);
+    }
+    let error = last_error();
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 /// End every possibility of a core dump from the calling process. The limit
 /// is not lowered for processes that were started already.
 pub fn no_core_dump() -> io::Result<()> {
@@ -875,6 +1068,97 @@ pub fn close(descriptor: libc::c_int) -> io::Result<()> {
     if unsafe { libc::close(descriptor) } < 0 {
         return Err(last_error());
     }
+    Ok(())
+}
+
+/// Take the descriptor `number` as this process's own, to write through it
+/// and close it. The caller's caller handed it on; it has to be open, and it
+/// is made sure of before anything is owned.
+pub fn own_descriptor(number: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `F_GETFD` reads the flags of a descriptor and writes nothing;
+    // it only says whether the descriptor is open.
+    if unsafe { libc::fcntl(number, libc::F_GETFD) } < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: the descriptor is open, as the call before has just shown; from
+    // here on it has exactly one owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
+}
+
+/// Give the program that `command` starts a copy of the descriptor `from`, as
+/// its descriptor `number`: it stays open across the run of the program, which
+/// is what a caller's descriptor is for. The copy is made in the new process,
+/// after the standard streams are set and before the program is run. `from`
+/// itself is closed when `command` is, and the program never sees its number.
+/// The program takes the copy over as a caller's descriptor: by its number.
+pub fn give_descriptor(
+    command: &mut std::process::Command,
+    from: OwnedFd,
+    number: libc::c_int,
+) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let copied = move || {
+        let same = from.as_raw_fd() == number;
+        // SAFETY: `from` is an open descriptor, and `number` is a number
+        // no stream of the program holds. dup2 copies one onto the other;
+        // where the two are the same it changes nothing, and the
+        // descriptor keeps the mark that closes it at the run of the
+        // program, which fcntl then clears.
+        let done = unsafe {
+            if same {
+                libc::fcntl(number, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(from.as_raw_fd(), number)
+            }
+        };
+        if done < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs in the new process between the fork and the
+    // run of the program, where the other threads of this process are not
+    // and no lock may be taken. It makes one call, dup2 or fcntl, either of
+    // which is safe to make there, and touches nothing else: not even an
+    // error is made that would need memory.
+    unsafe { command.pre_exec(copied) };
+    Ok(())
+}
+
+/// Make the program that `command` starts end when the thread that starts it
+/// does, however that thread went: the kernel ends the program with `SIGKILL`
+/// the moment the thread is gone. A launcher started this way takes its cell
+/// with it, as a cell ends with its launcher, and nothing is left to run
+/// alone. The kernel clears the setting for the children of the program, so
+/// it binds the program alone.
+///
+/// The setting is made in the new process before the program is run, and is
+/// looked at once more against a thread that went in the moment between.
+pub fn ends_with_this_thread(command: &mut std::process::Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid reads one number of this process and changes nothing.
+    let starter = unsafe { libc::getpid() };
+    let tied = move || {
+        // SAFETY: PR_SET_PDEATHSIG takes a signal number, and nothing
+        // else is read or written.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The thread may have gone between the fork and the call: the
+        // setting was then never armed, and the program would start with
+        // no one to answer to. It starts no further.
+        // SAFETY: getppid reads one number.
+        if unsafe { libc::getppid() } != starter {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs in the new process between the fork and the
+    // run of the program, where the other threads of this process are not
+    // and no lock may be taken. It makes two calls, prctl and getppid,
+    // either of which is safe to make there, and touches nothing else: not
+    // even an error is made that would need memory.
+    unsafe { command.pre_exec(tied) };
     Ok(())
 }
 
@@ -1047,6 +1331,52 @@ pub fn set_max_processes(limit: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// A limit the kernel keeps on a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    /// How many processes this user may run at once.
+    Processes,
+    /// How many descriptors this process may have open at once.
+    OpenFiles,
+}
+
+/// The limit the kernel keeps on this process for `resource`: the soft one,
+/// which is enforced, and the hard one, which the process may not raise.
+/// `u64::MAX` means no limit.
+pub fn resource_limit(resource: Resource) -> io::Result<(u64, u64)> {
+    let kind = match resource {
+        Resource::Processes => libc::RLIMIT_NPROC,
+        Resource::OpenFiles => libc::RLIMIT_NOFILE,
+    };
+    // SAFETY: a zeroed `rlimit` is a valid value for the kernel to overwrite.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `kind` is a valid resource and `limit` a valid, writable struct.
+    if unsafe { libc::getrlimit(kind, &mut limit) } < 0 {
+        return Err(last_error());
+    }
+    Ok((unlimited(limit.rlim_cur), unlimited(limit.rlim_max)))
+}
+
+/// A limit as a plain number, with "no limit" spelled the same on every machine.
+#[cfg(target_pointer_width = "64")]
+fn unlimited(value: libc::rlim_t) -> u64 {
+    if value == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        value
+    }
+}
+
+/// The same where the kernel's integer for a limit is narrower than 64 bits.
+#[cfg(not(target_pointer_width = "64"))]
+fn unlimited(value: libc::rlim_t) -> u64 {
+    if value == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        u64::from(value)
+    }
+}
+
 /// Make the system call of this number, with no arguments. For a number the
 /// kernel gives to no call, to show what answers it.
 pub fn call(number: u32) -> io::Result<libc::c_long> {
@@ -1104,6 +1434,7 @@ mod tests {
             assert_eq!(Call::OpenTree.number(), libc::SYS_open_tree);
             assert_eq!(Call::Clone3.number(), libc::SYS_clone3);
             assert_eq!(Call::Clone.number(), libc::SYS_clone);
+            assert_eq!(Call::Ioctl.number(), libc::SYS_ioctl);
             assert_eq!(Call::IoUringSetup.number(), libc::SYS_io_uring_setup);
             assert_eq!(
                 Call::LandlockCreateRuleset.number(),
@@ -1157,5 +1488,38 @@ mod tests {
         // And the running kernel reports something sensible.
         let (major, minor) = kernel_version().expect("uname works");
         assert!(major >= 3 && minor < 1000);
+    }
+
+    /// A process can make its command line say one thing and nothing else.
+    /// It is the process's for good, so a process of its own does it.
+    #[test]
+    fn the_command_line_is_hidden() {
+        use super::hide_command_line;
+        const ASKED: &str = "RSANDBOX_TEST_HIDE_CHILD";
+        if std::env::var_os(ASKED).is_some() {
+            let before = std::fs::read("/proc/self/cmdline").unwrap();
+            assert!(before.len() > 12);
+            hide_command_line(b"rsandbox run").unwrap();
+            let after = std::fs::read("/proc/self/cmdline").unwrap();
+            assert_eq!(&after[..12], b"rsandbox run");
+            assert_eq!(after.len(), before.len());
+            assert!(after[12..].iter().all(|byte| *byte == 0));
+            // The environment lies after the command line, and is as it was.
+            assert_eq!(std::env::var(ASKED).unwrap(), "1");
+            // A title with more in it than there is room for is cut to fit.
+            let long = vec![b'x'; before.len() + 100];
+            hide_command_line(&long).unwrap();
+            let cut = std::fs::read("/proc/self/cmdline").unwrap();
+            // The kernel may add one end of a string where the title has none.
+            assert!(cut.starts_with(&long[..before.len()]));
+            assert!(cut[before.len()..].iter().all(|byte| *byte == 0));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_command_line_is_hidden", "--nocapture"])
+            .env(ASKED, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }

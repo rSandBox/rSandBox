@@ -34,6 +34,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The release build has other code paths: nothing that takes a lock off.
       - run: cargo clippy --locked --release --all-targets -- -D warnings
+      # The oldest Rust the project says it builds with builds it, every
+      # target of the workspace and of the fuzz crate.
+      - run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+      - run: cargo +1.85.0 check --locked --all-targets
+      - run: cargo +1.85.0 check --locked --manifest-path fuzz/Cargo.toml --all-targets
+      # The count of `unsafe` blocks is held: one more is a decision about
+      # where the boundary is, made with the number in docs/rust.md.
+      - run: python3 -I tools/unsafe-count.py
 
   cells:
     name: Cells on this kernel
@@ -42,17 +50,75 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       # Ubuntu 24.04 lets unprivileged processes create user namespaces only
-      # for programs with an AppArmor profile. rSandBox ships without one, so
-      # that the system's own policy decides; here the restriction is lifted.
+      # for programs with an AppArmor profile. The job apparmor tests the one
+      # rSandBox prints, with the restriction on; here it is lifted, so that a
+      # build with debug assertions, which prints none, runs its cells too.
       # A runner whose kernel has no such setting needs nothing: the tests
       # fail on their own where they cannot run a cell.
       - name: Let unprivileged processes create user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
         shell: bash
+      # Memory and processor limits need a cgroup delegated to this user,
+      # which its systemd user manager gives. A runner's user has a manager
+      # only while it lingers; the tests of limits fail here without one.
+      - name: Start this user's systemd, for memory and processor limits
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for _ in $(seq 100); do
+            test -S "/run/user/$(id -u)/systemd/private" && break
+            sleep 0.1
+          done
+          test -S "/run/user/$(id -u)/systemd/private"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "RSANDBOX_REQUIRE_LIMITS=1" >> "$GITHUB_ENV"
+        shell: bash
       - run: cargo test --locked
       - run: cargo test --locked --release
       # The tests must pass when run one after another as well as at once.
       - run: cargo test --locked -- --test-threads=1
+      # The fuzz crate builds the program's readers a second time, by path.
+      # A module of the program that it does not have fails here.
+      - run: cargo test --locked --manifest-path fuzz/Cargo.toml
+
+  # Ubuntu 24.04 lets a program without privileges create user namespaces
+  # only where an AppArmor profile allows it. Here the restriction stays on,
+  # and the profile rSandBox prints for itself is the only thing that lets
+  # its cells be built: without it a cell is refused, and the refusal names
+  # it; with it the cells' suites pass.
+  apparmor:
+    name: Cells under AppArmor's restriction, with the profile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain
+      # Ubuntu ships it on; a runner image that turned it off is turned back.
+      - name: The restriction is on
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+      # A build with debug assertions can take a cell's locks off for its
+      # tests, and prints no profile.
+      - run: cargo build --locked --release
+      - name: Without the profile, a cell is refused, and told what to do
+        run: |
+          set +e
+          target/release/rsandbox run --ro /usr --ro /etc -- /usr/bin/true 2> refused.txt
+          code=$?
+          set -e
+          cat refused.txt
+          test "$code" -eq 125
+          grep -q "rsandbox apparmor" refused.txt
+        shell: bash
+      - name: Load the profile rSandBox prints for itself
+        run: |
+          target/release/rsandbox apparmor | sudo tee /etc/apparmor.d/rsandbox
+          sudo apparmor_parser -r /etc/apparmor.d/rsandbox
+      - name: A cell is built, the restriction still on
+        run: |
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          target/release/rsandbox run --ro /usr --ro /etc -- /usr/bin/true
+          target/release/rsandbox doctor
+      - run: cargo test --locked --release --test cell --test gate --test exposure --test mcp --test hook
 
   doctor:
     name: What the runner allows

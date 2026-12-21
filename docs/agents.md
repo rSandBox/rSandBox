@@ -4,11 +4,15 @@ How rSandBox confines agents, and what is to be built on top of that for
 governance and logging. rSandBox is for Linux; nothing here is for any other
 system, and none of it has a graphical interface.
 
-Status, 17 December 2026. **Built and tested:** sections 2 and 3, the
-enforcement, the network by port included. **Designed, not built:** sections 4
-to 8. Each fact about Linux,
-NIST, OWASP or the law was taken from the primary source named in section 10 on
-that date; what is inference is marked as such.
+Status, 18 December 2026. **Built and tested:** sections 2 and 3, the
+enforcement, the network by port included; the reading of the posture of
+section 4; the record of section 5, its chain and its copy to journald; the
+profiles and rules of section 6; and the server and the hooks of section 9.
+**Designed, not built:** undo, the signature of a record, and sections 7
+and 8. Each fact about Linux, NIST, OWASP or the law was taken from the
+primary source named in section 11 on that date, and each fact about a
+harness from the page [integrations.md](integrations.md) names, with the
+day it was read; what is inference is marked as such.
 
 ## 1. The idea: the grant is the unit of authority
 
@@ -38,10 +42,12 @@ Each line is enforced by the kernel and covered by a test
 |---|---|
 | Unexpected code execution: a tool call runs something it should not | It runs inside the cell or not at all. Whatever it runs finds nothing beyond the grants, cannot mount, cannot make a namespace, cannot load kernel code. |
 | A cell gaining privileges | `no_new_privs` is set before anything runs: an exec can never raise privileges. The cell's processes are the launcher's user, mapped to itself and nobody else. |
-| A cell reaching other agents, services or the host | No network unless it is granted: none but its own loopback. With `--net PORTS`, those TCP ports and no others, by no call; with `--listen PORTS`, only those ports listened on; no datagram without `--udp`; no netlink, no other socket; the user's abstract Unix sockets out of reach. None of the host's processes visible or signalable. Sockets inside a read-only grant closed. |
+| A cell reaching other agents, services or the host | No network unless it is granted: none but its own loopback. With `--net PORTS`, those TCP ports and no others, by no call; with `--listen PORTS`, those TCP ports bound and listened on, and `listen` refused wherever the network is shared without that grant (a socket never bound can still listen on a port the kernel picks: a limit, in the README); no datagram without `--udp`; no netlink, no other socket; the user's abstract Unix sockets out of reach. None of the host's processes visible or signalable. Sockets inside a read-only grant closed. |
 | A cell rummaging through the launcher | It inherits the standard streams and nothing else: no descriptors, no environment, no signal mask, no dumpable mark. The cell's own first process is hidden from it. |
-| A cell outliving its welcome | It ends with its command and with its launcher. A stop request reaches the command first; ten seconds, or a second request, end it. Nothing is left behind, zombies included. |
+| A cell outliving its welcome | It ends with its command and with its launcher. A stop request reaches the command first; ten seconds, or a second request, end it. Nothing is left behind, zombies included. With `--time SECONDS`, it ends when the limit runs out. |
+| A caller not told what a call did | `--result`: one line of JSON on how the cell ended and what it held. `--record`: the same kept, chained line to line, without what was given to the cell. |
 | A caller not knowing what the host allows | `rsandbox doctor --json` reports what this kernel allows a confined process to do, and what it does not. |
+| A harness's own shell tool running a command with nothing around it | `rsandbox mcp` serves the cell to any harness with a client of the Model Context Protocol: where that shell tool is denied, the server's command line is the policy (section 9). The hooks wrap a shell call in a cell, and are no boundary. |
 
 This is the part OWASP leaves to "complementary controls": veritrail covers
 eight of the ten OWASP Top 10 for Agentic Applications (2026) and states that
@@ -50,12 +56,15 @@ layer. The cell is that layer for ASI05 on one machine.
 
 **What a network grant is: a list of ports.** A cell with `--net 443` reaches
 port 443 and no other, whatever the command does: the grants are still its
-whole reach, held by the kernel. What a grant does not say yet: an address, a
-domain, or what was sent. A grant is a port on every address the host can
-route to, its loopback included, and the cell can read the tables of the
-network it shares ([architecture](architecture.md), section 6). A rule by
-address and by name, and a record of every connection, need a connection the
-host makes for the cell: the next part of the roadmap.
+whole reach, held by the kernel. A grant by port does not say an address, a
+domain, or what was sent: it is a port on every address the host can route
+to, its loopback included, and the cell can read the tables of the network
+it shares ([architecture](architecture.md), section 6). `--reach` says an
+address and a domain. The cell keeps a network of its own and asks a gate
+in the launcher for each connection; a name is looked up only where a rule
+names it; what it resolves to is reached only where that is on the public
+internet or granted too; and every connection is a line in the record:
+where, how much, how it ended, and never what went across.
 
 ## 3. Grants as authority
 
@@ -66,7 +75,7 @@ host makes for the cell: the next part of the roadmap.
 | a device granted by itself | may use that device | a tool of its own | one `location` |
 | a socket granted by itself | may reach that listener | a tool of its own | one `location` |
 | `--net PORTS` | may connect to those TCP ports, and to no others | `actions={"connect"}`, once per port | the port as `location` |
-| `--listen PORTS` | may listen on those TCP ports | `actions={"listen"}`, once per port | |
+| `--listen PORTS` | may bind and listen on those TCP ports | `actions={"listen"}`, once per port | |
 | `--udp` | may send and receive datagrams on any port | an unconstrained `connect` over UDP | none: the kernel has no rule for UDP ports yet |
 | `--pids N`, `--nodev`, `--env` | bounds and the rest of the scope | `constraints` | attributes |
 
@@ -74,11 +83,15 @@ Three properties follow from enforcement rather than from a check:
 
 * **Authority cannot grow.** A cell has its grants and nothing else. An agent
   that starts a sub-agent gives it a cell whose grants are a subset; the kernel
-  is what stops the subset from becoming a superset.
+  is what stops the subset from becoming a superset. Through the server it
+  cannot grow by protocol either: a tool call names a command and can make a
+  limit smaller, and nothing else (section 9).
 * **Authority ends.** When the launcher ends, the authority ends: there is no
   token to leak that outlives the cell.
 * **Authority is visible.** The grant list on the command line is the complete
-  authority, readable by whoever reads the process table.
+  authority. `rsandbox plan` says what it means before anything runs, and the
+  record keeps it as it was enforced. The command line itself is hidden from
+  the process table once the launcher has read it (section 5).
 
 What a grant does not say: who asked for it, on whose behalf, and for what
 purpose. That is the delegation chain of veritrail, and it is not built here
@@ -102,14 +115,24 @@ grants, and it can be computed:
 | and writable grants | exactly those trees | reversible, by a copy taken before and put back after |
 | and a socket or a device granted by itself | and whatever those did | residue: compensable at most, and the policy should know |
 | and the network: `--net`, `--listen`, `--udp` | whatever was sent to the ports granted and received from them, and whatever a port listened on was asked | residue that leaves the machine: compensable at most, and a person should own the grant |
-| streams to a terminal or a pipe | whatever went out of them | residue, as with any program |
+| the standard streams | whatever went out of them | not a grant, and not read by `plan`: they are passed as they are |
 
-**Designed, not built:** `rsandbox plan` prints this table for a grant list, as
-JSON, before anything runs; and `rsandbox run` can take a copy of each writable
-grant before the command starts (a reflink where the filesystem allows it) and
-offer `rsandbox undo CELL` to put it back. revoco's finding that "a backup
-nobody has restored is a hypothesis" applies: an undo would be drilled against
-a disposable copy before it is reported as held.
+**Built:** `rsandbox plan` reads this for a grant list and prints it as JSON
+before anything runs, with the postures named `nothing-to-undo`,
+`file-reversible` and `has-residue`, the places the cell could change, and
+what it could reach that looks like a credential
+([architecture](architecture.md), section 16). It is a look at the grants, and
+it is as exact as the cell, because each grant is what the kernel enforces; a
+socket the cell could reach in a directory it may write to is looked for three
+levels deep, and the answer says when the look stopped early. retie's
+assumption, "a sandboxed, network-cut shell is reversible", is in a cell a
+fact about its grants, and `plan` computes it.
+
+**Designed, not built:** undo. `rsandbox run` would take a copy of each
+writable grant before the command starts (a reflink where the filesystem
+allows it) and offer `rsandbox undo CELL` to put it back. revoco's finding
+that "a backup nobody has restored is a hypothesis" applies: an undo would be
+drilled against a disposable copy before it is reported as held.
 
 What rSandBox cannot make reversible by itself: a payment, a message, a deploy.
 Those are revoco's inverse specifications, on their surfaces.
@@ -120,16 +143,21 @@ Every cell should leave one record, written by the launcher, outside the cell.
 
 **What goes in it.** The cell's id; the launcher's user and process; when the
 cell started and ended, on the wall clock and the monotonic clock; the program
-and its arguments; the full grant list, as enforced; the bounds (`--pids`,
-devices or none); what the kernel allowed at the time (Landlock ABI version,
-which locks were closed); how the cell ended: the exit code or the signal, the
-stop requests and whether the grace period ran out.
+as it was named; the full grant list, as enforced; the bounds (`--pids`, the
+time limit, devices or none); what the kernel allowed at the time (Landlock
+ABI version, which locks were closed); how the cell ended: the exit code or
+the signal, and the sentence where the cell could not be built or its profile
+refused it; and, where a profile carried rules, whether a person approved and
+what the cell could have changed.
 
 **What never goes in it by default: content.** Not the command's output, which
 is passed straight through and never held; not the values of environment
 variables; not the text of arguments, which carry tokens and prompts. For each,
 a keyed digest, so that a later search can match a known value without the
-record holding it. The industry settles there (OpenAI Codex and Claude Code
+record holding it: built as an HMAC-SHA-256 under a key of this user's own,
+the same for the same value and giving nothing back without the key, and
+`rsandbox digest` computes the digest of a value that is known, to look for.
+The industry settles there (OpenAI Codex and Claude Code
 ship with content logging off; the W3C Trace Context forbids personal data in
 its headers), and the law asks for it: GDPR Article 5(1)(c) limits data to
 what is necessary, and Article 5(1)(e) limits how long it is kept. Paths in the
@@ -137,14 +165,20 @@ grant list are kept as given: they are the policy, and without them the record
 says nothing.
 
 **How it is kept honest.** One JSON object per line. Each line carries the
-SHA-256 of the line before it (FIPS 180-4), and optionally an Ed25519 signature
-of its hash by the launcher's key (FIPS 186-5), as veritrail signs its
-delegations. Said plainly, as the author's own README says of its ledger: a
-chain detects edits, reorders and interior deletions, and **not the truncation
-of the newest lines**. Detecting that needs the latest hash kept somewhere
-else: a witness. Certificate Transparency (RFC 9162) and the `tlog-witness`
-specification are the model; AWS CloudTrail's signed digest files are the
-working example.
+SHA-256 of the line before it (FIPS 180-4). Said plainly, as the author's own
+README says of its ledger: a chain detects edits, reorders and interior
+deletions, and **not the truncation of the newest lines**. Detecting that
+needs the latest hash kept somewhere else: a witness. Certificate Transparency
+(RFC 9162) and the `tlog-witness` specification are the model; AWS CloudTrail's
+signed digest files are the working example.
+
+Built: `rsandbox verify FILE` reads a chain back and names the first line that
+is wrong, by its number; `--expect-last HASH` is the witness, and says whether
+the record still ends where the witness says it does. Not built: an Ed25519
+signature of each line by the launcher's key (FIPS 186-5), as veritrail signs
+its delegations. Until it is, whoever can write the record can change it, and
+the chain shows that without preventing it. And a launcher that is killed
+writes no line: the record then says nothing of that cell.
 
 **Why it is the launcher's own file, and not something the system keeps.**
 Each of the obvious anchors was checked, and none holds for an unprivileged
@@ -159,45 +193,86 @@ launcher:
 * **No file can be made append-only without privileges.** The `append-only`
   attribute needs `CAP_LINUX_IMMUTABLE`; file seals exist only for memory-backed
   files.
-* **journald is a transport, not a store.** Its trusted fields (`_PID`,
-  `_UID`, `_COMMAND_LINE`) are collected from the sender's credentials and
-  cannot be forged, which makes one datagram per cell a good *copy*; but its
-  storage may be volatile, it drops above ten thousand messages per thirty
-  seconds per service, and its seals are interval hashes, not a chain per line.
+* **journald is a transport, not a store.** Its fields that say who sent a
+  line (`_PID`, `_UID`, `_GID`) come from the datagram's credentials, which a
+  sender cannot choose, which makes one datagram per cell a good *copy*. Its
+  `_CMDLINE` and `_EXE` are read from `/proc`, and the first can be set by
+  the sender: a process may write over its own command line, which the
+  launcher does before it sends anything, as journald would otherwise keep
+  every argument of every cell as plain text (measured on systemd 260). It
+  keeps no datagram longer than 4,096 bytes and says nothing when it drops
+  one; it drops above ten thousand messages per thirty seconds per service;
+  its storage may be volatile; and its seals are interval hashes, not a chain
+  per line.
 
 So the barrier is the one the cell already has: the record is a file of the
 launcher's, outside every cell, and a cell cannot reach what it was not
-granted. **Designed, not built:** `--record FILE`, appending one line;
-`--send-journal`, sending the same line to journald; `rsandbox verify FILE`,
-checking a chain; and a field naming scheme that follows the OCSF `ai_operation`
-profile and the OpenTelemetry GenAI conventions where they have names (both
+granted. **Built:** `--record FILE`, appending one line; `--record-key FILE`;
+`--send-journal`, sending the same line to journald as one datagram, shortened
+where the whole of it would pass what journald keeps; `rsandbox verify FILE`;
+and `rsandbox digest`. **Designed, not built:** a field naming that follows
+the OCSF `ai_operation` profile and the OpenTelemetry GenAI conventions where
+they have names (both
 are young: OCSF has no agent category, and the GenAI conventions' first
 standalone release is version 0.1.0), without claiming conformance to either.
+The names in the record today are rSandBox's own.
 
 ## 6. Policy
 
-Grants on a command line are complete but long. **Designed, not built:** a
-profile file that names them once, and rules that read the posture of section 4:
+Grants on a command line are complete but long. **Built:** a profile that
+names them once — `--profile shell`, `build` or `workspace`; `browser`,
+`desktop` or `device` for the host's tools ([tools.md](tools.md)); `poc` or
+`package` for security research ([threat-model.md](threat-model.md)) — or a JSON
+file of the same shape; and rules that read the posture of section 4. This is
+the built-in `build`, as its file holds it, its description cut:
 
-```yaml
-profile: build
-ro: [/usr, /etc, /bin]
-tmpfs: [/tmp]
-pids: 256
-env:
-  PATH: /usr/bin:/bin
-rules:
-  - effect: allow
-    posture: [nothing-to-undo, file-reversible]
-  - effect: require_approval
-    posture: [has-residue]
-    reason: "A socket, a device or the network leaves this machine: a person owns this."
+```json
+{
+  "description": "What compiles and tests: …",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "pids": 1024,
+  "time": 3600,
+  "rules": [
+    { "effect": "require_approval", "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: …" },
+    { "effect": "allow", "posture": ["nothing-to-undo", "file-reversible"] },
+    { "effect": "require_approval", "posture": ["has-residue"],
+      "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that." }
+  ]
+}
 ```
 
 `rsandbox run --profile build --rw "$PWD" -- make`. A rule that would need a
-person, with no way to ask one, refuses: exit code 3 and one sentence. An
-agent-first tool has no dialog to pop up; the harness that called it is where
-the question goes.
+person, with no way to ask one, refuses: exit code 3 and one sentence, and
+nothing runs. An agent-first tool has no dialog to pop up; the harness that
+called it is where the question goes, and `--approve` is its word that a
+person answered. A rule with the effect `deny` refuses whatever anyone says.
+No built-in profile grants a home directory, a socket or a device, and only
+`package` reaches the network, through its gate to the registries: a caller
+that needs more names it, and the rule then asks for a person.
+
+**Built in 0.2.0: the exposure guard.** Prompt injection leaks a secret when
+one context holds private data, untrusted input and a way out. An agent
+reads untrusted input all the time, so rSandBox breaks the other two legs
+apart. A cell is *exposed* when it could reach something confidential (a
+place marked with `--confidential` or a profile's `confidential` list, or a
+store of credentials that `rsandbox plan` names) while it holds a way out
+(the network, or any socket it could reach). Under every profile, and with
+no profile at all, an exposed cell needs a person: exit `3` unless
+`--approve`. A profile changes that only with a rule that names `exposure`:
+`{"effect": "deny", "exposure": true, ...}` forbids it outright, and
+`{"effect": "allow", "exposure": true}` lets it run. The refusal names what
+is confidential and the way out, and says the safe design: give the reading
+and the reaching out to two cells. `rsandbox plan` reports `exposure`, and
+the result line and the record say `exposed`. It is read from the grants
+before the cell is built; following data from one cell to the next through
+the record is designed ([direction.md](direction.md), pillar 2), not built.
 
 ## 7. Identity and delegation
 
@@ -209,8 +284,8 @@ human, and a revoked grant fails every action under it.
 --delegation FILE` would verify, with the human's public key, that a signed
 delegation names this agent, this purpose, these grants or wider ones, and a
 time that has not run out, before it builds the cell. The launcher would not
-hold any private key. A cell id from `getrandom` (256 bits) would be set as the
-cell's hostname and given as `RSANDBOX_CELL` in its environment, so that a
+hold any private key. The cell id is built: 256 bits from `getrandom`, set as
+the cell's hostname and given as `RSANDBOX_CELL` in its environment, so that a
 program's own log lines can be joined to the cell record without the record
 holding their content.
 
@@ -248,18 +323,62 @@ They run concurrently because cells are independent: no shared memory, one
 channel each. They cooperate because each one's output is another's grant list
 and record.
 
-## 9. What is built first
+## 9. Every agent harness
 
-[roadmap.md](roadmap.md) has the order. In one paragraph: the cell record and
-the posture computation, because they make a cell legible to the tools that
-already exist; then the network by address and by name, on top of the network
-by port that is built, because a port is a coarse grant and no connection is
-recorded yet; then the profile and the delegation check; then the agents,
-which are clients of all the former.
+rSandBox is model-agnostic: the model never matters, only where the tool
+call executes does, and it can confine only a call that executes on a Linux
+machine the caller controls. What a vendor runs on its own machines is
+beyond anyone's reach but the vendor's. **Built:** two ways into a harness.
+[integrations.md](integrations.md) has the configuration of each as its
+vendor documents it, with the page and the day it was read, or says "not
+verified".
 
-## 10. Sources
+| Way | What it is | What it holds |
+|---|---|---|
+| `rsandbox mcp` | A server on the harness's standard streams, by the Model Context Protocol, with the tools `run`, `plan` and `doctor` | The cell, where the harness's own shell tool is denied: the server's command line is then the policy, and nothing a model writes can widen it |
+| `rsandbox hook claude-code`, `rsandbox hook codex` | The request a harness makes before a shell call, answered with the same call in a cell | Convenience, and no boundary: both vendors say so of their hooks |
+| `rsandbox run` | The command line | The cell, wherever the tool is the caller's own code |
 
-All opened on 2026-12-16.
+Three properties follow from how the server is made
+([architecture](architecture.md), section 17):
+
+* **Authority cannot grow, by protocol.** The server's cell is read once,
+  before the first message, from its own command line, which the harness's
+  configuration holds. A tool call names a command, a directory of the cell
+  and a limit no longer than the server's own; anything else is refused
+  before any cell exists.
+* **The question goes to the harness, or the call is refused.** A profile's
+  rule that needs a person is put where the harness can ask one — Claude
+  Code, shown the command as it would run — and refuses the call where it
+  cannot, as the launcher does. No path lets a cell that needs a person run
+  without one.
+* **Nothing outlives the caller.** Every cell is a child of the server and
+  is tied to it: a harness that ends takes its cells with it. The record is
+  the server's own where its command line names one (`--record`), and holds
+  a line for every cell it ran, without what was given to it.
+
+No library speaks the protocol, and none is bound into a process: a cell is
+built between `fork` and `exec`, which is sound only in a process with one
+thread, so the server starts every cell as a child process. No agent
+harness was run against it here; what each does with an answer is as its
+pages say.
+
+## 10. What is built first
+
+[roadmap.md](roadmap.md) has the order. In one paragraph: the record, the
+posture and the profiles are built, because they make a cell legible to the
+tools that already exist; so is a way for every harness to call a cell, the
+server and the two hooks; then the host's tools, tested in cells; then
+the network by address and by name, on top of the network by port, because
+a port is a coarse grant and no connection was recorded: all five are in the
+source; then undo and the delegation check; then the agents, which are
+clients of all the former.
+
+## 11. Sources
+
+All opened on 2026-12-16; `journald.conf(5)` and the kernel's source at the
+tag `v6.18` on 2026-12-17. The page of each agent harness, and the day it
+was read, are named in [integrations.md](integrations.md).
 
 * The author's tools: [agent-governance](https://github.com/rsh1k/agent-governance),
   [revoco](https://github.com/rsh1k/revoco), [veritrail](https://github.com/rsh1k/veritrail),
@@ -289,6 +408,8 @@ All opened on 2026-12-16.
   [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html);
   [the journald native protocol](https://systemd.io/JOURNAL_NATIVE_PROTOCOL/) and
   [journal file format](https://systemd.io/JOURNAL_FILE_FORMAT/);
+  [journald.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html),
+  for the rate limit and its defaults;
   [memfd_create(2)](https://man7.org/linux/man-pages/man2/memfd_create.2.html);
   [the Landlock header](https://github.com/torvalds/linux/blob/master/include/uapi/linux/landlock.h).
 * Witnessing: [tlog-tiles](https://c2sp.org/tlog-tiles), [tlog-witness](https://c2sp.org/tlog-witness);

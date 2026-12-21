@@ -90,11 +90,22 @@ What these ask for, and what rSandBox has or plans:
 3. A disposable context: the cell.
 4. Network control per context: by port (`--net`, `--listen`, `--udp`); by
    address and by name is designed (roadmap, phase 2).
-5. Limits on time and memory: not yet (roadmap, phase 5).
-6. A kernel-level record correlated with agent logs: designed (roadmap, phase 1).
-7. Snapshot and rollback: designed, read from the grants (roadmap, phase 1).
+5. Limits on time and memory: on wall-clock time, `--time`, built; on memory
+   and processor time, not yet (roadmap, phase 5).
+6. A kernel-level record correlated with agent logs: the record is built
+   (roadmap, phase 1), with keyed digests in place of content, and a program's
+   own log lines are joined to it by the cell's id, `RSANDBOX_CELL`.
+7. Snapshot and rollback: what a cell could change is read from its grants
+   (`rsandbox plan`, built); undo from a copy is designed (roadmap, phase 1).
 8. Identity below the agent's own process: the cell is the leaf of the delegation; the check is designed (roadmap, phase 3).
-9. A small memory-safe trusted base: one crate of raw calls, about 2,560 lines, every `unsafe` justified in place.
+9. A small memory-safe trusted base: one crate of raw calls, about 2,900
+   hand-written lines, every `unsafe` justified in place.
+10. One way in for every harness, whatever the model: a server of the Model
+    Context Protocol on the standard streams, and a hook where a harness has
+    one (`rsandbox mcp`, `rsandbox hook`; built,
+    [integrations](integrations.md)). The page of each vendor was opened and
+    read on 2026-12-17 and 2026-12-18, and what it says of its own hooks is
+    that they are no enforcement boundary; none of the harnesses was run.
 
 ## 5. Other systems
 

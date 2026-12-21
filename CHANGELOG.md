@@ -6,6 +6,189 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## 0.2.0
+
+21 December 2026. The release that turns rSandBox from a cell launcher into
+a way to govern AI agents and a research sandbox for security work: it says
+what a tool call could do before it runs, stops the calls that could leak
+secrets, keeps a tamper-evident record of every cell that says how the cell
+was held, runs proofs of concept and packages under profiles made for them,
+and plugs into agent harnesses. **0.1.0 and 0.1.1 are superseded;
+both 0.1.1 crates are yanked on crates.io.** Upgrade with:
+
+```console
+$ cargo install --locked rsandbox
+```
+
+### Upgrading from 0.1.x
+
+Everything a 0.1.x command line did, it still does, with one deliberate
+exception, and one change to the record:
+
+* **A cell that could reach confidential data and also has a way out is now
+  refused** before anything runs, with exit code `3`. Confidential data is a
+  place marked with `--confidential`, or a store of credentials the grants
+  reach (`~/.ssh`, `~/.aws`, `~/.kube`, `.env` files, a session bus, a
+  container daemon's socket and the rest that `rsandbox plan` names). A way
+  out is the network (`--net`, `--listen`, `--udp`, `--reach`) or any socket
+  the cell could reach. Such a cell runs only with `--approve` (a person
+  approved it), or under a profile with a rule for `"exposure"`. This is the
+  "lethal trifecta" of agent security, closed by default. Before upgrading,
+  run your command lines through `rsandbox plan`: any that say
+  `"exposed": true` need one of the two.
+* **Records are shape 2.** 0.2.0 verifies the records 0.1.x wrote. The
+  lines it writes say `"schema": 2`, which `rsandbox verify` of 0.1.x
+  refuses rather than misreads: verify them with 0.2.0.
+
+### New
+
+* **The exposure guard.** `--confidential PATH` marks a host path as
+  confidential (it grants nothing). `rsandbox plan` reports `exposure`: what
+  confidential data the cell could reach, its ways out, and whether it holds
+  both. Profiles take `"confidential": [...]` and rules take
+  `"exposure": true|false`. The result line and the record say `exposed`.
+  The six general profiles ask a person before an exposed cell runs; `poc`
+  and `package` refuse it.
+* **`rsandbox plan`.** Without building anything, says what a cell could
+  change (`nothing-to-undo`, `file-reversible` or `has-residue`), the
+  credentials it could reach, its exposure, and what its profile's rules
+  decide.
+* **Profiles and rules.** `--profile shell|build|workspace|browser|desktop|device|poc|package`
+  or `--profile FILE`: a reviewed set of grants plus rules on a cell's
+  posture and exposure. A rule allows, needs a person (exit `3` unless
+  `--approve`), or denies (exit `3` whatever anyone says).
+* **The record.** `--record FILE` appends one JSON line per cell, each
+  carrying the SHA-256 of the line before it. Arguments and environment
+  values are stored only as keyed digests (HMAC-SHA-256) under a key of this
+  user's own. `rsandbox verify FILE` names any line that was edited, moved or
+  removed; `rsandbox digest` finds a known value; `--send-journal` copies
+  each line to journald. The launcher hides its own command line from the
+  process table.
+* **A server for agent harnesses.** `rsandbox mcp` speaks the Model Context
+  Protocol on stdin/stdout, with three tools: `run`, `plan`, `doctor`. A tool
+  call can narrow the server's cell, never widen it.
+* **Hooks** for Claude Code and Codex CLI (`rsandbox hook claude-code`,
+  `rsandbox hook codex`), which put the harness's shell calls in cells. A
+  convenience, not a boundary: the server is the boundary.
+* **The network by name.** `--reach RULE` lets a cell reach named domains or
+  address ranges, through a proxy (gate) in the launcher that speaks HTTP,
+  `CONNECT` and SOCKS5. The cell has no route of its own. With `--record`,
+  each connection is a line: destination, address reached, outcome, bytes.
+  A tunnel opened by name that starts TLS must name that server in its
+  hello (SNI), or it is closed before a byte goes on and its line says the
+  name it gave: a cell cannot open a tunnel to a granted name and then ask
+  the same address for another service. Needs Linux 6.12.
+* **Limits and reports.** `--time SECONDS` (exit `124` at the end);
+  `--memory SIZE` and `--cpus N`, kept by cgroup v2 in a cgroup of the
+  cell's own, below a scope this user's systemd delegates (a cell over its
+  memory is ended whole and says `memory-limit`; the line gives
+  `memory_peak` and `cpu_time_us`); `--result FD|FILE` for one JSON line
+  about how the cell ended; every cell has a 256-bit id (`RSANDBOX_CELL`);
+  `rsandbox doctor` says how many cells this machine holds, which kernel
+  limit binds first, and whether memory and processor limits can be kept.
+* **Profiles for security research.** `poc` runs a proof of concept or an
+  exploit against a lab target: no network unless granted, a person
+  approves any residue, and bounded time, processes, memory and processors.
+  `package` installs and runs a package: through the gate it reaches only
+  the registries of npm, PyPI, crates.io, Go and RubyGems, and every other
+  place its scripts ask for is refused and recorded. Both refuse an exposed
+  cell outright. A profile can now hold gate rules (`reach`).
+* **`rsandbox apparmor`** prints the AppArmor profile that lets rSandBox
+  build cells on Ubuntu 24.04 and later, where only programs with a profile
+  may create user namespaces. It allows `userns` and confines nothing else,
+  attached to the binary's real path. `doctor` and a refused cell name it.
+  CI runs the cells' suites with the restriction on and the profile loaded.
+* **A cell cannot type into a terminal.** The filter refuses the `ioctl`
+  requests `TIOCSTI` and `TIOCLINUX` on any descriptor, read from the lower
+  32 bits as the kernel reads them, on every kernel whatever its settings.
+* **`--tmpfs-size`** sets the most each `--tmpfs` directory holds (64M by
+  default), and a profile's `tmpfs_size` does the same. The result line says
+  it.
+* **Every line says what held the cell.** The result line and the record
+  carry `isolation` (`cell`) and `host`: the kernel, the architecture, the
+  hypervisor or container the machine runs in where it says so, and the
+  SHA-256 of the system-call filter. A reader of a record can judge how
+  strongly each cell was held. The record's lines are shape `2`.
+* **A threat model for users** (docs/threat-model.md): what a cell holds
+  against, what it does not, and when to run it inside a VM.
+* **Documents.** A manual at https://rsandbox.github.io;
+  [docs/direction.md](docs/direction.md), the architecture decision (why
+  rSandBox builds BSD's ideas in Rust instead of running a BSD);
+  [docs/nist-alignment.md](docs/nist-alignment.md), the mapping to NIST
+  SP 800-53, SP 800-218 and the AI RMF; [docs/scale.md](docs/scale.md), what
+  a machine holds.
+* **Releases publish to crates.io from the release workflow**, by crates.io
+  Trusted Publishing: a GitHub release and the crates.io version are always
+  the same tag, and no token is stored anywhere.
+
+### Fixed
+
+* `rsandbox doctor | head` panicked on the broken pipe.
+* **A command could start after its launcher was killed.** The kernel ends
+  the stage with the launcher, but a stage still being ended could hold the
+  pipe the cell's `init` checked, so in about one run in fifteen under load
+  the command started anyway. `init` now checks a pipe whose writing end only
+  the launcher holds, as the last thing before the command starts. Found by
+  the suite's kill-at-every-step test, run 40 times under full load.
+* A cell that failed after the fork (a missing directory, a program that
+  cannot run) was reported as `exit` with code `125` or `127`; it is
+  reported as `failed`, with the reason.
+* **The network tests never ran in 0.1.0 and 0.1.1.** Their gate looked for
+  the wrong spelling of `doctor`'s report, so they always skipped, and a
+  skipped test counted as passed. They run now, and a host that cannot run
+  cells fails the suite instead of skipping it.
+* Rust 1.85 was claimed but not met (four `let` chains of Rust 1.88). It is
+  met now, and CI compiles everything with 1.85.0.
+* The gate had protocol bugs, found while it was built and by fuzzing: it
+  read only the first request of a kept-alive connection, accepted bare line
+  feeds where HTTP requires CRLF, tunnelled an `Upgrade` before the server
+  agreed, missed two spellings of loopback, and read an IPv4 address with a
+  trailing dot as a name. All fixed, each with a test. The static musl build
+  had broken; it builds and is checked on 35 targets.
+
+The step-by-step notes of how 0.2.0 was built, with every bug found on the
+way, are in [docs/history](docs/history/0.2.0-development-notes.md).
+
+### Tested
+
+* **321 tests**, in debug and release builds and one at a time, on kernel
+  6.18 (WSL2, x86-64), and on kernel 7.0 (GitHub's runners) by continuous
+  integration before this release. 15 of them drive the exposure guard,
+  and 7 the memory and processor limits, through the binary. The cells'
+  suites also run on Ubuntu 24.04 with AppArmor's restriction on and the
+  profile of `rsandbox apparmor` loaded.
+* **Nine fuzz targets**, on every pull request and every night. Before
+  this release the `profile` and `hook` targets ran about two million
+  inputs each against the exposure rules, `bus` two million and `tls`
+  seven million, and found nothing.
+* Compiles with Rust 1.85.0, and on all 35 Linux targets the Rust toolchain
+  publishes. Both crates were packed and built from the package with
+  `cargo publish --dry-run`.
+* **Not run:** bare metal, any architecture but x86-64, and any agent
+  harness against the MCP server or the hooks (they were tested with a
+  client of the suite's own and with requests shaped as each harness sends
+  them).
+
+### Not there yet
+
+* **Memory and processor limits need a delegated cgroup**: a systemd user
+  manager, or a cgroup this user owns. Without one, `--memory` and `--cpus`
+  are refused, and a cell without them can use all of the host's memory.
+* **The seccomp filter is a deny list:** about forty calls are refused and the
+  rest allowed. A deny-by-default filter is planned.
+* **The kernel is shared.** A kernel exploit escapes any cell. A microVM tier
+  for high-risk calls is on the roadmap.
+* **The exposure guard reads grants, not data flows.** It does not follow
+  data that one cell writes and a later cell reads, and covert channels are
+  out of scope.
+* **No external audit** has been done.
+
+The full list is under "Known limits" in the README.
+
+### Dependencies
+
+`sha2` was added for the record's digests: four direct dependencies.
+
 ## 0.1.1
 
 17 December 2026. The same program as 0.1.0, in one more place: on crates.io.
@@ -73,7 +256,7 @@ ABI version 6 (Linux 6.12). Root is not needed, and is not used.
 * UDP is all or nothing.
 
 The rest is under "Limits, stated plainly" in the
-[README of this tag](https://github.com/rsh1k/rSandBox/blob/v0.1.0/README.md#limits-stated-plainly).
+[README of this tag](https://github.com/rSandBox/rSandBox/blob/v0.1.0/README.md#limits-stated-plainly).
 
 **The download.** `rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz` holds the
 binary with the README, the licence (AGPL-3.0-or-later), NOTICE, and the
@@ -89,5 +272,5 @@ $ gh attestation verify rsandbox-0.1.0-x86_64-unknown-linux-musl.tar.gz -R rsh1k
 
 **Problems.** Anything that lets a command do what its grants did not allow
 is a security issue:
-[SECURITY.md](https://github.com/rsh1k/rSandBox/blob/v0.1.0/SECURITY.md) says
+[SECURITY.md](https://github.com/rSandBox/rSandBox/blob/v0.1.0/SECURITY.md) says
 how to report it privately.

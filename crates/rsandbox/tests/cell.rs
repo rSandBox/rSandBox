@@ -128,6 +128,16 @@ impl Launch {
             .spawn()
             .expect("the launcher starts")
     }
+
+    /// Start it with nothing attached: for many launchers at once.
+    fn detached(mut self) -> Child {
+        self.0
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the launcher starts")
+    }
 }
 
 /// Arguments as text.
@@ -282,8 +292,10 @@ fn hosts_running(needle: &[u8]) -> Vec<u32> {
     found
 }
 
-/// The bytes of `/proc` command lines that tell a cell's four processes from
-/// every other: they all carry the check and its arguments.
+/// The bytes of `/proc` command lines that tell the command of a cell from
+/// every other process: it carries the check and its arguments. The three
+/// processes before it say no more than `rsandbox run`, once the options are
+/// read; they are found by [`family`] instead.
 fn needle(parts: &[&str]) -> Vec<u8> {
     let mut needle = Vec::new();
     for part in parts {
@@ -294,9 +306,45 @@ fn needle(parts: &[&str]) -> Vec<u8> {
     needle
 }
 
+/// A process and its parent, as `/proc` names them.
+fn parent_of(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("PPid:")
+            .and_then(|rest| rest.trim().parse().ok())
+    })
+}
+
+/// The processes that descend from the launcher `root`, by the parent each
+/// names in `/proc`: four once the cell is up, whatever their command lines
+/// say.
+fn family(root: u32) -> Vec<u32> {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
+            if let Some(parent) = parent_of(pid) {
+                parents.push((pid, parent));
+            }
+        }
+    }
+    let mut found = vec![root];
+    loop {
+        let mut grew = false;
+        for (pid, parent) in &parents {
+            if found.contains(parent) && !found.contains(pid) {
+                found.push(*pid);
+                grew = true;
+            }
+        }
+        if !grew {
+            return found;
+        }
+    }
+}
+
 /// Wait until a cell is up: the launcher, the stage, init and the command.
-fn cell_up(parts: &[&str]) -> bool {
-    wait_until(10, || hosts_running(&needle(parts)).len() >= 4)
+fn cell_up(launcher: u32) -> bool {
+    wait_until(10, || family(launcher).len() >= 4)
 }
 
 /// How a process ended, as a shell reports it: the code, or 128 plus a signal.
@@ -346,24 +394,55 @@ fn unavailable() -> Option<&'static str> {
     None
 }
 
-/// Whether the kernel has Landlock, from the doctor's own report.
-fn landlock() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    *VERDICT.get_or_init(|| {
-        plain(&["doctor", "--json"])
-            .out
-            .contains("\"name\":\"Landlock\",\"status\":\"ok\"")
+/// The doctor's report, read as JSON, once.
+fn doctor_report() -> &'static serde_json::Value {
+    static REPORT: OnceLock<serde_json::Value> = OnceLock::new();
+    REPORT.get_or_init(|| {
+        let ran = plain(&["doctor", "--json"]);
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        serde_json::from_str(&ran.out).unwrap_or_else(|error| {
+            panic!("the doctor's report is not JSON ({error}): {}", ran.out)
+        })
     })
 }
 
+/// The status the doctor gives a probe.
+fn probe_status(name: &str) -> Option<String> {
+    doctor_report()["probes"]
+        .as_array()?
+        .iter()
+        .find(|probe| probe["name"] == name)?
+        .get("status")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A capability of the kernel, as the doctor reports it. Where cells are
+/// required, as in continuous integration, a kernel without it fails the
+/// suite. A test that returns because the kernel "lacks" something is how
+/// eight tests of the network once passed without running, on kernels that
+/// had everything: the verdict was read from the report by a line that could
+/// not match it.
+fn capability(probe: &str) -> bool {
+    let present = probe_status(probe).as_deref() == Some("ok");
+    if !present && std::env::var_os("RSANDBOX_REQUIRE_CELLS").is_some() {
+        panic!(
+            "cells were required, and the doctor does not say ok to '{probe}': {}",
+            probe_status(probe).unwrap_or_else(|| "there is no such probe".to_string())
+        );
+    }
+    present
+}
+
+/// Whether the kernel has Landlock, from the doctor's own report.
+fn landlock() -> bool {
+    capability("Landlock")
+}
+
 /// Whether the kernel closes the sockets of a read-only grant by itself.
+/// Only kernels with Landlock ABI 9 do, so it is nowhere required.
 fn sockets_closed() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    *VERDICT.get_or_init(|| {
-        plain(&["doctor", "--json"])
-            .out
-            .contains("\"name\":\"read-only sockets\",\"status\":\"ok\"")
-    })
+    probe_status("read-only sockets").as_deref() == Some("ok")
 }
 
 /// This user's ID, as the kernel counts it.
@@ -994,12 +1073,7 @@ fn tcp_port() -> (TcpListener, String) {
 /// Whether this kernel can hold a shared network to grants, from the doctor's
 /// own report.
 fn network_by_grant() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    *VERDICT.get_or_init(|| {
-        plain(&["doctor", "--json"])
-            .out
-            .contains("\"name\":\"network by grant\",\"status\":\"ok\"")
-    })
+    capability("network by grant")
 }
 
 /// `None` where the network can be granted here, else why a test returns.
@@ -1298,10 +1372,7 @@ fn cells_that_run_at_once_see_nothing_of_each_other() {
     }
     // Another cell, up and running the whole time.
     let other = checking(&["--tmpfs", "/scratch"], "sleep", &["66"]).piped();
-    assert!(
-        cell_up(&["__check", "sleep", "66"]),
-        "the other cell never started"
-    );
+    assert!(cell_up(other.id()), "the other cell never started");
     // It has no process in this one.
     let ran = cell(&[], "procs", &[]);
     assert_eq!(ran.out.trim_end(), "ok procs: 1 2", "{}", ran.describe());
@@ -1360,10 +1431,7 @@ fn what_a_caller_hands_on_changes_nothing_in_the_cell() {
         .args(system())
         .args(["--", BIN, "__check", "sleep", "64"]);
     let child = from_command(command).piped();
-    assert!(
-        cell_up(&["__check", "sleep", "64"]),
-        "the cell never started"
-    );
+    assert!(cell_up(child.id()), "the cell never started");
     stop(child.id(), "TERM");
     let status = finish(child);
     assert_eq!(
@@ -1732,10 +1800,7 @@ fn every_way_of_asking_to_stop_reaches_the_command() {
     }
     for (name, number, seconds) in [("INT", 2, "71"), ("HUP", 1, "72"), ("QUIT", 3, "73")] {
         let child = checking(&[], "sleep", &[seconds]).piped();
-        assert!(
-            cell_up(&["__check", "sleep", seconds]),
-            "{name}: the cell never started"
-        );
+        assert!(cell_up(child.id()), "{name}: the cell never started");
         stop(child.id(), name);
         let status = finish(child);
         assert_eq!(
@@ -1751,13 +1816,12 @@ fn an_alarm_from_elsewhere_ends_nothing() {
     if unavailable().is_some() {
         return;
     }
-    let parts = ["__check", "sleep", "60"];
     let mut child = checking(&[], "sleep", &["60"]).piped();
-    assert!(cell_up(&parts), "the cell never started");
+    assert!(cell_up(child.id()), "the cell never started");
     stop(child.id(), "ALRM");
     std::thread::sleep(Duration::from_millis(500));
     assert!(
-        child.try_wait().unwrap().is_none() && hosts_running(&needle(&parts)).len() >= 4,
+        child.try_wait().unwrap().is_none() && family(child.id()).len() >= 4,
         "an alarm from elsewhere ended the cell"
     );
     // The grace period is the only alarm that counts, and it still does.
@@ -1776,10 +1840,7 @@ fn killing_the_launcher_ends_the_cell() {
         return;
     }
     let mut child = checking(&[], "sleep", &["61"]).piped();
-    assert!(
-        cell_up(&["__check", "sleep", "61"]),
-        "the cell never started"
-    );
+    assert!(cell_up(child.id()), "the cell never started");
     child.kill().expect("the launcher is signalled");
     child.wait().expect("the launcher is gone");
     assert!(
@@ -1844,39 +1905,581 @@ fn old_kernel(ran: &Ran) -> Option<String> {
     (ran.code() == 125 && ran.err.contains("5.14")).then(|| ran.err.trim().to_string())
 }
 
+/// What a cell could leave behind: the directory it builds its root over
+/// when no directory of the host will do, named after the launcher.
+fn left_behind() -> usize {
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix("rsandbox-")
+                        .is_some_and(|rest| rest.parse::<u32>().is_ok())
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The mounts of the caller's own namespace. A cell makes every mount of its
+/// in a namespace of its own, and none may show up in this table.
+fn mounts() -> String {
+    std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+}
+
 #[test]
 fn cells_leave_nothing_behind() {
     if unavailable().is_some() {
         return;
     }
     let args = chain(&[system(), list(&["--", BIN, "__check", "exit", "0"])]);
-    // Only what a cell could leave: the directory it builds its root over when
-    // no directory of the host will do, named after the launcher.
-    let left_behind = || {
-        std::fs::read_dir(std::env::temp_dir())
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .strip_prefix("rsandbox-")
-                            .is_some_and(|rest| rest.parse::<u32>().is_ok())
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    };
     let before = left_behind();
+    let table = mounts();
     for _ in 0..40 {
         let ran = run(&args).output();
         assert_eq!(ran.code(), 0, "{}", ran.describe());
     }
     assert_eq!(before, left_behind(), "a cell left a directory behind");
+    assert_eq!(
+        table,
+        mounts(),
+        "a cell left a mount in the caller's namespace"
+    );
     assert!(
         hosts_running(&needle(&["__check", "exit", "0"])).is_empty(),
         "a cell outlived its run"
+    );
+}
+
+// ---- a limit on time, a line about the cell, and the capacity -------------------------------
+
+/// The JSON line the launcher wrote to its stderr, which must be the whole of it.
+fn line_of(ran: &Ran) -> serde_json::Value {
+    let text = ran.err.trim_end();
+    assert!(
+        text.starts_with('{'),
+        "no line about the cell on stderr: {}",
+        ran.describe()
+    );
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("not JSON ({error}): {text}"))
+}
+
+/// The doctor's report, read as JSON.
+fn report() -> &'static serde_json::Value {
+    doctor_report()
+}
+
+#[test]
+fn the_time_limit_ends_a_cell_with_124() {
+    if unavailable().is_some() {
+        return;
+    }
+    let started = Instant::now();
+    let ran = run(&chain(&[
+        system(),
+        list(&["--time", "1", "--", BIN, "__check", "sleep", "30"]),
+    ]))
+    .output();
+    let waited = started.elapsed();
+    assert_eq!(ran.code(), 124, "{}", ran.describe());
+    assert!(
+        waited < Duration::from_secs(8),
+        "ended long after the limit: {waited:?}"
+    );
+    // A limit that is not reached changes nothing.
+    let ran = run(&chain(&[
+        system(),
+        list(&["--time", "3600", "--", BIN, "__check", "exit", "7"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 7, "{}", ran.describe());
+}
+
+#[test]
+fn the_time_limit_gives_the_grace_period_to_a_command_that_ignores_the_request() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("limit-grace");
+    let log = dir.join("log");
+    let started = Instant::now();
+    let child = run(&chain(&[
+        system(),
+        list(&["--time", "1", "--rw", &at(&dir)]),
+        list(&["--", BIN, "__check", "stubborn", &at(&log)]),
+    ]))
+    .piped();
+    let status = finish(child);
+    let waited = started.elapsed();
+    assert_eq!(
+        status.code(),
+        Some(124),
+        "not the limit's exit code: {status:?}"
+    );
+    assert!(
+        waited >= Duration::from_secs(10) && waited < Duration::from_secs(25),
+        "the grace period was not given: {waited:?}"
+    );
+}
+
+#[test]
+fn a_line_is_written_about_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    // On a descriptor the caller handed on. Here it is stderr, which nothing
+    // else writes: the line must be the whole of it.
+    let ran = run(&chain(&[
+        system(),
+        list(&[
+            "--result", "2", "--time", "60", "--", BIN, "__check", "exit", "3",
+        ]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 3, "{}", ran.describe());
+    let line = line_of(&ran);
+    assert_eq!(line["tool"], "rsandbox run");
+    assert_eq!(line["ended"], "exit");
+    assert_eq!(line["code"], 3);
+    assert_eq!(line["time_limit"], 60);
+    assert!(line["error"].is_null(), "{line}");
+    let times: Vec<u64> = ["build_ms", "command_ms", "total_ms"]
+        .iter()
+        .map(|field| {
+            line[field]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{field} is not a number: {line}"))
+        })
+        .collect();
+    assert!(
+        times[2] >= times[0] + times[1],
+        "the whole is shorter than its parts: {line}"
+    );
+    let grants = line["grants"].as_array().expect("the grants");
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant["at"] == BIN && grant["writable"] == false),
+        "the program's grant, by its place in the cell: {line}"
+    );
+    assert_eq!(line["network"], serde_json::Value::Null, "{line}");
+    assert_eq!(line["max_processes"], 0, "{line}");
+    let locks = line["locks"].as_array().expect("the locks");
+    assert_eq!(locks.len(), if landlock() { 3 } else { 2 }, "{line}");
+    // It holds no content: no argument of the command, and no output of it.
+    for word in ["__check", "ok exit", "granted paths"] {
+        assert!(
+            !ran.err.contains(word),
+            "the stderr holds '{word}': {}",
+            ran.describe()
+        );
+    }
+}
+
+#[test]
+fn a_line_goes_to_a_file_and_tells_a_failure_too() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("lines");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let one = |extra: &[String], command: &[&str]| {
+        run(&chain(&[
+            system(),
+            extra.to_vec(),
+            list(&["--result", &path, "--", BIN, "__check"]),
+            list(command),
+        ]))
+        .output()
+    };
+    let ran = one(&[], &["exit", "0"]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let ran = one(&list(&["--time", "1"]), &["sleep", "30"]);
+    assert_eq!(ran.code(), 124, "{}", ran.describe());
+    // A cell that cannot be built: the grant does not exist.
+    let ran = run(&list(&[
+        "--ro",
+        "/no/such/path",
+        "--result",
+        &path,
+        "--",
+        "/bin/true",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let held = text(&file);
+    let lines: Vec<&str> = held.lines().collect();
+    assert_eq!(lines.len(), 3, "{held}");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let third: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(first["ended"], "exit");
+    assert_eq!(second["ended"], "time-limit", "{second}");
+    assert_eq!(second["code"], serde_json::Value::Null, "{second}");
+    assert_eq!(third["ended"], "failed", "{third}");
+    assert!(
+        third["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot grant")),
+        "{third}"
+    );
+    assert!(
+        held.ends_with("}\n"),
+        "each line ends where it should: {held:?}"
+    );
+}
+
+#[test]
+fn a_line_tells_of_a_failure_after_the_launcher_forked() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("late-failure");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let one = |extra: &[String], command: &[&str]| {
+        run(&chain(&[
+            system(),
+            extra.to_vec(),
+            list(&["--result", &path, "--"]),
+            list(command),
+        ]))
+        .output()
+    };
+    // A directory the cell has not: nothing runs.
+    let ran = one(&list(&["--cwd", "/no/such/dir"]), &[BIN, "__check"]);
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    // A program that is not in the cell.
+    let ran = one(&[], &["/no/such/program"]);
+    assert_eq!(ran.code(), 127, "{}", ran.describe());
+    // A command that ends with such a number itself did run.
+    let ran = one(&[], &[BIN, "__check", "exit", "125"]);
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let held = text(&file);
+    let lines: Vec<serde_json::Value> = held
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{held}");
+    // The number the launcher ends with is the same; the line is not fooled
+    // by it, and says that nothing ran, and why.
+    for line in &lines[..2] {
+        assert_eq!(line["ended"], "failed", "{line}");
+        assert_eq!(line["code"], serde_json::Value::Null, "{line}");
+        assert_eq!(line["command_ms"], serde_json::Value::Null, "{line}");
+        assert!(
+            line["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{line}"
+        );
+    }
+    assert!(
+        lines[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is not a directory inside the cell")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot run '/no/such/program'")),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(lines[2]["ended"], "exit", "{}", lines[2]);
+    assert_eq!(lines[2]["code"], 125, "{}", lines[2]);
+    assert_eq!(lines[2]["error"], serde_json::Value::Null, "{}", lines[2]);
+}
+
+#[test]
+fn a_line_that_cannot_be_written_is_known_before_anything_runs() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("nowrite");
+    let marker = dir.join("ran");
+    // A descriptor nobody opened.
+    let ran = run(&chain(&[
+        system(),
+        list(&["--result", "99", "--rw", &at(&dir)]),
+        list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    assert!(
+        ran.err.contains("cannot write the line about the cell"),
+        "{}",
+        ran.describe()
+    );
+    assert!(!marker.exists(), "the command ran");
+}
+
+#[test]
+fn doctor_says_how_many_cells_this_machine_holds() {
+    let table = plain(&["doctor"]);
+    assert_eq!(table.code(), 0, "{}", table.describe());
+    assert!(
+        table.out.contains("CAPACITY: cells at once"),
+        "{}",
+        table.out
+    );
+    assert!(
+        table.out.contains("The limit that binds:")
+            || table.out.contains("No limit read keeps cells"),
+        "{}",
+        table.out
+    );
+    let capacity = &report()["capacity"];
+    let limits = capacity["limits"].as_array().expect("the limits");
+    assert!(limits.len() >= 12, "{limits:?}");
+    for name in [
+        "kernel.threads-max",
+        "kernel.pid_max",
+        "user.max_user_namespaces",
+        "RLIMIT_NPROC",
+    ] {
+        assert!(
+            limits.iter().any(|limit| limit["name"] == name),
+            "no {name} in {limits:?}"
+        );
+    }
+    for limit in limits {
+        match limit["unit"].as_str().expect("a unit") {
+            "tasks" => assert_eq!(limit["per_cell"], 4, "{limit}"),
+            "namespaces" => assert_eq!(limit["per_cell"], 1, "{limit}"),
+            other => panic!("no such unit: {other}"),
+        }
+        if let (Some(value), Some(cells)) = (limit["value"].as_u64(), limit["cells"].as_u64()) {
+            assert_eq!(
+                cells,
+                value / limit["per_cell"].as_u64().unwrap(),
+                "{limit}"
+            );
+        }
+    }
+    if let (Some(binding), Some(cells)) = (capacity["binding"].as_str(), capacity["cells"].as_u64())
+    {
+        assert!(limits.iter().any(|limit| limit["name"] == binding));
+        assert!(
+            limits
+                .iter()
+                .filter_map(|limit| limit["cells"].as_u64())
+                .all(|other| other >= cells),
+            "another limit lets fewer cells exist than {binding}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_that_goes_away_ends_the_doctor_quietly() {
+    let mut child = Command::new(EXE)
+        .arg("doctor")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the doctor starts");
+    // Gone before a word is written.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("the doctor ends");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+/// The steps a test can break a cell at, by name, and whether a test can
+/// hold the cell there.
+fn points() -> Vec<(String, bool)> {
+    let ran = plain(&["__points"]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    ran.out
+        .lines()
+        .filter_map(|line| {
+            let (name, hold) = line.split_once(' ')?;
+            Some((name.to_string(), hold.trim() == "true"))
+        })
+        .collect()
+}
+
+#[test]
+fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: only a build with debug assertions can break a cell at a step");
+        return;
+    }
+    let dir = scratch("broken");
+    let marker = dir.join("ran");
+    let before = left_behind();
+    let points = points();
+    assert!(points.len() >= 25, "{points:?}");
+    for (point, _) in &points {
+        let _ = std::fs::remove_file(&marker);
+        let ran = run(&chain(&[
+            system(),
+            list(&["--rw", &at(&dir)]),
+            list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
+        ]))
+        .with_env("RSANDBOX_TEST_FAIL", point)
+        .output();
+        assert_eq!(ran.code(), 125, "{point}: {}", ran.describe());
+        assert!(
+            ran.err
+                .contains(&format!("stopped on purpose at '{point}'")),
+            "{point}: {}",
+            ran.describe()
+        );
+        assert!(!marker.exists(), "{point}: the command ran");
+        assert!(
+            wait_until(5, || hosts_running(&needle(&["__check", "write"]))
+                .is_empty()),
+            "{point}: a process of the cell stayed"
+        );
+    }
+    assert_eq!(
+        before,
+        left_behind(),
+        "a broken cell left a directory behind"
+    );
+}
+
+#[test]
+fn killing_the_launcher_at_any_step_ends_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: only a build with debug assertions can hold a cell at a step");
+        return;
+    }
+    let dir = scratch("held");
+    let marker = dir.join("ran");
+    let before = left_behind();
+    let points = points();
+    // Every step up to the Landlock lock can be held at: eighteen here.
+    assert!(
+        points.iter().filter(|(_, hold)| *hold).count() >= 18,
+        "{points:?}"
+    );
+    for (point, can_hold) in &points {
+        if !can_hold {
+            continue;
+        }
+        let hold = dir.join("hold");
+        let _ = std::fs::remove_dir_all(&hold);
+        std::fs::create_dir(&hold).unwrap();
+        let go = hold.join("go");
+        let _ = std::fs::remove_file(&marker);
+        let mut child = run(&chain(&[
+            system(),
+            list(&["--rw", &at(&dir)]),
+            list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
+        ]))
+        .with_env("RSANDBOX_TEST_HOLD", point)
+        .with_env("RSANDBOX_TEST_HOLD_FILE", &at(&go))
+        .piped();
+        // Held: half a second on the launcher is still there, and nothing ran.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{point}: the cell went on without its go"
+        );
+        assert!(!marker.exists(), "{point}: the command ran while held");
+        child.kill().expect("the launcher is signalled");
+        child.wait().expect("the launcher is gone");
+        // Let it go: whatever is held runs on, and must find no launcher.
+        std::fs::write(&go, b"go").unwrap();
+        assert!(
+            wait_until(10, || hosts_running(&needle(&["__check", "write"]))
+                .is_empty()),
+            "{point}: the cell outlived its launcher"
+        );
+        assert!(
+            !marker.exists(),
+            "{point}: the command ran after the launcher was killed"
+        );
+    }
+    assert_eq!(
+        before,
+        left_behind(),
+        "a killed cell left a directory behind"
+    );
+}
+
+#[test]
+fn many_cells_run_at_once() {
+    if unavailable().is_some() {
+        return;
+    }
+    // No more than this user is allowed at once, and not even all of those:
+    // the other tests of this suite run at the same time.
+    let allowed = report()["capacity"]["cells"].as_u64();
+    let dir = scratch("many");
+    let before = left_behind();
+    let table = mounts();
+    for count in [64u64, 256, 1024] {
+        if allowed.is_some_and(|allowed| count > allowed * 3 / 4) {
+            eprintln!("skipped {count}: this user can hold about {allowed:?} cells at once");
+            continue;
+        }
+        let started = Instant::now();
+        let mut children = Vec::new();
+        for index in 0..count {
+            let line = dir.join(format!("{count}-{index}.json"));
+            children.push(
+                run(&chain(&[
+                    system(),
+                    list(&["--result", &at(&line), "--", BIN, "__check", "sleep", "1"]),
+                ]))
+                .detached(),
+            );
+        }
+        let spawned = started.elapsed();
+        for child in &mut children {
+            let status = child.wait().expect("the launcher ends");
+            assert!(
+                status.success(),
+                "a cell of {count} did not end well: {status:?}"
+            );
+        }
+        let mut builds = Vec::new();
+        for index in 0..count {
+            let line: serde_json::Value =
+                serde_json::from_str(&text(&dir.join(format!("{count}-{index}.json")))).unwrap();
+            assert_eq!(line["ended"], "exit", "{line}");
+            assert_eq!(line["code"], 0, "{line}");
+            builds.push(line["build_ms"].as_u64().unwrap());
+        }
+        builds.sort_unstable();
+        let percentile = |share: usize| builds[builds.len() * share / 100];
+        eprintln!(
+            "{count} cells at once: all {count} started in {spawned:?}, all ended in {:?}; \
+             building took p50 {} ms, p99 {} ms",
+            started.elapsed(),
+            percentile(50),
+            percentile(99)
+        );
+        assert!(
+            wait_until(5, || hosts_running(&needle(&["__check", "sleep", "1"]))
+                .is_empty()),
+            "a cell of {count} outlived its run"
+        );
+    }
+    assert_eq!(
+        before,
+        left_behind(),
+        "a cell of the many left a directory behind"
+    );
+    assert_eq!(
+        table,
+        mounts(),
+        "a cell of the many left a mount in the caller's namespace"
     );
 }
 
@@ -2020,10 +2623,1254 @@ fn mistakes_in_the_options_are_reported_with_two() {
         &["--listen", "--", "/bin/true"],
         &["--listen", "0", "--", "/bin/true"],
         &["--udp", "53", "--", "/bin/true"],
+        &["--time", "0", "--", "/bin/true"],
+        &["--time", "soon", "--", "/bin/true"],
+        &["--result", "1", "--", "/bin/true"],
     ];
     for args in cases {
         let ran = run(&list(args)).output();
         assert_eq!(ran.code(), 2, "{args:?}: {}", ran.describe());
         assert!(ran.err.contains("USAGE"), "{args:?}: {}", ran.describe());
     }
+}
+
+// ---- the id, the record, the posture -------------------------------------------------------
+
+/// A file for the key of a record, of this test's own: no test goes looking
+/// for it in a home directory.
+fn a_key(name: &str) -> String {
+    at(&scratch(name).join("key"))
+}
+
+/// The SHA-256 of `bytes`, in hexadecimal: of this suite's own, so that what
+/// the program says of a record is checked against something else.
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The name a record gives its key: the first sixteen digits of the key's
+/// own digest.
+fn key_name(key: &str) -> String {
+    sha256(&std::fs::read(key).expect("the key file"))[..16].to_string()
+}
+
+/// The lines of a record, each as JSON.
+fn record(path: &Path) -> Vec<serde_json::Value> {
+    text(path)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a line of the record"))
+        .collect()
+}
+
+/// The strings an array of them holds.
+fn strings(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .unwrap_or_else(|| panic!("not an array: {value}"))
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .unwrap_or_else(|| panic!("not a string: {item}"))
+                .to_string()
+        })
+        .collect()
+}
+
+/// A cell that keeps a line about itself in the record at `path`, digested
+/// under `key`, and says the same on stderr.
+fn recorded(key: &str, path: &str, extra: &[String], command: &[&str]) -> Ran {
+    run(&chain(&[
+        system(),
+        list(&["--record", path, "--record-key", key, "--result", "2"]),
+        extra.to_vec(),
+        list(&["--", BIN, "__check"]),
+        list(command),
+    ]))
+    .output()
+}
+
+/// `rsandbox plan`, with `HOME` where one is given.
+fn planned(home: Option<&Path>, args: &[&str]) -> Ran {
+    let mut command = Command::new(EXE);
+    command.arg("plan").args(args);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    from_command(command).output()
+}
+
+/// This user's id, as `/proc` says it of this process and so of the launcher.
+fn uid() -> u64 {
+    user().parse().expect("the uid is a number")
+}
+
+/// What `rsandbox plan` answered, as JSON.
+fn answer(ran: &Ran) -> serde_json::Value {
+    serde_json::from_str(ran.out.trim())
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {}", ran.describe()))
+}
+
+/// What journald noted of one line `rsandbox` sent: the line, and what it
+/// read of the sender when it took the datagram. Read as journald's verbose
+/// output shows it, where a field it will not print as JSON is shown too: a
+/// command line that was hidden ends in zero bytes.
+#[derive(Debug)]
+struct Noted {
+    message: String,
+    fields: std::collections::BTreeMap<String, String>,
+}
+
+impl Noted {
+    /// What journald noted under `name`, without the marks of its showing.
+    fn field(&self, name: &str) -> Option<String> {
+        self.fields.get(name).map(|value| {
+            value
+                .trim_matches(|byte| byte == '"' || byte == '\0')
+                .to_string()
+        })
+    }
+}
+
+/// Every line `rsandbox` sent that journald holds, oldest first.
+fn journal_notes() -> Vec<Noted> {
+    let read = Command::new("journalctl")
+        .args(["-o", "verbose", "--no-pager", "-q", "_COMM=rsandbox"])
+        .output()
+        .expect("journalctl runs");
+    let shown = String::from_utf8_lossy(&read.stdout).into_owned();
+    let mut notes = Vec::new();
+    let mut fields: std::collections::BTreeMap<String, String> = Default::default();
+    // An entry opens with its time, alone at the left; its fields follow, set in.
+    let take = |fields: &mut std::collections::BTreeMap<String, String>| Noted {
+        message: fields.remove("MESSAGE").unwrap_or_default(),
+        fields: std::mem::take(fields),
+    };
+    for line in shown.lines() {
+        if line.is_empty() || !line.starts_with(' ') {
+            if !fields.is_empty() {
+                notes.push(take(&mut fields));
+            }
+            continue;
+        }
+        if let Some((name, value)) = line.trim_start().split_once('=') {
+            fields
+                .entry(name.to_string())
+                .or_insert_with(|| value.to_string());
+        }
+    }
+    if !fields.is_empty() {
+        notes.push(take(&mut fields));
+    }
+    notes
+}
+
+#[test]
+fn a_cell_is_known_by_its_own_id() {
+    if unavailable().is_some() {
+        return;
+    }
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let ran = cell(&["--result", "2"], "id", &[]);
+        assert!(ran.passed(), "{}", ran.describe());
+        let id = ran.out.trim_start_matches("ok id: ").trim_end().to_string();
+        assert_eq!(id.len(), 64, "{id}");
+        // The line about the cell names it by the same.
+        let line = line_of(&ran);
+        assert_eq!(
+            line["cell"], id,
+            "the line about the cell names another id: {line}"
+        );
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1], "two cells were given one id");
+}
+
+#[test]
+fn a_record_is_kept_whole_and_chained() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("record");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let key = a_key("record-key");
+    let mut cells = Vec::new();
+    let mut digests = Vec::new();
+    for code in [0, 5] {
+        let ran = recorded(&key, &path, &[], &["exit", &code.to_string()]);
+        assert_eq!(ran.code(), code, "{}", ran.describe());
+        let line = line_of(&ran);
+        let digest = line["record"]
+            .as_str()
+            .expect("the digest of the record line");
+        assert_eq!(digest.len(), 64, "{line}");
+        assert!(line["journal"].is_null(), "{line}");
+        cells.push(line["cell"].as_str().unwrap().to_string());
+        digests.push(digest.to_string());
+    }
+    // A cell that could not be built is in the record too: it was asked for.
+    let ran = run(&list(&[
+        "--record",
+        &path,
+        "--record-key",
+        &key,
+        "--result",
+        "2",
+        "--ro",
+        "/no/such/path",
+        "--",
+        "/bin/true",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let line = line_of(&ran);
+    cells.push(line["cell"].as_str().unwrap().to_string());
+    digests.push(line["record"].as_str().unwrap().to_string());
+
+    let held = text(&file);
+    let raw: Vec<&str> = held.lines().collect();
+    assert_eq!(raw.len(), 3, "{held}");
+    assert!(held.ends_with("}\n"), "a line does not end: {held:?}");
+    let entries = record(&file);
+    let mut before: Option<String> = None;
+    for (at, entry) in entries.iter().enumerate() {
+        let (raw, cell, digest) = (raw[at], &cells[at], &digests[at]);
+        assert_eq!(entry["schema"], 2, "{entry}");
+        assert_eq!(entry["cell"], *cell, "{entry}");
+        match &before {
+            None => assert_eq!(entry["prev"], serde_json::Value::Null, "{entry}"),
+            Some(before) => assert_eq!(entry["prev"], *before, "{entry}"),
+        }
+        // Of this suite's own: the digest of the line as it stands there is
+        // what the result line said, and what the next line follows.
+        let own = sha256(raw.as_bytes());
+        assert_eq!(own, *digest, "the result line names another digest: {raw}");
+        before = Some(own);
+        assert_eq!(entry["launcher"]["uid"], uid(), "{entry}");
+        assert!(
+            entry["launcher"]["pid"].as_i64().unwrap_or(0) > 0,
+            "{entry}"
+        );
+        let begun = entry["started"]["unix_ns"].as_u64().expect("the start");
+        let ended = entry["ended_at"]["unix_ns"].as_u64().expect("the end");
+        assert!(begun > 0 && ended >= begun, "{entry}");
+        assert_eq!(entry["key"], key_name(&key), "{entry}");
+    }
+    assert_eq!(entries[0]["ended"], "exit", "{}", entries[0]);
+    assert_eq!(entries[0]["code"], 0, "{}", entries[0]);
+    assert_eq!(entries[0]["program"], BIN, "{}", entries[0]);
+    // The one argument of the command, as a digest.
+    let arguments = strings(&entries[0]["arguments"]);
+    // The check's name and its two arguments.
+    assert_eq!(arguments.len(), 3, "{}", entries[0]);
+    assert!(arguments[0].starts_with("hmac-sha256:") && !arguments[0].contains("exit"));
+    assert_eq!(entries[2]["ended"], "failed", "{}", entries[2]);
+    assert!(
+        entries[2]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot grant"))
+    );
+
+    // `rsandbox verify` says as much, in a sentence and as JSON.
+    let whole = plain(&["verify", &path]);
+    assert_eq!(whole.code(), 0, "{}", whole.describe());
+    assert!(
+        whole.out.contains("whole: 3 lines") && whole.out.contains(&digests[2]),
+        "{}",
+        whole.out
+    );
+    let json = plain(&["verify", &path, "--json"]);
+    assert_eq!(json.code(), 0, "{}", json.describe());
+    let said = answer(&json);
+    assert_eq!(said["whole"], true, "{said}");
+    assert_eq!(said["lines"], 3, "{said}");
+    assert_eq!(said["first_cell"], cells[0], "{said}");
+    assert_eq!(said["last_cell"], cells[2], "{said}");
+    assert_eq!(said["last"], digests[2], "{said}");
+    assert_eq!(said["expected"], serde_json::Value::Null, "{said}");
+    // With the digest a witness kept: the record ends there, and not at an
+    // older line's.
+    let witness = plain(&["verify", &path, "--expect-last", &digests[2]]);
+    assert_eq!(witness.code(), 0, "{}", witness.describe());
+    assert!(
+        witness.out.contains("ends where its witness says"),
+        "{}",
+        witness.out
+    );
+    let stale = plain(&["verify", &path, "--expect-last", &digests[1]]);
+    assert_eq!(stale.code(), 1, "{}", stale.describe());
+    assert!(
+        stale.err.contains("the newest lines are missing"),
+        "{}",
+        stale.describe()
+    );
+}
+
+#[test]
+fn every_change_to_a_record_is_found() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("record-changes");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let key = a_key("record-key2");
+    for code in 0..4 {
+        let ran = recorded(&key, &path, &[], &["exit", &code.to_string()]);
+        assert_eq!(ran.code(), code, "{}", ran.describe());
+    }
+    let held = text(&file);
+    let lines: Vec<String> = held.lines().map(str::to_string).collect();
+    assert_eq!(lines.len(), 4, "{held}");
+    let whole = plain(&["verify", &path, "--json"]);
+    assert_eq!(whole.code(), 0, "{}", whole.describe());
+    let ends = answer(&whole)["last"].as_str().unwrap().to_string();
+    let find_fault = |changed: &[String], fault: &str, complaint: &str| {
+        std::fs::write(&file, changed.join("\n") + "\n").unwrap();
+        let ran = plain(&["verify", &path, "--json"]);
+        assert_eq!(ran.code(), 1, "{}", ran.describe());
+        let said = answer(&ran);
+        assert_eq!(said["whole"], false, "{said}");
+        assert_eq!(said["fault"], fault, "{said}");
+        let why = said["said"].as_str().unwrap();
+        assert!(why.contains(complaint), "{said}");
+    };
+    // An edit inside a line, a reorder, a line cut out from inside, and a
+    // line that is not one of rSandBox's: each is found, and named.
+    let mut edited = lines.clone();
+    edited[1] = edited[1].replace("\"exit\"", "\"time-limit\"");
+    find_fault(&edited, "broken", "does not follow the line before it");
+    let mut moved = lines.clone();
+    moved.swap(1, 2);
+    find_fault(&moved, "broken", "does not follow the line before it");
+    let mut cut = lines.clone();
+    cut.remove(1);
+    find_fault(&cut, "broken", "does not follow the line before it");
+    let mut extra = lines.clone();
+    extra.push("{\"schema\":1}".to_string());
+    find_fault(&extra, "not-a-line", "is not a line of rSandBox");
+    std::fs::write(&file, "root:x:0:0:root\n").unwrap();
+    let ran = plain(&["verify", &path]);
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    // The newest lines cut off: nothing follows them, so the chain alone
+    // sees a whole record; the witness kept elsewhere does not.
+    let mut newest = lines.clone();
+    newest.truncate(2);
+    std::fs::write(&file, newest.join("\n") + "\n").unwrap();
+    let ran = plain(&["verify", &path]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let ran = plain(&["verify", &path, "--expect-last", &ends]);
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    assert!(
+        ran.err.contains("the newest lines are missing"),
+        "{}",
+        ran.describe()
+    );
+    // No file at all.
+    let ran = plain(&["verify", &at(&dir.join("no-such-record"))]);
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    assert!(
+        ran.err.contains("cannot read the record"),
+        "{}",
+        ran.describe()
+    );
+    // And the record as it was is whole again.
+    std::fs::write(&file, &held).unwrap();
+    let ran = plain(&["verify", &path, "--expect-last", &ends]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+}
+
+#[test]
+fn a_record_and_its_key_are_found_from_where_the_launcher_stands() {
+    if unavailable().is_some() {
+        return;
+    }
+    // A path that is not absolute means a file of the host, from the
+    // launcher's own directory: not a place in the cell, whatever `--cwd`
+    // says of the command.
+    let dir = scratch("record-relative");
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut command = Command::new(EXE);
+    command
+        .args([
+            "run",
+            "--ro",
+            "/usr",
+            "--cwd",
+            "/",
+            "--record",
+            "cells.jsonl",
+            "--record-key",
+            "record.key",
+            "--result",
+            "result.jsonl",
+            "--",
+            "/bin/true",
+        ])
+        .current_dir(&work);
+    let ran = from_command(command).output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert_eq!(text(&work.join("cells.jsonl")).lines().count(), 1);
+    assert_eq!(text(&work.join("result.jsonl")).lines().count(), 1);
+    assert!(work.join("record.key").is_file());
+    // Read back from the same place, by the same name.
+    let mut command = Command::new(EXE);
+    command.args(["verify", "cells.jsonl"]).current_dir(&work);
+    let ran = from_command(command).output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert!(
+        ran.out.starts_with("whole: 1 line, the last ending at "),
+        "{}",
+        ran.out
+    );
+    // Nothing of it was made in the directory of the suite.
+    assert!(!Path::new("cells.jsonl").exists());
+}
+
+#[test]
+fn a_record_holds_no_content_and_a_known_value_is_found_in_it() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/bin/sh"]).is_some() {
+        return;
+    }
+    let dir = scratch("record-content");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let key = a_key("record-key3");
+    let secret = "SWORDFISH-7f3a-kept-by-no-record";
+    let ran = run(&chain(&[
+        system(),
+        list(&[
+            "--record",
+            &path,
+            "--record-key",
+            &key,
+            "--env",
+            &format!("TOKEN={secret}"),
+        ]),
+        list(&["--", "/bin/sh", "-c", "exit 0", secret]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let held = text(&file);
+    assert!(
+        !held.contains(secret),
+        "the record holds the argument: {held}"
+    );
+    assert!(
+        !held.contains("exit 0"),
+        "the record holds an argument: {held}"
+    );
+    // The name of a variable is kept; what it held is a digest.
+    assert!(held.contains("\"TOKEN\":\"hmac-sha256:"), "{held}");
+    // The digest of a value that is known says whether a cell ran with it.
+    let known = plain(&["digest", "--key", &key, secret]);
+    assert_eq!(known.code(), 0, "{}", known.describe());
+    let found: Vec<&str> = known.out.lines().collect();
+    assert_eq!(found.len(), 2, "{}", known.out);
+    assert_eq!(
+        found[0].split('\t').nth(1),
+        Some("argument"),
+        "{}",
+        known.out
+    );
+    assert_eq!(
+        found[1].split('\t').nth(1),
+        Some("environment"),
+        "{}",
+        known.out
+    );
+    let of_the_argument = found[0].split('\t').next().unwrap();
+    assert!(
+        held.contains(of_the_argument),
+        "the digest of the argument is not in the record: {held}"
+    );
+    // For the environment, the value is digested with the name of its variable.
+    let variable = plain(&["digest", "--key", &key, &format!("TOKEN={secret}")]);
+    let of_the_variable = variable
+        .out
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap();
+    assert!(
+        held.contains(of_the_variable),
+        "the digest of the value is not in the record: {held}"
+    );
+    // Under another key nothing is found: a digest says nothing without its key.
+    let other = plain(&["digest", "--key", &a_key("record-key4"), secret]);
+    let elsewhere = other
+        .out
+        .lines()
+        .next()
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap();
+    assert_ne!(elsewhere, of_the_argument);
+    assert!(!held.contains(elsewhere));
+    // Values may come one per line on the standard input, where neither the
+    // command line of the process nor a shell's history would hold them.
+    let mut command = Command::new(EXE);
+    command
+        .args(["digest", "--key", &key])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().expect("digest starts");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{secret}\nanother\n").as_bytes())
+        .unwrap();
+    let read = child.wait_with_output().expect("digest ends");
+    let said = String::from_utf8_lossy(&read.stdout).into_owned();
+    let found: Vec<&str> = said.lines().collect();
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[0].split('\t').next(), Some(of_the_argument));
+    assert_eq!(
+        found[2].split('\t').next(),
+        plain(&["digest", "--key", &key, "another"])
+            .out
+            .lines()
+            .next()
+            .unwrap()
+            .split('\t')
+            .next()
+    );
+}
+
+#[test]
+fn a_record_that_cannot_be_kept_is_known_before_anything_runs() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("record-refused");
+    let marker = dir.join("ran");
+    let key = a_key("record-refused-key");
+    // A file that is no record: nothing is added to it.
+    let file = dir.join("not-a-record");
+    std::fs::write(&file, "root:x:0:0:root\n").unwrap();
+    let ran = recorded(
+        &key,
+        &at(&file),
+        &["--rw".to_string(), at(&dir)],
+        &["write", &at(&marker), "ran"],
+    );
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    // The launcher's own stderr was the line's destination, and went with
+    // the line: what went wrong is in the line.
+    let said = line_of(&ran);
+    assert_eq!(said["ended"], "failed", "{said}");
+    let error = said["error"].as_str().unwrap();
+    assert!(
+        error.contains("cannot write the record of the cell") && error.contains("it is no record"),
+        "{said}"
+    );
+    assert!(!marker.exists(), "the command ran");
+    assert_eq!(text(&file), "root:x:0:0:root\n", "the file was added to");
+    // A directory for a record.
+    let ran = recorded(&key, &at(&dir), &[], &["exit", "0"]);
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let error = line_of(&ran)["error"].as_str().unwrap().to_string();
+    assert!(
+        error.contains("cannot write the record of the cell"),
+        "{error}"
+    );
+    // A key that is no key.
+    let bad = dir.join("bad-key");
+    std::fs::write(&bad, b"neither").unwrap();
+    let ran = recorded(
+        &at(&bad),
+        &at(&dir.join("cells.jsonl")),
+        &[],
+        &["exit", "0"],
+    );
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    let error = line_of(&ran)["error"].as_str().unwrap().to_string();
+    assert!(
+        error.contains("neither 32 bytes nor 64 hexadecimal digits"),
+        "{error}"
+    );
+    assert!(
+        !dir.join("cells.jsonl").exists(),
+        "a record was begun for a cell that never ran"
+    );
+    // Mistakes in the options.
+    for (args, complaint) in [
+        (
+            list(&["--send-journal", "--", "/bin/true"]),
+            "--send-journal needs --record",
+        ),
+        (
+            list(&["--record", "", "--", "/bin/true"]),
+            "--record needs a path",
+        ),
+        (
+            list(&["--result", "", "--", "/bin/true"]),
+            "--result needs a path",
+        ),
+        (
+            list(&["--env", "RSANDBOX_CELL=00", "--", "/bin/true"]),
+            "RSANDBOX_CELL is the cell's own",
+        ),
+        (
+            list(&[
+                "--profile",
+                "shell",
+                "--profile",
+                "build",
+                "--",
+                "/bin/true",
+            ]),
+            "--profile was given twice",
+        ),
+        (
+            list(&["--profile", "no-such-profile", "--", "/bin/true"]),
+            "is neither a built-in profile",
+        ),
+    ] {
+        let ran = run(&args).output();
+        assert_eq!(ran.code(), 2, "{args:?}: {}", ran.describe());
+        assert!(ran.err.contains(complaint), "{args:?}: {}", ran.describe());
+    }
+    let bad = dir.join("bad-profile.json");
+    std::fs::write(&bad, br#"{"description": "x", "efect": "allow"}"#).unwrap();
+    let ran = run(&list(&["--profile", &at(&bad), "--", "/bin/true"])).output();
+    assert_eq!(ran.code(), 2, "{}", ran.describe());
+    assert!(
+        ran.err.contains("is not one rSandBox can read"),
+        "{}",
+        ran.describe()
+    );
+    for args in [
+        list(&["verify"]),
+        list(&["verify", "one", "two"]),
+        list(&["verify", "x", "--expect-last", "nope"]),
+        list(&["verify", "x", "--wat"]),
+        list(&["digest", "--key"]),
+        list(&["digest", "--wat"]),
+    ] {
+        let ran = started(&args);
+        assert_eq!(ran.code(), 2, "{args:?}: {}", ran.describe());
+        assert!(ran.err.contains("USAGE"), "{args:?}: {}", ran.describe());
+    }
+}
+
+#[test]
+fn the_key_of_a_record_is_this_user_s_own_and_is_made_once() {
+    if unavailable().is_some() {
+        return;
+    }
+    let state = scratch("state");
+    let dir = scratch("record-default-key");
+    let file = dir.join("cells.jsonl");
+    let mut names = Vec::new();
+    for _ in 0..2 {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--record", &at(&file)]),
+            list(&["--", BIN, "__check", "exit", "0"]),
+        ]))
+        .with_env("XDG_STATE_HOME", &at(&state))
+        .output();
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        let entries = record(&file);
+        names.push(entries.last().unwrap()["key"].as_str().unwrap().to_string());
+    }
+    // Made the first time, and read the second: one key by one name.
+    assert_eq!(names[0], names[1]);
+    assert_eq!(names[0].len(), 16);
+    let key = state.join("rsandbox/key");
+    let mode = |path: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&key), 0o600, "the key is for this user alone");
+    assert_eq!(mode(key.parent().unwrap()), 0o700);
+    assert_eq!(key_name(&at(&key)), names[0]);
+    // `rsandbox digest` looks under the same key.
+    let mut command = Command::new(EXE);
+    command
+        .args(["digest", "exit"])
+        .env("XDG_STATE_HOME", at(&state));
+    let ran = from_command(command).output();
+    let digest = ran.out.lines().next().unwrap().split('\t').next().unwrap();
+    assert!(
+        text(&file).contains(digest),
+        "the argument is not found: {digest}"
+    );
+}
+
+#[test]
+fn a_line_is_sent_to_journald_as_a_copy() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !Path::new("/run/systemd/journal/socket").exists() {
+        eprintln!("skipped: journald is not on this host");
+        return;
+    }
+    let probe = Command::new("journalctl")
+        .args(["-o", "json", "--no-pager", "-q", "-n", "1"])
+        .output();
+    match probe {
+        Ok(output) if output.status.success() => {}
+        other => {
+            eprintln!("skipped: the journal cannot be read back here: {other:?}");
+            return;
+        }
+    }
+    let dir = scratch("journal");
+    let file = dir.join("cells.jsonl");
+    let path = at(&file);
+    let key = a_key("journal-key");
+    // A line longer than journald takes: sixty values, each a digest.
+    let many: Vec<String> = (0..60)
+        .flat_map(|n| vec!["--env".to_string(), format!("V{n:02}={}", "v".repeat(20))])
+        .collect();
+    for long in [false, true] {
+        let mut args = chain(&[
+            system(),
+            list(&[
+                "--record",
+                &path,
+                "--record-key",
+                &key,
+                "--result",
+                "2",
+                "--send-journal",
+            ]),
+            list(&["--", BIN, "__check", "exit", "0"]),
+        ]);
+        if long {
+            args.extend(many.clone());
+        }
+        let ran = run(&args).output();
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        let line = line_of(&ran);
+        assert_eq!(
+            line["journal"],
+            if long { "shortened" } else { "line" },
+            "{line}"
+        );
+        let cell = line["cell"].as_str().unwrap().to_string();
+        let digest = line["record"].as_str().unwrap().to_string();
+        let in_the_record = text(&file).lines().next_back().unwrap().to_string();
+        if long {
+            assert!(in_the_record.len() > 4087, "{}", in_the_record.len());
+        }
+        let launcher = record(&file).last().unwrap()["launcher"]["pid"]
+            .as_i64()
+            .unwrap()
+            .to_string();
+        let found = wait_until(10, || {
+            journal_notes()
+                .iter()
+                .any(|noted| noted.message.contains(&cell))
+        });
+        assert!(found, "journald holds no line about the cell {cell}");
+        let note = journal_notes()
+            .into_iter()
+            .find(|noted| noted.message.contains(&cell))
+            .unwrap();
+        let message = note.message.clone();
+        let sent: serde_json::Value = serde_json::from_str(&message).expect("the line as JSON");
+        if long {
+            // The cell, how it ended, and the digest of the whole line: what
+            // made the line long stays in the record.
+            assert_eq!(sent["journal"], "shortened", "{sent}");
+            assert_eq!(sent["record"], digest, "{sent}");
+            assert!(message.len() <= 4087, "{}", message.len());
+        } else {
+            assert_eq!(message, in_the_record, "the journal holds another line");
+            assert_eq!(sha256(message.as_bytes()), digest);
+        }
+        // What journald notes of the sender it has from the kernel and from
+        // `/proc`, and nothing here forges it: the one that sent the line is
+        // the launcher the record names, and its command line, found in the
+        // moment it stayed, says nothing of the cell.
+        assert_eq!(note.field("_UID"), Some(uid().to_string()), "{note:?}");
+        assert_eq!(note.field("_PID"), Some(launcher), "{note:?}");
+        assert_eq!(
+            note.field("_CMDLINE"),
+            Some("rsandbox run".to_string()),
+            "{note:?}"
+        );
+        assert!(
+            note.field("_EXE")
+                .is_some_and(|exe| exe.ends_with("/rsandbox")),
+            "{note:?}"
+        );
+    }
+}
+
+#[test]
+fn no_process_shows_what_a_cell_was_given() {
+    if unavailable().is_some() {
+        return;
+    }
+    let marker = "SWORDFISH-7f3a-given-to-no-one";
+    let child = run(&chain(&[
+        system(),
+        list(&[
+            "--env",
+            &format!("TOKEN={marker}"),
+            "--env",
+            &format!("ANOTHER={marker}"),
+        ]),
+        list(&["--", BIN, "__check", "sleep", "63"]),
+    ]))
+    .piped();
+    assert!(cell_up(child.id()), "the cell never started");
+    // Four processes of the cell are up, and not one of them shows it.
+    assert_eq!(family(child.id()).len(), 4);
+    assert!(
+        hosts_running(marker.as_bytes()).is_empty(),
+        "a process shows what was given: {:?}",
+        hosts_running(marker.as_bytes())
+    );
+    let shown = std::fs::read(format!("/proc/{}/cmdline", child.id())).unwrap();
+    assert!(shown.starts_with(b"rsandbox run\0"), "{shown:?}");
+    assert!(shown[12..].iter().all(|byte| *byte == 0), "{shown:?}");
+    stop(child.id(), "TERM");
+    let status = finish(child);
+    assert_eq!(
+        ended_with(&status),
+        143,
+        "the launcher did not end as asked"
+    );
+}
+
+#[test]
+fn a_plan_says_what_the_cell_could_do() {
+    let dir = scratch("plan");
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    // Read-only grants: nothing to undo.
+    let ran = planned(None, &["--ro", "/usr"]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let said = answer(&ran);
+    assert_eq!(said["posture"], "nothing-to-undo", "{said}");
+    assert_eq!(said["changes"], serde_json::json!([]), "{said}");
+    assert_eq!(said["residue"], serde_json::json!([]), "{said}");
+    assert_eq!(said["verdict"], "allow", "{said}");
+    assert_eq!(said["profile"], serde_json::Value::Null, "{said}");
+    // A grant for writing: the cell could change exactly that.
+    let ran = planned(
+        None,
+        &["--ro", "/usr", "--rw", &at(&work), "--tmpfs", "/scratch"],
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let said = answer(&ran);
+    assert_eq!(said["posture"], "file-reversible", "{said}");
+    assert_eq!(
+        said["changes"],
+        serde_json::json!([{ "path": at(&work), "at": null }]),
+        "{said}"
+    );
+    // A device granted by itself leaves residue.
+    let ran = planned(None, &["--ro", "/usr", "--nodev", "--ro", "/dev/null"]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let said = answer(&ran);
+    assert_eq!(said["posture"], "has-residue", "{said}");
+    assert_eq!(said["residue"], serde_json::json!(["device"]), "{said}");
+    // The network too; and a profile's rule then asks for a person. Nothing
+    // is built, and the exit says why.
+    if network_by_grant() {
+        let ran = planned(None, &["--profile", "build", "--net", "443"]);
+        assert_eq!(ran.code(), 3, "{}", ran.describe());
+        let said = answer(&ran);
+        assert_eq!(said["posture"], "has-residue", "{said}");
+        assert_eq!(said["residue"], serde_json::json!(["network"]), "{said}");
+        assert_eq!(said["verdict"], "needs-a-person", "{said}");
+        assert!(
+            said["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("a person should own")),
+            "{said}"
+        );
+        assert_eq!(said["profile"]["name"], "build", "{said}");
+        let ran = planned(None, &["--profile", "build", "--net", "443", "--approve"]);
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        assert_eq!(answer(&ran)["verdict"], "allow");
+    }
+    // Credentials are named where a grant reaches them, and not where it
+    // does not. What is read of one is its name.
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), b"a key").unwrap();
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("config")).unwrap();
+    std::fs::write(project.join("config/.env"), b"TOKEN=1").unwrap();
+    std::fs::write(project.join(".env.example"), b"TOKEN=1").unwrap();
+    let ran = planned(Some(&home), &["--ro", &at(&home), "--rw", &at(&project)]);
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    let said = answer(&ran);
+    let credentials = said["credentials"].as_array().expect("the credentials");
+    let paths: Vec<&str> = credentials
+        .iter()
+        .map(|credential| credential["path"].as_str().unwrap())
+        .collect();
+    let expected = [at(&home.join(".ssh")), at(&project.join("config/.env"))];
+    let mut sorted = expected.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted, "{said}");
+    assert!(
+        credentials[0]["what"]
+            .as_str()
+            .unwrap()
+            .contains("keys that open other machines"),
+        "{said}"
+    );
+    assert!(
+        credentials[1]["what"]
+            .as_str()
+            .unwrap()
+            .contains("store of environment secrets"),
+        "{said}"
+    );
+    let ran = planned(Some(&home), &["--ro", "/usr"]);
+    assert_eq!(
+        answer(&ran)["credentials"],
+        serde_json::json!([]),
+        "{}",
+        ran.out
+    );
+    // What could not be built is said too.
+    let ran = planned(None, &["--ro", "/no/such/path"]);
+    assert_eq!(ran.code(), 1, "{}", ran.describe());
+    assert!(
+        answer(&ran)["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot grant"))
+    );
+}
+
+#[test]
+fn a_profile_adds_its_grants_and_its_rules_ask_for_a_person() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/bin/sh"]).is_some() {
+        return;
+    }
+    let dir = scratch("profile");
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    // The built-in shell profile: the system's programs, a directory of its
+    // own for a home, and a directory granted beside it.
+    let ran = run(&list(&[
+        "--profile",
+        "shell",
+        "--rw",
+        &at(&work),
+        "--cwd",
+        &at(&work),
+        "--result",
+        "2",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo $HOME; echo hi > out; cat out",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert_eq!(ran.out.trim_end(), "/tmp\nhi", "{}", ran.describe());
+    let line = line_of(&ran);
+    assert_eq!(line["profile"], "shell", "{line}");
+    assert_eq!(line["posture"], "file-reversible", "{line}");
+    assert_eq!(line["approved"], false, "{line}");
+    assert!(line["time_limit"].is_null(), "{line}");
+    assert_eq!(line["max_processes"], 256, "{line}");
+    let grants: Vec<String> = line["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|grant| grant["path"].as_str().unwrap().to_string())
+        .collect();
+    assert!(grants.iter().any(|grant| grant == "/etc"), "{line}");
+    // HOME names a directory of the cell's own, and no home of the host's is in it.
+    let ran = run(&list(&[
+        "--profile",
+        "shell",
+        "--",
+        "/bin/sh",
+        "-c",
+        "ls -A /home",
+    ]))
+    .output();
+    assert_ne!(
+        ran.code(),
+        0,
+        "a home of the host is in the cell: {}",
+        ran.out.trim_end()
+    );
+
+    // A profile that needs a person for a change: nothing runs until one has.
+    let asking = dir.join("asking.json");
+    std::fs::write(
+        &asking,
+        r#"{
+            "description": "For the suite",
+            "ro": ["/usr", "/etc"],
+            "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+            "rules": [
+                {"effect": "require_approval", "posture": ["file-reversible"],
+                 "reason": "A person must know what is changed."}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let file = dir.join("cells.jsonl");
+    let key = a_key("profile-key");
+    let mut args = list(&[
+        "--profile",
+        &at(&asking),
+        "--rw",
+        &at(&work),
+        "--cwd",
+        &at(&work),
+        "--record",
+        &at(&file),
+        "--record-key",
+        &key,
+        "--result",
+        "2",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo ran > ran",
+    ]);
+    let refused = run(&args).output();
+    assert_eq!(refused.code(), 3, "{}", refused.describe());
+    assert!(
+        refused.err.contains("nothing ran")
+            && refused.err.contains("A person must know what is changed")
+            && refused.err.contains("--approve"),
+        "{}",
+        refused.describe()
+    );
+    assert!(!work.join("ran").exists(), "the command ran");
+    // The refused cell is in the record, as refused.
+    let entries = record(&file);
+    let entry = entries.last().unwrap();
+    assert_eq!(entry["ended"], "failed", "{entry}");
+    assert!(
+        entry["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("refused: nothing ran.")),
+        "{entry}"
+    );
+    assert_eq!(entry["profile"], at(&asking), "{entry}");
+    assert_eq!(entry["posture"], "file-reversible", "{entry}");
+    assert_eq!(entry["approved"], false, "{entry}");
+    // Once one has, it runs, and the record says that one did.
+    args.insert(args.len() - 4, "--approve".to_string());
+    let ran = run(&args).output();
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert_eq!(text(&work.join("ran")), "ran\n");
+    let line = line_of(&ran);
+    assert_eq!(line["approved"], true, "{line}");
+    assert_eq!(line["ended"], "exit", "{line}");
+    // A change is what the rule is for: reading alone needs no one.
+    let read_only = run(&list(&[
+        "--profile",
+        &at(&asking),
+        "--ro",
+        &at(&work),
+        "--cwd",
+        &at(&work),
+        "--result",
+        "2",
+        "--",
+        "/bin/sh",
+        "-c",
+        "cat ran",
+    ]))
+    .output();
+    assert_eq!(read_only.code(), 0, "{}", read_only.describe());
+    assert_eq!(read_only.out.trim_end(), "ran");
+    assert_eq!(line_of(&read_only)["posture"], "nothing-to-undo");
+    // A rule that denies is asked of no one.
+    let denying = dir.join("denying.json");
+    std::fs::write(
+        &denying,
+        r#"{
+            "description": "For the suite",
+            "ro": ["/usr", "/etc"],
+            "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+            "rules": [
+                {"effect": "deny", "posture": ["file-reversible"],
+                 "reason": "Nothing is changed on this machine."}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let ran = run(&list(&[
+        "--profile",
+        &at(&denying),
+        "--rw",
+        &at(&work),
+        "--approve",
+        "--result",
+        "2",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo no > denied",
+    ]))
+    .output();
+    assert_eq!(ran.code(), 3, "{}", ran.describe());
+    assert!(
+        ran.err.contains("denies") && ran.err.contains("Nothing is changed"),
+        "{}",
+        ran.describe()
+    );
+    assert!(!work.join("denied").exists());
+    assert_eq!(line_of(&ran)["posture"], "file-reversible");
+    // The built-in profiles ask a person for the network, and only for that.
+    if network_by_grant() {
+        let ran = run(&list(&[
+            "--profile",
+            "workspace",
+            "--net",
+            "443",
+            "--result",
+            "2",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ]))
+        .output();
+        assert_eq!(ran.code(), 3, "{}", ran.describe());
+        assert_eq!(line_of(&ran)["posture"], "has-residue");
+    }
+}
+
+#[test]
+fn the_line_says_what_held_the_cell_and_on_what_machine() {
+    if unavailable().is_some() {
+        return;
+    }
+    let line_with = |extra: &[&str]| {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--result", "2"]),
+            list(extra),
+            list(&["--", BIN, "__check", "exit", "0"]),
+        ]))
+        .output();
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        line_of(&ran)
+    };
+    let line = line_with(&[]);
+    assert_eq!(line["isolation"], "cell", "{line}");
+    let host = &line["host"];
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    assert_eq!(host["kernel"], kernel.trim(), "{line}");
+    assert_eq!(host["architecture"], std::env::consts::ARCH, "{line}");
+    let filter = host["filter"].as_str().expect("the filter's digest");
+    assert!(
+        filter.len() == 64 && filter.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{line}"
+    );
+    // The same cell, the same filter; a cell that shares the network, another.
+    assert_eq!(line_with(&[])["host"]["filter"], filter);
+    let shared = line_with(&["--net"]);
+    assert_ne!(shared["host"]["filter"], filter, "{shared}");
+    // A hypervisor is named only where the machine says there is one.
+    if let Some(name) = host["hypervisor"].as_str() {
+        assert!(!name.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn a_program_cannot_type_into_a_terminal() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "noinject", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // The refusal is the filter's: without it, the requests reach the
+    // descriptor, which is no terminal, and the check fails.
+    if can_unlock() {
+        let ran = checking(&[], "noinject", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
+        assert!(ran.out.contains("was not refused"), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn a_tmpfs_holds_what_its_size_allows_and_no_more() {
+    if unavailable().is_some() {
+        return;
+    }
+    let filled = |extra: &[&str], bytes: &str| {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--result", "2", "--tmpfs", "/scratch"]),
+            list(extra),
+            list(&["--", BIN, "__check", "fill", "/scratch/data", bytes]),
+        ]))
+        .output();
+        let line = line_of_last(&ran);
+        (ran, line)
+    };
+    // 64 MiB by default: three are written, a hundred are not.
+    let (ran, line) = filled(&[], &(3 << 20).to_string());
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(line["tmpfs_size"], 64 << 20, "{line}");
+    let (ran, _) = filled(&[], &(100 << 20).to_string());
+    assert!(!ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("No space left on device"),
+        "{}",
+        ran.describe()
+    );
+    // With a size, that size.
+    let (ran, line) = filled(&["--tmpfs-size", "2M"], &(1 << 20).to_string());
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(line["tmpfs_size"], 2 << 20, "{line}");
+    let (ran, _) = filled(&["--tmpfs-size", "2M"], &(3 << 20).to_string());
+    assert!(!ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("No space left on device"),
+        "{}",
+        ran.describe()
+    );
+    let (ran, _) = filled(&["--tmpfs-size", "128M"], &(100 << 20).to_string());
+    assert!(ran.passed(), "{}", ran.describe());
+    // A cell without a tmpfs says no size.
+    let ran = run(&chain(&[
+        system(),
+        list(&["--result", "2", "--", BIN, "__check", "exit", "0"]),
+    ]))
+    .output();
+    assert!(line_of(&ran)["tmpfs_size"].is_null(), "{}", ran.describe());
+}
+
+/// The line about the cell: the last line of stderr, after what the check
+/// said there.
+fn line_of_last(ran: &Ran) -> serde_json::Value {
+    let text = ran.err.trim_end().lines().last().unwrap_or_default();
+    serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {}", ran.describe()))
 }

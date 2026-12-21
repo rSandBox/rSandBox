@@ -1,0 +1,29 @@
+{
+  "description": "A screen of the cell's own: Xvfb and the X tools of the system, for a program that needs a display, and never the display of the host. DISPLAY names :99, where the recipe starts Xvfb. An hour at the most, and nothing of any user's.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64", "/var/cache/fontconfig"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp",
+    "DISPLAY": ":99"
+  },
+  "pids": 512,
+  "time": 3600,
+  "rules": [
+    {
+      "effect": "require_approval",
+      "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: a person should own that, or give the reading and the reaching out to two cells."
+    },
+    {
+      "effect": "allow",
+      "posture": ["nothing-to-undo", "file-reversible"]
+    },
+    {
+      "effect": "require_approval",
+      "posture": ["has-residue"],
+      "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that."
+    }
+  ]
+}

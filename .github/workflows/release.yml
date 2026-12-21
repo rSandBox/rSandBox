@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
 
-# What a release is: a tag vX.Y.Z on a commit of main that CI has passed, and
-# a static binary built from that tag here, never on a developer's machine.
-# Pushing the tag runs this and publishes. Started by hand (Actions, "Run
-# workflow"), the same run builds, tests, packs and attests, and publishes
+# What a release is: a tag vX.Y.Z on a commit of main that CI has passed, a
+# static binary built from that tag here, never on a developer's machine, and
+# both crates published to crates.io from the same tag, here too. Pushing the
+# tag runs this and publishes. Started by hand (Actions, "Run workflow"), the
+# same run builds, tests, packs and attests, packs the crates, and publishes
 # nothing: that is the rehearsal. See CONTRIBUTING.md, "Releases".
 #
 # Each action is named by the commit its version was at when this was
@@ -32,11 +33,14 @@ jobs:
   binary:
     name: Static x86-64 binary
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - run: rustup target add x86_64-unknown-linux-musl
       - name: The version of the sources
+        id: version
         run: |
           version=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c '
           import json, sys
@@ -45,6 +49,7 @@ jobs:
           ')
           test -n "$version"
           echo "version=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       # A tag is published from: it has to name the version it was given.
       - name: The tag names the version of the sources
         if: github.event_name == 'push'
@@ -88,3 +93,50 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/rsandbox-*.tar.gz dist/SHA256SUMS \
               --verify-tag --title "rSandBox $version" --notes-file notes.md
+
+  # The same version on crates.io, from the same tag, once the binary above
+  # was built and tested from it and its release published. No token is kept
+  # in this repository: crates.io trusts this workflow (Trusted Publishing,
+  # set on each crate for the repository rSandBox/rSandBox, the workflow
+  # release.yml and the environment crates-io), and the action below trades
+  # the run's OpenID Connect identity for a token that is revoked when the
+  # job ends. Started by hand, the job packs both crates and builds what it
+  # packed, and publishes nothing.
+  crates-io:
+    name: Publish to crates.io
+    needs: binary
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write # the identity crates.io trusts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain
+      # Both crates, in the order one depends on the other, each built from
+      # what was packed, against the other as it was packed.
+      - name: Pack both crates and build what was packed
+        run: cargo publish --workspace --locked --dry-run
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: github.event_name == 'push'
+        id: auth
+      # The crate of raw calls first: the launcher depends on it by version,
+      # and Cargo waits until a crate it published can be fetched. A crate
+      # whose version is already there is passed over, so that a run that
+      # failed halfway can be run again.
+      - name: Publish rsandbox-sys, then rsandbox
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          version: ${{ needs.binary.outputs.version }}
+        run: |
+          test -n "$version"
+          for crate in rsandbox-sys rsandbox; do
+            if curl -sSf "https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate" 2>/dev/null \
+                | grep -q "\"vers\":\"$version\""; then
+              echo "$crate $version is on crates.io already"
+            else
+              cargo publish --locked -p "$crate"
+            fi
+          done

@@ -1,0 +1,1 @@
+{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"t2","tool_input":{"command":"rm -rf /tmp/x","timeout":10000}}

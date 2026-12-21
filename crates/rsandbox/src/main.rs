@@ -12,88 +12,40 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("rSandBox is for Linux, and has no code for any other system");
 
+mod apparmor;
+mod bus;
+mod capacity;
 mod cell;
 mod check;
 mod doctor;
+mod gate;
+mod hook;
+mod limits;
+mod mcp;
+mod notice;
 mod platform;
+mod posture;
 mod probe;
+mod profiles;
+mod record;
 mod report;
+mod tls;
+mod usage;
+mod verify;
 
+use rsandbox_sys::linux as sys;
 use std::ffi::OsString;
+use std::io::BufRead;
+use std::path::PathBuf;
 use std::process::ExitCode;
-
-const USAGE: &str = "\
-rsandbox: native, agent-first cells on Linux.
-
-USAGE:
-    rsandbox doctor [--json]     report what this Linux kernel allows a
-                                 confined process to do
-    rsandbox run [GRANTS...] -- COMMAND
-                                 run COMMAND inside a cell that holds only the grants
-    rsandbox --help
-    rsandbox --version
-
-GRANTS:
-    --ro PATH | SRC=DEST         a file or directory the cell may only read
-    --rw PATH | SRC=DEST         one the cell may also change
-    --tmpfs DIR                  an empty memory-backed directory. It is mounted
-                                 with the grants, parents before children: one
-                                 may hold a grant, or hide what a read-only
-                                 grant keeps under it
-    --env KEY=VALUE              a variable of the environment; none are inherited
-    --cwd DIR                    where COMMAND starts; / by default
-    --pids N                     the most processes COMMAND and all it starts may
-                                 run at once; a thread counts. Left to the system
-                                 by default
-    --nodev                      no device files; otherwise null, zero, full, random,
-                                 urandom, the cell's own pseudo-terminals and /dev/shm
-    --net [PORTS]                the host's network: TCP to any port, or only to PORTS,
-                                 a list and ranges as 80,443,8000-8999
-    --listen PORTS               TCP ports the cell may listen on, in the host's network
-    --udp                        UDP datagrams, to and from any port. What the system
-                                 resolver needs to resolve a name
-
-WHAT A CELL IS:
-    It starts from an empty root and holds only what was granted. The kernel
-    confines it; rSandBox has no daemon, needs no privileges and runs no code
-    between the command and the kernel.
-
-    It has a network of its own, with nothing in it but a loopback, sees none
-    of the host's other processes, has no controlling terminal, and inherits
-    nothing but the standard streams. A program is found through the cell's
-    own PATH.
-
-    With the network granted, the cell shares the host's, and nothing goes
-    there that was not granted: only the TCP ports named may be reached, and
-    nothing may listen unless --listen says so, nor send a datagram unless
-    --udp does. No other kind of socket can be made: not netlink, not a packet
-    socket. The user's abstract Unix sockets stay closed, and no connection
-    is started without the call that ports are checked in. Needs Landlock ABI
-    version 6 (Linux 6.12).
-
-    Grants and tmpfs directories are mounted parents before children, whatever
-    the order they are given in. No two share a place, and none is placed on a
-    path that the host keeps as a link.
-
-    A device file works when it is granted by itself. Inside a granted
-    directory, device files are inert: the grant did not name them. One
-    granted read-only is held by Landlock alone, and is refused where that
-    cannot hold.
-
-    The same goes for sockets: what listens on one acts for this user, so a
-    directory granted read-only has its sockets closed. A socket the cell must
-    reach is granted by itself.
-
-    It ends when COMMAND ends, and it ends with its launcher. A request to
-    stop the launcher reaches COMMAND first; ten seconds, or a second
-    request, end it for good.
-
-    Exit codes: 125 when the cell could not be built, 127 when the command
-    could not start, 128 plus the signal when the command was killed, 2 for
-    a mistake in the options.
-";
+use usage::USAGE;
 
 fn main() -> ExitCode {
+    // As every program of the shell: a reader that went away ends the
+    // writing, and this one, without a word. Rust starts programs otherwise,
+    // and a write to a closed pipe would end in a panic, as `doctor | head`
+    // once showed.
+    let _ = sys::signal::set_default(sys::SIGPIPE);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let text = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     match text(0) {
@@ -106,16 +58,44 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("doctor") => doctor::run(text(1)),
+        Some("apparmor") => apparmor::run(&args[1..]),
         // Internal: a probe that must run in a fresh process re-executes itself.
         Some("__probe") => probe::child(text(1), text(2)),
         // Internal: checks the test-suite runs inside a cell.
         Some("__check") => check::run(&args[1..]),
+        // Internal: the program the launcher starts to have one name resolved
+        // for a cell's gate.
+        Some("__resolve") => gate::resolve(),
+        // Internal: the steps a test can break a cell at, one name per line.
+        Some("__points") => {
+            for point in cell::Point::ALL {
+                println!("{} {}", point.name(), point.can_hold());
+            }
+            ExitCode::SUCCESS
+        }
         // Internal: the test-suite stops a launcher by signal.
         Some("__signal") => signal(text(1), text(2)),
         // Internal: the test-suite starts a launcher the way an unlucky
         // caller does.
         Some("__inherited") => inherited(&args[1..]),
         Some("run") => run(&args[1..]),
+        Some("plan") => posture::show(&args[1..]),
+        Some("verify") => verify::show(&args[1..]),
+        Some("digest") => digest(&args[1..]),
+        Some("mcp") => mcp::run(&args[1..]),
+        Some("hook") => match text(1) {
+            Some(harness @ ("claude-code" | "codex")) => hook::run(harness, &args[2..]),
+            Some(other) => {
+                eprintln!(
+                    "rsandbox hook: '{other}' is no harness: claude-code or codex\n\n{USAGE}"
+                );
+                ExitCode::from(2)
+            }
+            None => {
+                eprintln!("rsandbox hook: name the harness: claude-code or codex\n\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         Some(other) => {
             eprintln!("rsandbox: unknown command '{other}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -172,11 +152,93 @@ fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match cell::run(&spec, &command) {
+    match cell::run(spec, &command) {
         Ok(end) => cell::exit(end),
         Err(error) => {
-            eprintln!("rsandbox: cannot build the cell: {error}");
-            ExitCode::from(125)
+            let said = error.to_string();
+            if said
+                .strip_prefix(cell::REFUSED)
+                .is_some_and(|rest| rest.starts_with(": nothing ran."))
+            {
+                // Nothing ran, and a person may change that: not a failure
+                // of the cell, so not 125.
+                eprintln!("rsandbox: {said}");
+                ExitCode::from(3)
+            } else if said.starts_with(gate::CLOSED_ITSELF) {
+                // The cell was built, and was ended: its connections could
+                // not be kept, and it was not left reaching for nothing.
+                eprintln!("rsandbox: {said}");
+                ExitCode::from(125)
+            } else if said.starts_with("cannot write the line about the cell")
+                || said.starts_with("cannot write the record of the cell")
+            {
+                // The cell is not to blame: the lines about it are.
+                eprintln!("rsandbox: {said}");
+                ExitCode::from(125)
+            } else {
+                eprintln!("rsandbox: cannot build the cell: {said}");
+                ExitCode::from(125)
+            }
         }
     }
+}
+
+/// `rsandbox digest`: the keyed digests of values that are known, so that a
+/// record can be looked through for them without the record holding them.
+fn digest(args: &[OsString]) -> ExitCode {
+    let mut key_file: Option<PathBuf> = None;
+    let mut values: Vec<OsString> = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
+        let text = arg.to_string_lossy();
+        match text.strip_prefix("--key=") {
+            Some(file) => key_file = Some(PathBuf::from(file)),
+            None if text == "--key" => {
+                let Some(file) = args.get(index) else {
+                    eprintln!("rsandbox digest: --key needs a file\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                key_file = Some(PathBuf::from(file));
+                index += 1;
+            }
+            None if text.starts_with('-') && !text.is_empty() => {
+                eprintln!("rsandbox digest: unknown option '{text}'\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            None => values.push(arg.clone()),
+        }
+    }
+    let key = match record::Key::load(key_file.as_deref()) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("rsandbox digest: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    // The values may be what a record was kept from holding.
+    let _ = cell::hide_command_line(b"rsandbox digest");
+    let give = |value: &OsString| {
+        let value = value.as_encoded_bytes();
+        println!("{}\targument", key.digest(record::ARGUMENT, value));
+        println!("{}\tenvironment", key.digest(record::ENVIRONMENT, value));
+    };
+    if values.is_empty() {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) if !line.is_empty() => give(&OsString::from(line)),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("rsandbox digest: cannot read the standard input: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    } else {
+        for value in &values {
+            give(value);
+        }
+    }
+    ExitCode::SUCCESS
 }

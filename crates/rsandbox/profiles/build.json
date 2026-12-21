@@ -1,0 +1,28 @@
+{
+  "description": "What compiles and tests: the system's programs, a place to build in that is granted beside it, and room to write under /tmp and /var/tmp. Up to an hour, and 1024 processes at once.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "pids": 1024,
+  "time": 3600,
+  "rules": [
+    {
+      "effect": "require_approval",
+      "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: a person should own that, or give the reading and the reaching out to two cells."
+    },
+    {
+      "effect": "allow",
+      "posture": ["nothing-to-undo", "file-reversible"]
+    },
+    {
+      "effect": "require_approval",
+      "posture": ["has-residue"],
+      "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that."
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "description": "A proof of concept or an exploit, run against a lab target you may test: the system's programs, the code granted beside it, room under /tmp and /var/tmp, and no network unless the command line grants the target. A person approves any network or device; it is refused outright if it could read what is confidential and also reach out. Ten minutes, 256 processes, 2 GiB of memory and two processors at the most.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "tmpfs_size": "512M",
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "pids": 256,
+  "time": 600,
+  "memory": "2G",
+  "cpus": "2",
+  "rules": [
+    {
+      "effect": "deny",
+      "exposure": true,
+      "reason": "A proof of concept is code to distrust: it may not read what is confidential while it can reach out of this machine, which is how it would leak secrets. Grant it a copy of what it needs, or no way out."
+    },
+    {
+      "effect": "allow",
+      "posture": ["nothing-to-undo", "file-reversible"]
+    },
+    {
+      "effect": "require_approval",
+      "posture": ["has-residue"],
+      "reason": "The proof of concept can reach the network, a socket or a device: a person confirms that the target is one they may test."
+    }
+  ]
+}

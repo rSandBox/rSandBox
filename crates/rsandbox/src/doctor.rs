@@ -4,6 +4,7 @@
 //! `rsandbox doctor`: report what this system allows a confined process to do.
 #![forbid(unsafe_code)]
 
+use crate::capacity::Capacity;
 use crate::platform;
 use crate::report::{Report, Status};
 use std::process::ExitCode;
@@ -53,6 +54,53 @@ fn print_table(report: &Report) {
     if unknown > 0 {
         println!("Probes marked \"unknown\" are ones rSandBox does not probe.");
     }
+    print_capacity(&report.capacity);
+}
+
+/// The limits the kernel publishes, and how many cells each lets exist.
+fn print_capacity(capacity: &Capacity) {
+    println!();
+    println!("CAPACITY: cells at once for this user, from the limits the kernel publishes");
+    println!(
+        "{:<28} {:>12} {:>14} {:>12}",
+        "LIMIT", "VALUE", "PER CELL", "CELLS"
+    );
+    for limit in &capacity.limits {
+        println!(
+            "{:<28} {:>12} {:>14} {:>12}",
+            limit.name,
+            limit
+                .value
+                .map_or("no limit".to_string(), |value| value.to_string()),
+            match limit.unit {
+                "namespaces" if limit.per_cell == 1 => "1 namespace".to_string(),
+                unit => format!("{} {unit}", limit.per_cell),
+            },
+            limit
+                .cells
+                .map_or("-".to_string(), |cells| cells.to_string()),
+        );
+    }
+    if capacity.nested {
+        println!(
+            "This runs in a user namespace another program made: the limits of the \
+             namespaces around it apply as well, and cannot be read from here."
+        );
+    }
+    if let (Some(binding), Some(cells)) = (capacity.binding, capacity.cells) {
+        println!();
+        println!("The limit that binds: {binding}, about {cells} cells at once.");
+    } else {
+        println!();
+        println!("No limit read keeps cells from being started: memory decides.");
+    }
+    if let Some(kib) = capacity.memory_available_kib {
+        println!(
+            "Memory the kernel can give: {} MiB. No ceiling is computed from it: what a \
+             cell costs depends on its command.",
+            kib / 1024
+        );
+    }
 }
 
 /// Whether any probe failed outright, used by callers that need a verdict.
@@ -70,6 +118,7 @@ pub fn verdict(report: &Report) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capacity;
 
     fn sample(statuses: &[Status]) -> Report {
         Report {
@@ -86,6 +135,7 @@ mod tests {
                 .iter()
                 .map(|s| crate::report::Probe::new("p", *s, ""))
                 .collect(),
+            capacity: capacity::of(capacity::Values::default()),
         }
     }
 
@@ -100,6 +150,24 @@ mod tests {
             Status::Unknown,
         ]);
         assert_eq!(report.counts(), [2, 1, 1, 2]);
+    }
+
+    #[test]
+    fn the_capacity_is_in_the_json() {
+        let capacity = capacity::of(capacity::Values {
+            threads_max: Some(63_455),
+            ..capacity::Values::default()
+        });
+        let json = serde_json::to_string(&capacity).unwrap_or_default();
+        for held in [
+            "\"binding\":\"kernel.threads-max\"",
+            "\"cells\":15863",
+            "\"per_cell\":4",
+            "\"unit\":\"tasks\"",
+            "\"value\":63455",
+        ] {
+            assert!(json.contains(held), "{json} has no {held}");
+        }
     }
 
     #[test]

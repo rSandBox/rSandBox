@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
+
+# The fuzz targets of the readers of rSandBox (fuzz/). Every target is built
+# and run for half a minute on every pull request, so that none can rot, and
+# for fifteen minutes each every night. The nightly run is the one that goes
+# deep; anything it finds is kept as an artifact of that run.
+name: Fuzz
+
+on:
+  pull_request:
+  schedule:
+    # Every night at 03:17 UTC: a time when nothing else of rSandBox runs.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz the readers
+    runs-on: ubuntu-24.04
+    steps:
+      # Each action by the commit its version names, never by a tag that can
+      # be moved; see CONTRIBUTING.md, "Releases".
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # cargo-fuzz instruments the code with a sanitizer, which needs the
+      # nightly compiler. The program itself is built with stable, and nothing
+      # of this is in a release.
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo test --locked --manifest-path fuzz/Cargo.toml
+      - name: Every target, with the address sanitizer
+        working-directory: fuzz
+        run: |-
+          # A pull request takes half a minute per target; the nightly run
+          # takes fifteen minutes of each.
+          seconds=${{ github.event_name == 'schedule' && 900 || 30 }}
+          for target in fuzz_targets/*.rs; do
+            cargo +nightly fuzz run "$(basename "$target" .rs)" -- -max_total_time="$seconds" -print_final_stats=1
+          done
+      - name: Keep what the fuzzer found
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

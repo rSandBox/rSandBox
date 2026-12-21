@@ -1,0 +1,28 @@
+{
+  "description": "A browser and nothing of any user's: the system's programs, with the fonts, their cache and the certificates where the system keeps them, an empty profile under /tmp, and room there. Start it with --no-sandbox: the cell is the sandbox. Ten minutes at the most. The network is the caller's to grant, and with it --listen: the recipe in docs/tools.md says why.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64", "/var/cache/fontconfig"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "pids": 512,
+  "time": 600,
+  "rules": [
+    {
+      "effect": "require_approval",
+      "exposure": true,
+      "reason": "It could read what is confidential and also reach out of this machine, which is how an injected prompt leaks secrets: a person should own that, or give the reading and the reaching out to two cells."
+    },
+    {
+      "effect": "allow",
+      "posture": ["nothing-to-undo", "file-reversible"]
+    },
+    {
+      "effect": "require_approval",
+      "posture": ["has-residue"],
+      "reason": "A socket, a device or the network is granted, and what they do leaves this machine: a person should own that."
+    }
+  ]
+}

@@ -3,11 +3,11 @@ resolver = "3"
 members = ["crates/rsandbox", "crates/rsandbox-sys"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/rsh1k/rSandBox"
+repository = "https://github.com/rSandBox/rSandBox"
 description = "Native, agent-first cells: programs and agent tool calls confined by the Linux kernel"
 
 # Every crate forbids `unsafe` unless it opts out in its own [lints] table.

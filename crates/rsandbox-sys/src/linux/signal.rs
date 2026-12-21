@@ -66,11 +66,24 @@ pub fn catch(signals: &[libc::c_int]) -> io::Result<Saved> {
         WRITER.store(writer, Ordering::SeqCst);
         READER.store(reader, Ordering::SeqCst);
     }
+    install(signals, receive as *const () as libc::sighandler_t)
+}
+
+/// Be let alone by each of `signals`: a call that would raise one answers
+/// with an error instead, as a write into a pipe or a socket that nobody
+/// reads answers `EPIPE`. What was in place is returned, for [`restore`].
+/// The calling process must have one thread, as with [`catch`].
+pub fn ignore(signals: &[libc::c_int]) -> io::Result<Saved> {
+    install(signals, libc::SIG_IGN)
+}
+
+/// Give each of `signals` the disposition `how`, and say what was in place.
+fn install(signals: &[libc::c_int], how: libc::sighandler_t) -> io::Result<Saved> {
     let mut saved = Vec::with_capacity(signals.len());
     for &signal in signals {
         // SAFETY: a zeroed sigaction is a valid value: no flags, an empty mask.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = receive as *const () as libc::sighandler_t;
+        action.sa_sigaction = how;
         // SAFETY: the mask of a valid, writable sigaction is a valid signal set.
         unsafe { libc::sigemptyset(&mut action.sa_mask) };
         // SAFETY: a zeroed sigaction is a valid value for the kernel to fill.
@@ -187,14 +200,9 @@ pub fn unblock_all() -> io::Result<()> {
     mask(libc::SIG_UNBLOCK, None)
 }
 
-/// Block until at least one caught signal has arrived, then forget them all.
+/// Wait until at least one caught signal has arrived, then forget them all.
 pub fn wait() -> io::Result<()> {
-    let reader = READER.load(Ordering::SeqCst);
-    if reader < 0 {
-        return Err(io::Error::other(
-            "no signal was caught before waiting for one",
-        ));
-    }
+    let reader = caught_pipe()?;
     let mut poller = libc::pollfd {
         fd: reader,
         events: libc::POLLIN,
@@ -211,11 +219,71 @@ pub fn wait() -> io::Result<()> {
             return Err(error);
         }
     }
+    drain();
+    Ok(())
+}
+
+/// Wait until a caught signal arrives, or any of `waits` is ready, for
+/// `timeout` milliseconds at the most, or for good with `-1`. Each of `waits`
+/// says afterwards what is ready for it, and the answer says whether to look
+/// at the signals, which [`take_all`] names.
+///
+/// A signal that arrives while nothing else is ready ends the wait as it does
+/// for [`wait`], and its byte is read off the pipe here in the same way. A
+/// caller that has no other descriptor to wait for wants [`wait`].
+pub fn wait_with(waits: &mut [super::gate::Wait<'_>], timeout: i32) -> io::Result<bool> {
+    let reader = caught_pipe()?;
+    let mut pollers: Vec<libc::pollfd> = std::iter::once(libc::pollfd {
+        fd: reader,
+        events: libc::POLLIN,
+        revents: 0,
+    })
+    .chain(waits.iter().map(super::gate::Wait::asked))
+    .collect();
+    // SAFETY: `pollers` holds exactly as many valid pollfd as the count
+    // says. The call writes one revents to each and reads the rest.
+    let ready = unsafe { libc::poll(pollers.as_mut_ptr(), pollers.len() as libc::nfds_t, timeout) };
+    let arrived = if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        // A caught signal ended the wait: its handler has written its byte
+        // by the time the call gives up, and set its bit in the mask.
+        true
+    } else {
+        pollers[0].revents & libc::POLLIN != 0
+    };
+    for (wait, poller) in waits.iter_mut().zip(pollers.iter().skip(1)) {
+        wait.note(poller.revents);
+    }
+    if arrived {
+        drain();
+    }
+    Ok(arrived)
+}
+
+/// The read end of the pipe of caught signals, for the calls that wait on
+/// it. It stays open for as long as this process does.
+fn caught_pipe() -> io::Result<libc::c_int> {
+    let reader = READER.load(Ordering::SeqCst);
+    if reader < 0 {
+        return Err(io::Error::other(
+            "no signal was caught before waiting for one",
+        ));
+    }
+    Ok(reader)
+}
+
+/// Read the pipe of caught signals empty, so that it never fills and what a
+/// handler writes is never held up: what arrived is kept in the mask that
+/// [`take_all`] gives, and never in the bytes.
+fn drain() {
+    let reader = READER.load(Ordering::SeqCst);
     let mut sink = [0u8; 256];
     // SAFETY: `sink` is a valid, writable buffer and the descriptor is the
     // read end of a non-blocking pipe, so the loop ends at the last byte.
     while unsafe { libc::read(reader, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
-    Ok(())
 }
 
 /// The bit of `signal` in the mask [`take_all`] gives.
