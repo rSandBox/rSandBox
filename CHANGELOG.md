@@ -8,10 +8,12 @@ for macOS.
 
 ## 0.2.0
 
-20 December 2026. The release that turns rSandBox from a cell launcher into
-a way to govern AI agents: it says what a tool call could do before it runs,
-stops the calls that could leak secrets, keeps a tamper-evident record of
-every cell, and plugs into agent harnesses. **0.1.0 and 0.1.1 are superseded;
+21 December 2026. The release that turns rSandBox from a cell launcher into
+a way to govern AI agents and a research sandbox for security work: it says
+what a tool call could do before it runs, stops the calls that could leak
+secrets, keeps a tamper-evident record of every cell that says how the cell
+was held, runs proofs of concept and packages under profiles made for them,
+and plugs into agent harnesses. **0.1.0 and 0.1.1 are superseded;
 both 0.1.1 crates are yanked on crates.io.** Upgrade with:
 
 ```console
@@ -21,7 +23,7 @@ $ cargo install --locked rsandbox
 ### Upgrading from 0.1.x
 
 Everything a 0.1.x command line did, it still does, with one deliberate
-exception:
+exception, and one change to the record:
 
 * **A cell that could reach confidential data and also has a way out is now
   refused** before anything runs, with exit code `3`. Confidential data is a
@@ -34,6 +36,9 @@ exception:
   "lethal trifecta" of agent security, closed by default. Before upgrading,
   run your command lines through `rsandbox plan`: any that say
   `"exposed": true` need one of the two.
+* **Records are shape 2.** 0.2.0 verifies the records 0.1.x wrote. The
+  lines it writes say `"schema": 2`, which `rsandbox verify` of 0.1.x
+  refuses rather than misreads: verify them with 0.2.0.
 
 ### New
 
@@ -42,12 +47,13 @@ exception:
   confidential data the cell could reach, its ways out, and whether it holds
   both. Profiles take `"confidential": [...]` and rules take
   `"exposure": true|false`. The result line and the record say `exposed`.
-  Every built-in profile asks a person before an exposed cell runs.
+  The six general profiles ask a person before an exposed cell runs; `poc`
+  and `package` refuse it.
 * **`rsandbox plan`.** Without building anything, says what a cell could
   change (`nothing-to-undo`, `file-reversible` or `has-residue`), the
   credentials it could reach, its exposure, and what its profile's rules
   decide.
-* **Profiles and rules.** `--profile shell|build|workspace|browser|desktop|device`
+* **Profiles and rules.** `--profile shell|build|workspace|browser|desktop|device|poc|package`
   or `--profile FILE`: a reviewed set of grants plus rules on a cell's
   posture and exposure. A rule allows, needs a person (exit `3` unless
   `--approve`), or denies (exit `3` whatever anyone says).
@@ -145,13 +151,16 @@ way, are in [docs/history](docs/history/0.2.0-development-notes.md).
 
 ### Tested
 
-* **298 tests**, in debug and release builds and one at a time, on kernel
+* **320 tests**, in debug and release builds and one at a time, on kernel
   6.18 (WSL2, x86-64), and on kernel 7.0 (GitHub's runners) by continuous
-  integration before this release. 14 of them drive the exposure guard,
-  and 7 the memory and processor limits, through the binary.
-* **Eight fuzz targets**, on every pull request and every night. Before
+  integration before this release. 15 of them drive the exposure guard,
+  and 7 the memory and processor limits, through the binary. The cells'
+  suites also run on Ubuntu 24.04 with AppArmor's restriction on and the
+  profile of `rsandbox apparmor` loaded.
+* **Nine fuzz targets**, on every pull request and every night. Before
   this release the `profile` and `hook` targets ran about two million
-  inputs each against the exposure rules, and found nothing.
+  inputs each against the exposure rules, `bus` two million and `tls`
+  seven million, and found nothing.
 * Compiles with Rust 1.85.0, and on all 35 Linux targets the Rust toolchain
   publishes. Both crates were packed and built from the package with
   `cargo publish --dry-run`.

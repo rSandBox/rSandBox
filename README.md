@@ -1,8 +1,9 @@
 # rSandBox
 
-**Run AI-agent tool calls inside kernel-enforced cells on Linux.** A cell
-holds only what you grant it: files, a working directory, the network by port
-or by name. The Linux kernel enforces that. There is no daemon, no container
+**The Research SandBox.** Run AI agents, proofs of concept and untrusted
+packages inside kernel-enforced cells on Linux, and keep a record of what each
+one reached. A cell holds only what you grant it: files, a working directory,
+the network by port or by name. The Linux kernel enforces that. There is no daemon, no container
 image and no virtual machine. A cell starts in about 3 ms. rSandBox is a single
 static binary written in Rust.
 
@@ -70,6 +71,23 @@ What it gives an agent platform:
   hooks for Claude Code and Codex, and a plain command line for everything
   else.
 
+What it gives a security researcher: **scope outside the model, evidence
+outside the agent.**
+
+- **Scope the agent cannot talk its way out of.** The gate allows the names
+  and ranges you grant and nothing else, refuses private and metadata
+  addresses behind a public name, and checks that a TLS tunnel goes to the
+  server it was opened for.
+- **Profiles for the work.** `poc` runs a proof of concept against a lab
+  target, with a person confirming the target; `package` installs a package
+  and shows every host its scripts tried to reach
+  ([Security research](#security-research)).
+- **Evidence a reviewer can check.** Every cell and every connection is a
+  line in a hash-chained record, with the kernel, the hypervisor and the
+  filter it ran under.
+- **Honest limits.** A cell shares the host's kernel. The
+  [threat model](docs/threat-model.md) says when to run it inside a VM.
+
 rSandBox is for Linux only. It has no features for Windows or macOS, and no
 graphical interface.
 
@@ -79,7 +97,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 298 tests; every input reader fuzzed (eight targets) on every pull
+- 320 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
 Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on crates.io.

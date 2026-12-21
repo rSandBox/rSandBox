@@ -27,15 +27,15 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 19,886, with 121 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,367 hand-written, with 24 unit tests, and 1,377 generated | 122 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 3,764, 81 tests | none |
-| `tests/gate.rs` | 1,598, 15 tests: the gate, from the outside | none |
+| `rsandbox` | 21,183, with 135 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 3,519 hand-written, with 26 unit tests, and 1,394 generated | 122 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 3,876, 84 tests | none |
+| `tests/gate.rs` | 1,730, 17 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
 | `tests/tools.rs` | 1,491, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
-| `tests/exposure.rs` | 481, 14 tests: the exposure guard, through the binary | none |
+| `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
 | `tests/limits.rs` | 212, 7 tests: memory and processor limits, through the binary | none |
-| `fuzz/` | 1,134, eight targets | none |
+| `fuzz/` | 1,201, nine targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
@@ -338,11 +338,12 @@ drift; a test fails when a module of the program is missing there.
 | `parse` | the options of `rsandbox run`, as the arguments with a NUL between them | no input panics the launcher; what is read is a cell that makes sense: a command, the paths that have to be absolute, a limit of at least a second, port lists in order |
 | `capacity` | the limits of `rsandbox doctor`, eight bytes each | the tightest first, the one that binds is the first, none says it lets fewer cells through |
 | `verify` | a record: any bytes, and records seeded with a whole one, a broken line and a cut-off end | no input panics the reader; a record it finds whole has as many lines as the text holds, each naming a cell and following the one before; the digest it says is last is the SHA-256 of the bytes of the last line, and as a witness it is satisfied; a witness that names another digest is never satisfied |
-| `profile` | a profile: any bytes, and the six built-in ones, one with a mistake, one with a rule that denies, one that asks for a person, and one with a mark and rules for exposure | whatever is read as a profile has rules a profile may hold; judged over every posture, every kind of residue and both exposures, its rules decide the same way every time: a cell is denied where a rule for it denies; allowed where a person approved; asked for a person where it is exposed and no rule names exposure, or where a rule asks; and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
+| `profile` | a profile: any bytes, and the eight built-in ones, one with a mistake, one with a rule that denies, one that asks for a person, and one with a mark and rules for exposure | whatever is read as a profile has rules a profile may hold; judged over every posture, every kind of residue and both exposures, its rules decide the same way every time: a cell is denied where a rule for it denies; allowed where a person approved; asked for a person where it is exposed and no rule names exposure, or where a rule asks; and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
 | `mcp` | one message of a client of the server, as any bytes, and lines seeded with a whole request of each revision | no input panics the server's reader; the answer is one message on one line: an error by one of five codes (a version not spoken says which ones are), or a result in the shape of its own revision and no other; a job is answered in the protocol its request was in, and never is `initialize` the newest one |
 | `hook` | one request of a harness before a tool call, as any bytes, over four cells (a plain one, one that needs a person, one that denies) and both harnesses | no input panics the hook; the answer is one of three: nothing, where the call is not the shell tool's; the same command wrapped in the grants of the hook, with the shell and nothing else changed; or one sentence, with no line break in it, that ends the call. A cell its profile denies is never answered with a command, and one that needs a person is simply allowed by no harness, and asked of only one that can be asked |
 | `gate` | what a caller says with `--reach` and what a cell says to the gate: any bytes, and 75 seeds. The first byte says which reader the rest is for | no input panics the gate's readers; a rule read whole is said as it was spelled and grants what it says and nothing else; an address is on the public internet exactly where tables of the target's own, the IANA registries', say it is, whatever way it is written; a reader that says a request is whole says so of it and of whatever is added after it, and waits for its beginnings, every one of a short head; a request carried as it is goes on with a first line in the form a server takes from one of its own, its fields as they came, and a body read past one way only; `Host` is the place the request asks for |
 | `bus` | one message from the systemd user manager, as any bytes, and seeded with an answer to the launcher's call, an error, and the answer to `Hello` | no input panics the reader, which refuses a message over 1 MiB or nested deeper than 64 before it reads it; a message it reads has a kind, a serial and a body no longer than it said; the launcher's own call for a scope, read back, is the call that was written |
+| `tls` | the first bytes of a tunnel opened by name, as any bytes, and seeded with a hello that names a server, one cut across records, one that names none, and one with many extensions | no input panics the reader, which holds at most 64 KiB; a name it reads is one the gate's rules could name, in lower case; once it has decided, more bytes after the same ones do not change its answer |
 
 Each built-in profile is a seed of the `profile` target, as its file holds
 it, and a test of the fuzz crate fails when a profile ships without its seed

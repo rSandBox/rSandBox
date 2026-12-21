@@ -253,9 +253,9 @@ person, with no way to ask one, refuses: exit code 3 and one sentence, and
 nothing runs. An agent-first tool has no dialog to pop up; the harness that
 called it is where the question goes, and `--approve` is its word that a
 person answered. A rule with the effect `deny` refuses whatever anyone says.
-No built-in profile grants a home directory, a socket, the network or a
-device: a caller that needs one names it, and the rule then asks for a
-person.
+No built-in profile grants a home directory, a socket or a device, and only
+`package` reaches the network, through its gate to the registries: a caller
+that needs more names it, and the rule then asks for a person.
 
 **Built in 0.2.0: the exposure guard.** Prompt injection leaks a secret when
 one context holds private data, untrusted input and a way out. An agent

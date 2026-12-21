@@ -3,25 +3,97 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-**Status on 20 December 2026: version 0.2.0.** Phase 0 and the network by
-port were released as 0.1.0. The five steps agreed with the owner on 17
-December 2026 are released as 0.2.0, with the exposure guard on top: (1) the
-wall-clock limit of phase 5, the capacity of a machine in `rsandbox doctor`
-([scale.md](scale.md)), and the hardening of the suite; (2) phase 1 whole,
-but undo and the signature of a record; (3) every agent platform
-([integrations.md](integrations.md)); (4) the host's tools
-([tools.md](tools.md)); and (5) the network by name through a gate
-([architecture](architecture.md), section 6). Each phase says what would
-show that it is finished.
+**Status on 21 December 2026: version 0.2.0.** rSandBox is the Research
+SandBox: a local layer that runs AI agents, proofs of concept and untrusted
+packages in cells whose reach is set outside the model, and leaves a record
+of every run that someone else can check. In short: **scope outside the
+model, evidence outside the agent.** The order below comes from the research
+of 20 December 2026 on what security researchers lack (its report is kept
+outside the repository): scope and evidence first, because no other
+sandbox offers them; agent operations second, because they bring users;
+observation third and a kernel of its own last, because they are the most
+work, and until then the cases that need them run rSandBox inside a VM
+([threat-model.md](threat-model.md)).
 
-**The direction from 0.2.0 on is [direction.md](direction.md):** BSD's
-design built in Rust on top of the cells (jails, unveil, pledge, Capsicum,
-ZFS-style snapshots, DTrace-style receipts), a microVM tier for the riskiest
-calls, and five pillars: consequence-aware execution, the exposure guard
-(built in 0.2.0), transactional effects, per-call isolation, and signed
-receipts. Its six phases supersede the order of the phases below where the
-two differ; the phases below stay as the record of what each part means and
-what would show it is finished.
+[direction.md](direction.md) holds the design underneath: BSD's ideas built
+in Rust on the cells (jails, unveil, pledge, Capsicum, ZFS-style snapshots,
+DTrace-style receipts) and five pillars. The phases after the releases are
+the record of how 0.1 and 0.2 were built, and what showed each part was
+finished.
+
+## 0.2.0: an honest foundation (released)
+
+Built on the five steps agreed on 17 December 2026 and the exposure guard
+(the phases below), with what security research needs first:
+
+* The gate checks that a tunnel opened by name speaks TLS to that name, and
+  refuses private, link-local and metadata ranges unless they are granted.
+* Every line of the record says how the cell was held: `isolation`, the
+  kernel, the architecture, the hypervisor or container, and the digest of
+  the filter. Lines are shape 2.
+* `rsandbox apparmor`, for Ubuntu 24.04 and later, tested there with the
+  restriction on.
+* A threat model for users, with when to use a VM.
+* The profiles `poc` and `package`.
+* The filter refuses the requests that type into a terminal; `--tmpfs-size`.
+* Memory and processor limits through cgroup v2.
+
+## 0.3: scope and evidence
+
+* **Rules of engagement.** A file that states an engagement: who
+  authorized it, until when, the targets by name and range, the ports, what
+  is out of scope. Every cell is checked against it before it runs, names
+  are pinned to the addresses they resolved to when it was signed, and the
+  record carries its digest.
+* **Signed records.** Each line signed with Ed25519 by a key of the
+  launcher's, in the form of in-toto attestations, so that a reader who was
+  not there can check who ran what under which scope. Optionally, an RFC
+  3161 timestamp and the head of the chain sent off the host.
+* **A filter that denies by default.** An allow list of system calls,
+  widened per profile where a tool needs more, in place of the deny list.
+* **Tripwires and holds.** Decoy credentials in a cell that end it, and
+  hold the next cell for a person, when they are read or used.
+* **An egress canary for `plan`.** A check that the cell's way out is
+  where `plan` says it is.
+* **The suite on arm64** in continuous integration.
+
+Finished when: a cell outside its engagement is refused before it runs; a
+record verifies offline with a public key alone; and the deny-by-default
+filter runs every recipe of [tools.md](tools.md).
+
+## 0.4: agent operations
+
+* **An MCP proxy for other security servers**, so that an agent's calls to
+  third-party tools (scanners, CAPE or Joe Sandbox, threat-intelligence
+  services) run in cells and land in the same record.
+* **Transactional workspaces.** A writable grant taken as a copy, with a
+  report of the files dropped and changed, and commit or roll back.
+* **Credentials at the edge.** Secrets the gate adds to requests for the
+  hosts that need them, with a certificate authority per cell, so that no
+  secret is readable inside it.
+* **More research profiles,** and exports: STIX, MISP, SARIF and an evidence
+  bundle.
+* **A sandbox provider for AISI's Inspect toolkit,** beside its Docker,
+  Kubernetes and Proxmox ones.
+
+## 0.5: observation
+
+* **System calls, observed** through seccomp's user notification, without
+  privileges and without eBPF, and a wrapper for `rr` to record and replay.
+* **Network laboratory modes:** a sinkhole, packet capture, interception of
+  TLS for the hosts granted, and replay.
+* **A reproduction mode** that runs a record's cell again and attests what
+  came of it.
+
+## 1.0: tiers
+
+* **A microVM tier** (libkrun or rust-vmm) under the same policy, gate and
+  record, for live malware and kernel exploits.
+* Cedar for policy; Landlock's rules for namespaces and capabilities (ABI
+  12) where the kernel has them; anchoring records in a transparency log.
+
+With one or two developers this is about nine to thirteen months of work
+after 0.2.0: 1.0 around the end of 2027.
 
 ## Phase 0: the cell (done)
 
@@ -54,7 +126,7 @@ Make a cell legible to the tools that already govern agents.
   and `rsandbox undo CELL` to put it back, drilled on a copy before it is
   reported as held.
 * **Done, in the source:** profiles, `--profile shell`, `build`, `workspace`,
-  `browser`, `desktop` or `device`, or a JSON file of the same shape, and
+  `browser`, `desktop`, `device`, `poc` or `package`, or a JSON file of the same shape, and
   rules on posture; exit code 3 when a rule would need a person and there is
   none to ask.
 * **To do:** the signature of each line of a record.
@@ -169,9 +241,10 @@ the gate's listeners and none of the host's; and every connection is a
 line, whole under `rsandbox verify`, with a copy in journald. `curl`,
 `pip`, `npm` and Python's `urllib`, which know nothing of rSandBox, reached
 through the gate from cells: `pip` and `npm` from a registry of the suite's
-own, and by hand from pypi.org and from registry.npmjs.org. Not done,
-and said in the README's "Known limits": a rule names an address,
-not what a shared server serves, and no datagram is carried.
+own, and by hand from pypi.org and from registry.npmjs.org. In 0.2.0 a
+tunnel opened by name must speak TLS to that name. Not done, and said in the
+README's "Known limits": what is inside TLS is not read, and no datagram is
+carried.
 
 When the kernel's rules for UDP ports reach a release (Landlock ABI 10), `--udp`
 takes ports as `--net` does.
@@ -287,9 +360,9 @@ their records say so.
 Version 0.1.0 was released on 17 December 2026: a working prototype, one
 static binary for x86-64 Linux, built from the tag by the release workflow
 ([changelog](../CHANGELOG.md)). Version 0.1.1 followed the same day, with no
-change to the program. Version 0.2.0 was released on 20 December 2026, with
-the five steps above and the exposure guard; 0.1.1 was yanked on crates.io
-the same day. From 0.2.0 on, the release workflow publishes both crates to
+change to the program. Version 0.2.0 was released on 21 December 2026, with
+the five steps above, the exposure guard and the foundation for security
+research; 0.1.1 was yanked on crates.io the same day. From 0.2.0 on, the release workflow publishes both crates to
 crates.io from the tag, so a GitHub release and a crates.io version are one
 tree. The suite has not run on machines that are not virtual. Until the bare
 metal, everything here is a prototype, and the documents say so.
@@ -301,3 +374,8 @@ metal, everything here is a prototype, and the documents say so.
 * **A daemon, an image, a virtual machine.**
 * **An interface, an address or a route of a cell's own on the host's
   network.** They need privileges the launcher does not have.
+* **eBPF, or a helper that runs as root, in the core.**
+* **A profile for live malware that runs without a VM tier.** A cell
+  shares the kernel; such a profile would promise what it cannot hold.
+* **Windows or macOS guests, and interactive analysis with a graphical
+  interface.** Other tools do these; rSandBox hands off to them.
