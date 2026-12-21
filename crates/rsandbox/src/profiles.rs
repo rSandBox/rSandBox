@@ -39,6 +39,8 @@ pub fn built_in() -> &'static [(&'static str, &'static str)] {
         ("browser", include_str!("../profiles/browser.json")),
         ("desktop", include_str!("../profiles/desktop.json")),
         ("device", include_str!("../profiles/device.json")),
+        ("poc", include_str!("../profiles/poc.json")),
+        ("package", include_str!("../profiles/package.json")),
     ]
 }
 
@@ -74,6 +76,10 @@ pub struct Profile {
     /// Variables of the cell's environment.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Places the cell may reach through its gate, as `--reach` takes them;
+    /// added to the ones the command line names.
+    #[serde(default)]
+    pub reach: Vec<String>,
     /// The most processes the cell may run at once, where the command line
     /// names none.
     #[serde(default)]
@@ -163,6 +169,10 @@ pub fn read(text: &str, named: &str) -> Result<Profile, String> {
         crate::limits::cpus("cpus", cpus)
             .map_err(|error| format!("the profile '{named}', in 'cpus': {error}"))?;
     }
+    for rule in &profile.reach {
+        crate::gate::Rule::parse(rule)
+            .map_err(|error| format!("the profile '{named}', in 'reach': {error}"))?;
+    }
     Ok(profile)
 }
 
@@ -196,6 +206,7 @@ impl Profile {
             tmpfs,
             tmpfs_size,
             env,
+            reach,
             pids,
             nodev,
             time,
@@ -238,6 +249,12 @@ impl Profile {
             if spec.time_limit.is_none() {
                 spec.time_limit = Some(time);
             }
+        }
+        for rule in reach {
+            let rule = crate::gate::Rule::parse(&rule).map_err(|error| said("reach", error))?;
+            spec.reach
+                .get_or_insert_with(crate::gate::Rules::default)
+                .take(rule);
         }
         if let (Some(size), None) = (tmpfs_size, spec.tmpfs_size) {
             spec.tmpfs_size = Some(
@@ -363,33 +380,36 @@ mod tests {
                     "{name} grants {source}"
                 );
             }
-            // A person is asked before residue, and for nothing else.
-            let asking = spec
-                .rules
-                .iter()
-                .find(|rule| rule.effect == Effect::RequireApproval && rule.exposure.is_none())
-                .unwrap();
-            assert!(asking.is_for(&reading(Posture::HasResidue)));
-            assert!(!asking.is_for(&reading(Posture::FileReversible)));
-            assert!(!asking.is_for(&reading(Posture::NothingToUndo)));
-            // And before a cell that is exposed, whatever its posture, with a
-            // reason that says why; never before one that is not.
-            let exposure = spec
-                .rules
-                .iter()
-                .find(|rule| rule.exposure == Some(true))
-                .unwrap();
-            assert_eq!(exposure.effect, Effect::RequireApproval, "{name}");
-            assert!(
-                exposure
-                    .reason
-                    .as_deref()
-                    .is_some_and(|why| why.contains("leaks"))
-            );
-            let mut exposed = reading(Posture::HasResidue);
-            exposed.exposure.exposed = true;
-            assert!(exposure.is_for(&exposed));
-            assert!(!exposure.is_for(&reading(Posture::HasResidue)));
+            // The research profiles decide for themselves (the test after this).
+            if !RESEARCH.contains(name) {
+                // A person is asked before residue, and for nothing else.
+                let asking = spec
+                    .rules
+                    .iter()
+                    .find(|rule| rule.effect == Effect::RequireApproval && rule.exposure.is_none())
+                    .unwrap();
+                assert!(asking.is_for(&reading(Posture::HasResidue)));
+                assert!(!asking.is_for(&reading(Posture::FileReversible)));
+                assert!(!asking.is_for(&reading(Posture::NothingToUndo)));
+                // And before a cell that is exposed, whatever its posture, with a
+                // reason that says why; never before one that is not.
+                let exposure = spec
+                    .rules
+                    .iter()
+                    .find(|rule| rule.exposure == Some(true))
+                    .unwrap();
+                assert_eq!(exposure.effect, Effect::RequireApproval, "{name}");
+                assert!(
+                    exposure
+                        .reason
+                        .as_deref()
+                        .is_some_and(|why| why.contains("leaks"))
+                );
+                let mut exposed = reading(Posture::HasResidue);
+                exposed.exposure.exposed = true;
+                assert!(exposure.is_for(&exposed));
+                assert!(!exposure.is_for(&reading(Posture::HasResidue)));
+            }
             // The same text, read as a file, is the same profile.
             let path = std::env::temp_dir().join(format!(
                 "rsandbox-profile-{name}-{}.json",
@@ -402,10 +422,83 @@ mod tests {
         }
     }
 
+    /// The profiles for security research: code to distrust.
+    const RESEARCH: [&str; 2] = ["poc", "package"];
+
+    #[test]
+    fn the_research_profiles_refuse_exposure_and_bound_everything() {
+        for name in RESEARCH {
+            let mut spec = empty();
+            load(name).unwrap().apply(name, &mut spec).unwrap();
+            // Exposure is refused, not put to a person.
+            let exposure = spec
+                .rules
+                .iter()
+                .find(|rule| rule.exposure == Some(true))
+                .unwrap();
+            assert_eq!(exposure.effect, Effect::Deny, "{name}");
+            assert!(
+                exposure
+                    .reason
+                    .as_deref()
+                    .is_some_and(|why| why.contains("leak"))
+            );
+            // Every limit is set.
+            assert!(spec.time_limit.is_some(), "{name}");
+            assert!(spec.max_processes > 0, "{name}");
+            assert!(spec.limits.memory.is_some(), "{name}");
+            assert!(spec.limits.cpu.is_some(), "{name}");
+            assert!(spec.tmpfs_size.is_some(), "{name}");
+            // Residue of a socket or a device is put to a person.
+            let mut socket = reading(Posture::HasResidue);
+            socket.residue = vec!["socket"];
+            let (verdict, _) = crate::posture::judge(&socket, &spec.rules, false);
+            assert_eq!(verdict, crate::posture::Verdict::NeedsAPerson, "{name}");
+        }
+        // A proof of concept reaches nothing unless the command line says so.
+        let mut poc = empty();
+        load("poc").unwrap().apply("poc", &mut poc).unwrap();
+        assert!(poc.reach.is_none() && poc.network.is_none());
+        // A package reaches the registries alone, by name, on 443.
+        let mut package = empty();
+        load("package")
+            .unwrap()
+            .apply("package", &mut package)
+            .unwrap();
+        let rules = package.reach.as_ref().unwrap().said();
+        assert_eq!(
+            rules,
+            [
+                "registry.npmjs.org:443",
+                "pypi.org:443",
+                "files.pythonhosted.org:443",
+                "crates.io:443",
+                "proxy.golang.org:443",
+                "sum.golang.org:443",
+                "rubygems.org:443",
+            ]
+        );
+        // Its network, which is its purpose, is not put to a person.
+        let mut network = reading(Posture::HasResidue);
+        network.residue = vec!["network"];
+        let (verdict, _) = crate::posture::judge(&network, &package.rules, false);
+        assert_eq!(verdict, crate::posture::Verdict::Allow);
+    }
+
+    #[test]
+    fn a_rule_of_reach_in_a_profile_must_be_one() {
+        let refused = read(
+            r#"{"description": "x", "reach": ["example.com:99999"]}"#,
+            "x",
+        )
+        .unwrap_err();
+        assert!(refused.contains("in 'reach'"), "{refused}");
+    }
+
     #[test]
     fn what_is_not_a_profile_says_so() {
         assert!(load("no-such-profile").unwrap_err().contains(
-            "is neither a built-in profile (shell, build, workspace, browser, desktop, device)"
+            "is neither a built-in profile (shell, build, workspace, browser, desktop, device, poc, package)"
         ));
         let path = std::env::temp_dir().join(format!(
             "rsandbox-profile-mistake-{}.json",
@@ -444,6 +537,7 @@ mod tests {
             tmpfs: vec!["rel".to_string()],
             tmpfs_size: None,
             env: BTreeMap::new(),
+            reach: Vec::new(),
             pids: None,
             nodev: false,
             time: None,
@@ -468,6 +562,7 @@ mod tests {
             tmpfs: Vec::new(),
             tmpfs_size: None,
             env,
+            reach: Vec::new(),
             pids: None,
             nodev: false,
             time: None,
@@ -494,6 +589,7 @@ mod tests {
             tmpfs: Vec::new(),
             tmpfs_size: None,
             env: BTreeMap::new(),
+            reach: Vec::new(),
             pids: Some(500),
             nodev: true,
             time: Some(600),

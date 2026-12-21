@@ -221,7 +221,8 @@ The names in the record today are rSandBox's own.
 
 Grants on a command line are complete but long. **Built:** a profile that
 names them once — `--profile shell`, `build` or `workspace`; `browser`,
-`desktop` or `device` for the host's tools ([tools.md](tools.md)) — or a JSON
+`desktop` or `device` for the host's tools ([tools.md](tools.md)); `poc` or
+`package` for security research ([threat-model.md](threat-model.md)) — or a JSON
 file of the same shape; and rules that read the posture of section 4. This is
 the built-in `build`, as its file holds it, its description cut:
 

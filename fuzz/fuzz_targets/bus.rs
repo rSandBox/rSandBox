@@ -13,7 +13,10 @@ use libfuzzer_sys::fuzz_target;
 use rsandbox_fuzz::bus;
 
 fuzz_target!(|data: &[u8]| {
-    if let Some(head) = data.get(..16).and_then(|head| <&[u8; 16]>::try_from(head).ok()) {
+    if let Some(head) = data
+        .get(..16)
+        .and_then(|head| <&[u8; 16]>::try_from(head).ok())
+    {
         if let Ok(total) = bus::length(head) {
             assert!(total <= bus::MESSAGE_AT_MOST);
         }

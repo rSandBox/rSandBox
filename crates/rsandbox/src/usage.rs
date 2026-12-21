@@ -69,9 +69,10 @@ GRANTS:
                                  HTTPS_PROXY and ALL_PROXY. Not with --net, --listen
                                  or --udp
     --profile NAME | FILE        start from a profile's grants and add the rest: a
-                                 built-in one (shell, build, workspace, or browser,
-                                 desktop or device for the host's tools) or a JSON
-                                 file of the same shape
+                                 built-in one (shell, build, workspace; browser,
+                                 desktop or device for the host's tools; poc or
+                                 package for security research) or a JSON file of
+                                 the same shape
     --approve                    a person approved what the profile asks a person to
                                  approve. Without it such a cell is refused: nothing
                                  runs, and the exit is 3

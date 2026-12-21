@@ -1646,3 +1646,85 @@ fn a_tunnel_to_a_name_speaks_tls_only_to_the_server_it_was_opened_to() {
     let verified = plain(&["verify", &record]);
     assert_eq!(verified.code(), 0, "{}", verified.describe());
 }
+
+/// Whether memory and processor limits can be kept here, as a profile that
+/// sets them needs. Fails where they must be.
+fn limits_here() -> bool {
+    let out = Command::new(EXE)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let probe = report["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|probe| probe["name"] == "cell limits (--memory, --cpus)")
+        .expect("doctor reports the limits")
+        .clone();
+    if probe["status"] == "ok" {
+        return true;
+    }
+    assert!(
+        std::env::var_os("RSANDBOX_REQUIRE_LIMITS").is_none(),
+        "limits are required here, and doctor says: {}",
+        probe["detail"]
+    );
+    eprintln!("skipped: no limits on this machine: {}", probe["detail"]);
+    false
+}
+
+#[test]
+fn the_package_profile_reaches_the_registries_alone_and_keeps_every_refusal() {
+    if unavailable().is_some() || !limits_here() {
+        return;
+    }
+    let dir = scratch("package");
+    let key = at(&dir.join("key"));
+    let record = at(&dir.join("record"));
+    // What a package's script asks for beyond the registries is refused,
+    // before any resolver hears of it, and kept.
+    let ran = run(&chain(&[
+        list(&[
+            "--ro",
+            &format!("{EXE}={BIN}"),
+            "--profile",
+            "package",
+            "--record",
+            &record,
+            "--record-key",
+            &key,
+        ]),
+        list(&["--", BIN, "__check", "gate-socks", "collect.example", "443"]),
+    ]))
+    .output();
+    assert_eq!(note(&ran, "gate-socks"), "code=2");
+    let lines: Vec<serde_json::Value> = text(Path::new(&record))
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a line of the record"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let (refused, entry) = (&lines[0], &lines[1]);
+    assert_eq!(refused["kind"], "connection", "{refused}");
+    assert_eq!(refused["name"], "collect.example", "{refused}");
+    assert_eq!(refused["ended"], "refused", "{refused}");
+    assert_eq!(refused["sent"], 0, "{refused}");
+    assert_eq!(entry["profile"], "package", "{entry}");
+    assert_eq!(entry["memory_limit"], 4u64 << 30, "{entry}");
+    assert_eq!(entry["tmpfs_size"], 2u64 << 30, "{entry}");
+    let rules: Vec<&str> = entry["gate"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| rule.as_str().unwrap())
+        .collect();
+    assert!(rules.contains(&"pypi.org:443"), "{entry}");
+    assert!(rules.contains(&"registry.npmjs.org:443"), "{entry}");
+    // A registry's name on another port is not a registry.
+    let ran = run(&chain(&[
+        list(&["--ro", &format!("{EXE}={BIN}"), "--profile", "package"]),
+        list(&["--", BIN, "__check", "gate-socks", "pypi.org", "80"]),
+    ]))
+    .output();
+    assert_eq!(note(&ran, "gate-socks"), "code=2");
+}

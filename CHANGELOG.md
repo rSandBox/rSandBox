@@ -80,6 +80,13 @@ exception:
   about how the cell ended; every cell has a 256-bit id (`RSANDBOX_CELL`);
   `rsandbox doctor` says how many cells this machine holds, which kernel
   limit binds first, and whether memory and processor limits can be kept.
+* **Profiles for security research.** `poc` runs a proof of concept or an
+  exploit against a lab target: no network unless granted, a person
+  approves any residue, and bounded time, processes, memory and processors.
+  `package` installs and runs a package: through the gate it reaches only
+  the registries of npm, PyPI, crates.io, Go and RubyGems, and every other
+  place its scripts ask for is refused and recorded. Both refuse an exposed
+  cell outright. A profile can now hold gate rules (`reach`).
 * **`rsandbox apparmor`** prints the AppArmor profile that lets rSandBox
   build cells on Ubuntu 24.04 and later, where only programs with a profile
   may create user namespaces. It allows `userns` and confines nothing else,

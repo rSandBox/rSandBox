@@ -331,11 +331,52 @@ one, `--profile FILE` for your own JSON. Grants on the command line add to it.
 | `browser` | a headless browser, or anything that draws text | 512 processes, 10 minutes |
 | `desktop` | a program that needs a display (Xvfb inside the cell) | 512 processes, 1 hour |
 | `device` | a program that uses a device granted by name | 512 processes |
+| `poc` | a proof of concept or exploit against a lab target you may test | 256 processes, 10 minutes, 2 GiB, 2 processors |
+| `package` | installing and running a package from a public registry | 512 processes, 15 minutes, 4 GiB, 2 processors |
 
-All six grant `/usr` and `/etc` read-only, an empty `/tmp`, a `PATH` and
-`HOME=/tmp`. **No profile grants a home directory, a socket, the network or a
-device;** the caller names those. Every built-in profile asks for a person
-before a cell with residue, and before an exposed cell.
+All eight grant `/usr` and `/etc` read-only, an empty `/tmp`, a `PATH` and
+`HOME=/tmp`. **No profile grants a home directory, a socket or a device,**
+and only `package` reaches the network: the registries, through the gate.
+The first six ask a person before a cell with residue and before an exposed
+cell. `poc` and `package` treat what runs as code to distrust: an exposed
+cell is refused outright, and `--approve` does not lift that. They set
+memory and processor limits, so they need a delegated cgroup (see
+Requirements).
+
+### Security research
+
+**A proof of concept against a lab target.** The cell reaches the target
+and nothing else, and a person confirms the target is theirs to test:
+
+```console
+$ rsandbox run --profile poc --ro "$PWD/poc=/poc" --cwd /poc \
+    --reach 10.0.5.20:8443 --record poc.jsonl --approve -- python3 exploit.py
+```
+
+Without `--approve` the cell is refused before anything runs, and says why.
+Given confidential data and a way out, it is refused even with `--approve`.
+
+**What a package does when it is installed.** The gate lets the package
+manager reach its registry, refuses every other place the install scripts
+ask for, and keeps both in the record:
+
+```console
+$ rsandbox run --profile package --rw "$PWD=/work" --cwd /work \
+    --record pkg.jsonl -- pip download --no-deps -d /work six
+```
+
+Lines of the record, shortened (measured on WSL2, 2026-12-21):
+
+```text
+connect pypi.org:443               closed   tls=pypi.org                sent 2444  received 15290
+connect files.pythonhosted.org:443 closed   tls=files.pythonhosted.org  sent 3125  received 22283
+```
+
+A script that phones home gets `403` from the gate, and its line says
+`refused`, with "no rule of the gate names example.com:443". The registries
+are npm's, PyPI's, crates.io's, Go's and RubyGems'; add your own with
+`--reach`. [docs/threat-model.md](docs/threat-model.md) says when a cell is
+not enough and a VM is needed.
 
 A profile file:
 
@@ -362,7 +403,8 @@ Fields: `description`; `ro`, `rw`, `tmpfs` (absolute paths, `SRC=DEST`
 allowed, nothing expanded); `ro_if_there` (granted only where the system has
 the directory and it is not a link into `/usr`); `env`; `pids`, `time`,
 `memory`, `cpus`, `tmpfs_size` and `nodev` (used where the command line
-names none); `confidential`; `rules`.
+names none); `reach` (rules as `--reach` takes them, added to the command
+line's); `confidential`; `rules`.
 A misspelt field makes the file invalid rather than quietly granting nothing.
 
 A rule has an `effect` (`allow`, `require_approval`, `deny`) and may narrow

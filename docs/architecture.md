@@ -1509,8 +1509,8 @@ Reading the posture costs about 0.2 ms with `/usr` and `/etc` granted
 A profile is a named set of grants to start from, so that a policy is one
 word on a command line: `--profile NAME` for a built-in one, `--profile FILE`
 for a JSON file of the same shape. Whatever else is said on the command line
-adds to it. Six are built in, each a reviewed list — three for work, and
-three for the host's tools (section 18):
+adds to it. Eight are built in, each a reviewed list — three for work,
+three for the host's tools (section 18), and two for security research:
 
 | Profile | Grants | Bounds |
 |---|---|---|
@@ -1520,6 +1520,8 @@ three for the host's tools (section 18):
 | `browser` | as `build`, and the cache of the system's fonts where it has one | 512 processes, ten minutes |
 | `desktop` | as `browser`, and `DISPLAY=:99` | 512 processes, an hour |
 | `device` | `/usr`, `/etc`, an empty `/tmp` and `/var/tmp`, a `PATH`, `HOME=/tmp` | 512 processes |
+| `poc` | as `build`, with tmpfs directories of 512 MiB | 256 processes, ten minutes, 2 GiB, two processors |
+| `package` | as `build`, with tmpfs directories of 2 GiB, and through the gate the registries of npm, PyPI, crates.io, Go and RubyGems on 443 | 512 processes, fifteen minutes, 4 GiB, two processors |
 
 Where a system keeps `/bin`, `/sbin`, `/lib` and `/lib64` as directories of
 their own they are granted too (`ro_if_there`); where it keeps them as links
@@ -1529,14 +1531,22 @@ one system has and another has not, or keeps in a place of its own: the cache
 of the system's fonts, `/var/cache/fontconfig` on most, which `browser` and
 `desktop` grant — without it a program that draws text reads every font of
 the system again at each start (section 18). `HOME=/tmp` is a directory of
-the cell's own: **no profile grants a home directory, a socket, the network,
-or a device.**
+the cell's own: **no profile grants a home directory, a socket or a
+device**, and only `package` reaches the network, through its gate.
+
+`poc` and `package` are for code to distrust, and their rules say so: a
+cell that is exposed is denied, which `--approve` does not lift. `poc` puts
+any residue to a person, who confirms that the target is one they may
+test; `package` puts a socket or a device to a person, and lets its own
+network, which is its purpose, go.
 
 A profile file is JSON with the fields `description`, `ro`, `ro_if_there`,
-`rw`, `tmpfs`, `env`, `pids`, `nodev`, `time` and `rules`. Paths are absolute
-and nothing in them is expanded. `pids`, `time` and `nodev` stand in for the
-options of those names only where the command line names none: a limit said
-on the command line is not replaced. A field that is misspelt makes the file
+`rw`, `tmpfs`, `tmpfs_size`, `env`, `reach`, `pids`, `nodev`, `time`,
+`memory`, `cpus`, `confidential` and `rules`. Paths are absolute and nothing
+in them is expanded. `pids`, `time`, `memory`, `cpus`, `tmpfs_size` and
+`nodev` stand in for the options of those names only where the command line
+names none: a limit said on the command line is not replaced. The rules of
+`reach` are added to those of `--reach`. A field that is misspelt makes the file
 no profile (`deny_unknown_fields`), rather than a profile that quietly grants
 nothing.
 

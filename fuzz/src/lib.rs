@@ -12,6 +12,8 @@
 //! test below says so when one is not.
 #![deny(unsafe_code)]
 
+#[path = "../../crates/rsandbox/src/apparmor.rs"]
+pub mod apparmor;
 #[path = "../../crates/rsandbox/src/bus.rs"]
 pub mod bus;
 #[path = "../../crates/rsandbox/src/capacity.rs"]
@@ -72,9 +74,9 @@ mod declared {
         assert_eq!(
             modules,
             [
-                "bus", "capacity", "cell", "check", "doctor", "gate", "hook", "limits", "main",
-                "mcp", "notice", "platform", "posture", "probe", "profiles", "record", "report",
-                "tls", "usage", "verify",
+                "apparmor", "bus", "capacity", "cell", "check", "doctor", "gate", "hook", "limits",
+                "main", "mcp", "notice", "platform", "posture", "probe", "profiles", "record",
+                "report", "tls", "usage", "verify",
             ],
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );
@@ -106,7 +108,10 @@ mod declared {
     fn every_seed_of_the_bus_is_a_message() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/bus");
         let mut seeds = 0;
-        for entry in std::fs::read_dir(dir).expect("the seeds of the bus").flatten() {
+        for entry in std::fs::read_dir(dir)
+            .expect("the seeds of the bus")
+            .flatten()
+        {
             let bytes = std::fs::read(entry.path()).expect("a seed");
             let read = super::bus::parse(&bytes)
                 .unwrap_or_else(|why| panic!("{}: {why}", entry.path().display()));
@@ -138,6 +143,9 @@ mod declared {
         assert!(seeds >= 4);
         // The seeds are what the writer of the tests writes.
         let named = std::fs::read(format!("{dir}/named")).expect("the seed named");
-        assert_eq!(named, super::tls::written(Some("example.com"), &[], 1 << 14));
+        assert_eq!(
+            named,
+            super::tls::written(Some("example.com"), &[], 1 << 14)
+        );
     }
 }

@@ -479,3 +479,48 @@ fn run_looks_for_files_of_secrets_only_when_the_cell_holds_a_way_out() {
     assert!(err.contains(&env_file), "{err}");
     assert!(!Path::new(&marker).exists(), "the command ran");
 }
+
+#[test]
+fn the_research_profiles_refuse_exposure_outright() {
+    let scratch = Scratch::new("research");
+    let home = scratch.dir("home");
+    let data = scratch.dir("data");
+    let secret = scratch.dir("data/secret");
+    // A proof of concept with the network; a package, whose gate is a way
+    // out of its own.
+    for args in [
+        vec!["--profile", "poc", "--net", "443"],
+        vec!["--profile", "package"],
+    ] {
+        let mut all = args.clone();
+        all.extend(["--ro", &data, "--confidential", &secret]);
+        let (code, json) = plan(Path::new(&home), &all);
+        assert_eq!(code, 3, "{args:?}: {json}");
+        assert_eq!(json["verdict"], "deny", "{args:?}: {json}");
+        let reason = json["reason"].as_str().unwrap();
+        assert!(reason.contains("leak"), "{args:?}: {reason}");
+        // A person cannot approve it either.
+        all.push("--approve");
+        let (code, json) = plan(Path::new(&home), &all);
+        assert_eq!(code, 3, "{args:?}: {json}");
+        assert_eq!(json["verdict"], "deny", "{args:?}");
+    }
+    // Without confidential data, a package runs, and a proof of concept that
+    // reaches out needs a person to say its target may be tested.
+    let (code, json) = plan(Path::new(&home), &["--profile", "package", "--ro", &data]);
+    assert_eq!(
+        (code, &json["verdict"]),
+        (0, &serde_json::json!("allow")),
+        "{json}"
+    );
+    let (code, json) = plan(
+        Path::new(&home),
+        &["--profile", "poc", "--ro", &data, "--net", "443"],
+    );
+    assert_eq!(code, 3, "{json}");
+    assert_eq!(json["verdict"], "needs-a-person", "{json}");
+    assert!(
+        json["reason"].as_str().unwrap().contains("may test"),
+        "{json}"
+    );
+}

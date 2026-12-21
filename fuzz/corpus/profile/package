@@ -1,0 +1,36 @@
+{
+  "description": "A package from a public registry, installed and run to see what it does: the system's programs, a directory granted beside it, room under /tmp and /var/tmp, and through the gate only the registries of npm, PyPI, crates.io, Go and RubyGems. Every other place its scripts ask for is refused, and kept in the record with --record. It is refused outright if it could read what is confidential; a person approves a socket or a device. Fifteen minutes, 512 processes, 4 GiB of memory and two processors at the most.",
+  "ro": ["/usr", "/etc"],
+  "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
+  "tmpfs": ["/tmp", "/var/tmp"],
+  "tmpfs_size": "2G",
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp"
+  },
+  "reach": [
+    "registry.npmjs.org:443",
+    "pypi.org:443",
+    "files.pythonhosted.org:443",
+    "crates.io:443",
+    "proxy.golang.org:443",
+    "sum.golang.org:443",
+    "rubygems.org:443"
+  ],
+  "pids": 512,
+  "time": 900,
+  "memory": "4G",
+  "cpus": "2",
+  "rules": [
+    {
+      "effect": "deny",
+      "exposure": true,
+      "reason": "A package runs its author's code as it is installed: it may not read what is confidential while it can reach out of this machine, which is how it would leak secrets."
+    },
+    {
+      "effect": "require_approval",
+      "residue": ["socket", "device"],
+      "reason": "A socket or a device is granted, and what a package does through it acts outside the cell: a person should own that."
+    }
+  ]
+}
