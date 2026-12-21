@@ -151,7 +151,7 @@ way, are in [docs/history](docs/history/0.2.0-development-notes.md).
 
 ### Tested
 
-* **320 tests**, in debug and release builds and one at a time, on kernel
+* **321 tests**, in debug and release builds and one at a time, on kernel
   6.18 (WSL2, x86-64), and on kernel 7.0 (GitHub's runners) by continuous
   integration before this release. 15 of them drive the exposure guard,
   and 7 the memory and processor limits, through the binary. The cells'

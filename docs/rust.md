@@ -27,12 +27,12 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,183, with 135 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox` | 21,221, with 136 unit tests | none: `#![forbid(unsafe_code)]` in every file |
 | `rsandbox-sys` | 3,519 hand-written, with 26 unit tests, and 1,394 generated | 122 blocks, each with a `// SAFETY:` comment |
 | `tests/cell.rs` | 3,876, 84 tests | none |
 | `tests/gate.rs` | 1,730, 17 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
-| `tests/tools.rs` | 1,491, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
+| `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
 | `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
 | `tests/limits.rs` | 212, 7 tests: memory and processor limits, through the binary | none |
 | `fuzz/` | 1,201, nine targets | none |

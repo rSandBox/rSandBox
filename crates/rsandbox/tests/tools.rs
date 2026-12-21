@@ -557,11 +557,14 @@ fn cargo_builds_offline_with_the_registry_of_the_host_read_only() {
         "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
          [dependencies]\nlibc = \"0.2\"\n",
     );
+    // The program uses what it depends on: cargo warns of a dependency that
+    // is not used, and nothing but the program's own line may be printed.
     put(
         &dir,
         "hello/src/main.rs",
         "fn main() {\n    \
-          println!(\"built with cargo in a cell, on a {} machine\", std::env::consts::ARCH);\n}\n",
+          println!(\"built with cargo in a cell, on a {} machine\", std::env::consts::ARCH);\n    \
+          std::process::exit(libc::EXIT_SUCCESS);\n}\n",
     );
 
     // The toolchain is the system's own where its sysroot is under /usr, and
@@ -968,9 +971,10 @@ fn a_browser_with_the_network_runs_once_listen_is_granted() {
     }
 
     // With --listen it runs. Any port serves, for the browser binds a TCP
-    // port of its own not.
+    // port of its own not; one above those a system keeps for itself
+    // (net.ipv4.ip_unprivileged_port_start), which a cell may not be granted.
     let ran = cell
-        .and(&["--listen", "9"])
+        .and(&["--listen", "49151"])
         .run(&started(browser, &["--dump-dom", "about:blank"]))
         .ended(0, "the browser with the network and --listen");
     assert_eq!(

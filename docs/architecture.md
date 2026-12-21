@@ -1120,7 +1120,7 @@ source.
 
 ## 13. How it is tested
 
-320 tests, run in debug and in release builds and one at a time, on
+321 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:

@@ -2096,8 +2096,21 @@ fn map_ids(uid: u32, gid: u32) -> io::Result<()> {
 }
 
 fn write(path: &str, text: &str) -> io::Result<()> {
-    std::fs::write(path, text)
-        .map_err(|error| io::Error::other(format!("cannot write {path}: {error}")))
+    std::fs::write(path, text).map_err(|error| said_mapping(path, &error))
+}
+
+/// What a write of a map that failed says. Where the kernel refused it, the
+/// namespace was made but this user may not use it, as Ubuntu's AppArmor
+/// does to a program without a profile, and the sentence says what to do.
+/// The check is made here, on the kernel's own error: once the error is put
+/// in a sentence its number is gone.
+fn said_mapping(path: &str, error: &io::Error) -> io::Error {
+    let said = io::Error::other(format!("cannot write {path}: {error}"));
+    if matches!(error.raw_os_error(), Some(sys::EPERM) | Some(sys::EACCES)) {
+        io::Error::other(said_namespaces(&said))
+    } else {
+        said
+    }
 }
 
 /// End this process when `parent` ends, unless that already happened.
@@ -2123,13 +2136,7 @@ fn build(plan: &mut Plan, launcher: sys::Process) -> io::Result<()> {
         enter_namespaces(plan.network.is_some())
     })?;
     step(Point::MapIds, "mapping the launcher's user", || {
-        map_ids(uid, gid).map_err(|error| {
-            if matches!(error.raw_os_error(), Some(sys::EPERM) | Some(sys::EACCES)) {
-                io::Error::other(said_namespaces(&error))
-            } else {
-                error
-            }
-        })
+        map_ids(uid, gid)
     })?;
     // The cell's name is its own from here on: what a program in it says of
     // itself can be joined to its record by it, and the host's name is not
@@ -3384,6 +3391,37 @@ mod tests {
 
     fn words(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_map_the_kernel_refuses_says_what_to_do() {
+        // As Ubuntu's AppArmor refuses a program without a profile: the
+        // namespace is made, and the write of its first map is refused.
+        for number in [sys::EPERM, sys::EACCES] {
+            let said = said_mapping(
+                "/proc/self/setgroups",
+                &io::Error::from_raw_os_error(number),
+            )
+            .to_string();
+            assert!(
+                said.starts_with("cannot write /proc/self/setgroups: "),
+                "{said}"
+            );
+            assert!(
+                said.contains("does not let the user create namespaces"),
+                "{said}"
+            );
+        }
+        let said = said_mapping(
+            "/proc/self/uid_map",
+            &io::Error::from(io::ErrorKind::NotFound),
+        )
+        .to_string();
+        assert!(
+            said.starts_with("cannot write /proc/self/uid_map: "),
+            "{said}"
+        );
+        assert!(!said.contains("namespaces"), "{said}");
     }
 
     #[test]
