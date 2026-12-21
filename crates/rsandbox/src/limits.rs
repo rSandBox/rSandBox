@@ -76,6 +76,32 @@ impl Limits {
 /// An amount of memory as `--memory` takes it: a number of bytes, or of
 /// kibibytes, mebibytes, gibibytes or tebibytes, as `512M` or `2G`.
 pub fn memory(option: &str, text: &str) -> Result<u64, String> {
+    let bytes = amount(option, text)?;
+    if bytes < MEMORY_AT_LEAST {
+        return Err(format!(
+            "{option} '{text}' is too little: a cell needs at least 4M, below which not even \
+             a shell starts"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The size of each tmpfs of a cell, as `--tmpfs-size` takes it: an amount
+/// of memory as `--memory` takes it, of more than none. The kernel takes a
+/// size of 0 as no limit at all, so that is refused.
+pub fn tmpfs_size(option: &str, text: &str) -> Result<u64, String> {
+    let bytes = amount(option, text)?;
+    if bytes == 0 {
+        return Err(format!(
+            "{option} '{text}' is no size: the kernel would take it as no limit at all. \
+             Leave it out for 64M"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// An amount of memory, of any size.
+fn amount(option: &str, text: &str) -> Result<u64, String> {
     let wrong = || {
         format!(
             "{option} takes an amount of memory, as 512M or 2G (K, M, G and T are powers \
@@ -97,16 +123,9 @@ pub fn memory(option: &str, text: &str) -> Result<u64, String> {
         "T" | "t" => 40,
         _ => return Err(wrong()),
     };
-    let bytes = number
+    number
         .checked_mul(1 << shift)
-        .ok_or_else(|| format!("{option} '{text}' is more memory than can be counted"))?;
-    if bytes < MEMORY_AT_LEAST {
-        return Err(format!(
-            "{option} '{text}' is too little: a cell needs at least 4M, below which not even \
-             a shell starts"
-        ));
-    }
-    Ok(bytes)
+        .ok_or_else(|| format!("{option} '{text}' is more memory than can be counted"))
 }
 
 /// A number of processors as `--cpus` takes it, as `2` or `0.5`, in

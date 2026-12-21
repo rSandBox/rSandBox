@@ -67,6 +67,10 @@ pub struct Profile {
     /// Empty directories of the cell's own.
     #[serde(default)]
     pub tmpfs: Vec<String>,
+    /// The most each of them may hold, as `--tmpfs-size` takes it, where the
+    /// command line names none.
+    #[serde(default)]
+    pub tmpfs_size: Option<String>,
     /// Variables of the cell's environment.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -151,6 +155,10 @@ pub fn read(text: &str, named: &str) -> Result<Profile, String> {
         crate::limits::memory("memory", memory)
             .map_err(|error| format!("the profile '{named}', in 'memory': {error}"))?;
     }
+    if let Some(size) = &profile.tmpfs_size {
+        crate::limits::tmpfs_size("tmpfs_size", size)
+            .map_err(|error| format!("the profile '{named}', in 'tmpfs_size': {error}"))?;
+    }
     if let Some(cpus) = &profile.cpus {
         crate::limits::cpus("cpus", cpus)
             .map_err(|error| format!("the profile '{named}', in 'cpus': {error}"))?;
@@ -186,6 +194,7 @@ impl Profile {
             ro_if_there,
             rw,
             tmpfs,
+            tmpfs_size,
             env,
             pids,
             nodev,
@@ -229,6 +238,12 @@ impl Profile {
             if spec.time_limit.is_none() {
                 spec.time_limit = Some(time);
             }
+        }
+        if let (Some(size), None) = (tmpfs_size, spec.tmpfs_size) {
+            spec.tmpfs_size = Some(
+                crate::limits::tmpfs_size("tmpfs_size", &size)
+                    .map_err(|e| said("tmpfs_size", e))?,
+            );
         }
         if let (Some(memory), None) = (memory, spec.limits.memory) {
             spec.limits.memory =
@@ -275,6 +290,7 @@ mod tests {
         Spec {
             grants: Vec::new(),
             tmpfs: Vec::new(),
+            tmpfs_size: None,
             env: Vec::new(),
             cwd: PathBuf::from("/"),
             dev: true,
@@ -426,6 +442,7 @@ mod tests {
             ro_if_there: Vec::new(),
             rw: Vec::new(),
             tmpfs: vec!["rel".to_string()],
+            tmpfs_size: None,
             env: BTreeMap::new(),
             pids: None,
             nodev: false,
@@ -449,6 +466,7 @@ mod tests {
             ro_if_there: Vec::new(),
             rw: Vec::new(),
             tmpfs: Vec::new(),
+            tmpfs_size: None,
             env,
             pids: None,
             nodev: false,
@@ -474,6 +492,7 @@ mod tests {
             ro_if_there: vec!["/no/such/dir/anywhere/at/all".to_string()],
             rw: Vec::new(),
             tmpfs: Vec::new(),
+            tmpfs_size: None,
             env: BTreeMap::new(),
             pids: Some(500),
             nodev: true,

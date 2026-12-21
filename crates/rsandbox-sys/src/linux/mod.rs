@@ -19,7 +19,7 @@ pub mod syscalls;
 use std::ffi::CStr;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 /// `CLONE_NEWUSER`: a new user namespace.
 pub const CLONE_NEWUSER: libc::c_int = libc::CLONE_NEWUSER;
@@ -413,6 +413,48 @@ pub fn socket_of(domain: libc::c_int, kind: libc::c_int) -> io::Result<OwnedFd> 
 /// A stream socket of `domain`, and nothing more.
 pub fn stream_socket(domain: libc::c_int) -> io::Result<OwnedFd> {
     socket_of(domain, libc::SOCK_STREAM)
+}
+
+/// The `ioctl` request that puts a byte into a terminal's input, as if it
+/// had been typed.
+// The C library types a request as it likes: an unsigned long with glibc, an
+// int with musl.
+#[allow(clippy::unnecessary_cast)]
+pub const TIOCSTI: u64 = libc::TIOCSTI as u64;
+/// The `ioctl` request of the Linux console, one of whose forms pastes the
+/// console's selection into its input.
+// The C library types a request as it likes: an unsigned long with glibc, an
+// int with musl.
+#[allow(clippy::unnecessary_cast)]
+pub const TIOCLINUX: u64 = libc::TIOCLINUX as u64;
+/// The `ioctl` request that reads a terminal's settings: one any program
+/// may make.
+// The C library types a request as it likes: an unsigned long with glibc, an
+// int with musl.
+#[allow(clippy::unnecessary_cast)]
+pub const TCGETS: u64 = libc::TCGETS as u64;
+
+/// Make the `ioctl` request `request` on `fd`, with a pointer to one byte,
+/// as a program typing into a terminal does. The request goes to the kernel
+/// whole, as a full register, upper half included: the kernel reads only the
+/// lower 32 bits of it, and a filter that read more could be passed.
+pub fn terminal_request(fd: BorrowedFd<'_>, request: u64) -> io::Result<()> {
+    let byte = b'x';
+    // SAFETY: the descriptor is borrowed, so open for the call; the third
+    // argument points at one byte that lives across the call, and the
+    // requests a caller makes read at most one byte through it.
+    let made = unsafe {
+        libc::syscall(
+            libc::SYS_ioctl,
+            fd.as_raw_fd(),
+            request as libc::c_ulong,
+            std::ptr::addr_of!(byte),
+        )
+    };
+    if made < 0 {
+        return Err(last_error());
+    }
+    Ok(())
 }
 
 /// Listen on a stream socket of the internet family that was never bound, as
@@ -1392,6 +1434,7 @@ mod tests {
             assert_eq!(Call::OpenTree.number(), libc::SYS_open_tree);
             assert_eq!(Call::Clone3.number(), libc::SYS_clone3);
             assert_eq!(Call::Clone.number(), libc::SYS_clone);
+            assert_eq!(Call::Ioctl.number(), libc::SYS_ioctl);
             assert_eq!(Call::IoUringSetup.number(), libc::SYS_io_uring_setup);
             assert_eq!(
                 Call::LandlockCreateRuleset.number(),

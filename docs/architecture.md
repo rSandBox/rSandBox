@@ -151,7 +151,11 @@ connects for it and carries the bytes (section 6).
     older kernels the one mount, and a read-only grant with mounts under it is
     refused).
 17. **Close the sockets of a directory granted read-only** (section 6).
-18. **Mount the tmpfs directories**: 64 MB each, `nosuid`, `nodev`, mode 1777.
+18. **Mount the tmpfs directories**: 64 MB each, or what `--tmpfs-size`
+    says, `nosuid`, `nodev`, mode 1777. A size of 0, which the kernel takes
+    as no limit, is refused. What a tmpfs holds is memory, charged to the
+    cell's cgroup where it has one, so `--memory` bounds all of them
+    together.
 19. **Give the cell its `/dev`**, unless `--nodev`: the five device files bound
     from the host, a `devpts` of the cell's own, the links programs expect
     around them, and a `/dev/shm` of its own.
@@ -302,6 +306,16 @@ call number:
   kernel that is newer than the table may have a call rSandBox does not know;
   the cell cannot make it.
 * **The x32 table** on x86-64: a call through it is killed.
+* **`ioctl` with `TIOCSTI` or `TIOCLINUX`** answers `EPERM`, on any
+  descriptor. The first puts a byte into a terminal's input as if typed; one
+  form of the second pastes the console's selection there. A program holding
+  the terminal its cell was started from could type a command into the shell
+  that started it, to run outside the cell once it ends. The kernel already
+  refuses `TIOCSTI` on a terminal that is not the caller's controlling one,
+  and the cell has a session of its own (step 22); the filter holds whatever
+  the kernel's version or its `dev.tty.legacy_tiocsti`. The request is read
+  from the lower 32 bits of its argument alone, as the kernel reads it: a
+  filter that compared all 64 could be passed by setting the upper half.
 * **Where the network is the host's** (section 6): `socket` is looked at by
   family, type and protocol, and every family but four answers `EACCES`;
   `listen` answers `EPERM` without `--listen`; `sendto`, `sendmsg` and

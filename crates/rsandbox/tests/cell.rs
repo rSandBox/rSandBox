@@ -3799,3 +3799,78 @@ fn the_line_says_what_held_the_cell_and_on_what_machine() {
         assert!(!name.is_empty(), "{line}");
     }
 }
+
+#[test]
+fn a_program_cannot_type_into_a_terminal() {
+    if unavailable().is_some() {
+        return;
+    }
+    let ran = cell(&[], "noinject", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // The refusal is the filter's: without it, the requests reach the
+    // descriptor, which is no terminal, and the check fails.
+    if can_unlock() {
+        let ran = checking(&[], "noinject", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
+        assert!(ran.out.contains("was not refused"), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn a_tmpfs_holds_what_its_size_allows_and_no_more() {
+    if unavailable().is_some() {
+        return;
+    }
+    let filled = |extra: &[&str], bytes: &str| {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--result", "2", "--tmpfs", "/scratch"]),
+            list(extra),
+            list(&["--", BIN, "__check", "fill", "/scratch/data", bytes]),
+        ]))
+        .output();
+        let line = line_of_last(&ran);
+        (ran, line)
+    };
+    // 64 MiB by default: three are written, a hundred are not.
+    let (ran, line) = filled(&[], &(3 << 20).to_string());
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(line["tmpfs_size"], 64 << 20, "{line}");
+    let (ran, _) = filled(&[], &(100 << 20).to_string());
+    assert!(!ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("No space left on device"),
+        "{}",
+        ran.describe()
+    );
+    // With a size, that size.
+    let (ran, line) = filled(&["--tmpfs-size", "2M"], &(1 << 20).to_string());
+    assert!(ran.passed(), "{}", ran.describe());
+    assert_eq!(line["tmpfs_size"], 2 << 20, "{line}");
+    let (ran, _) = filled(&["--tmpfs-size", "2M"], &(3 << 20).to_string());
+    assert!(!ran.passed(), "{}", ran.describe());
+    assert!(
+        ran.out.contains("No space left on device"),
+        "{}",
+        ran.describe()
+    );
+    let (ran, _) = filled(&["--tmpfs-size", "128M"], &(100 << 20).to_string());
+    assert!(ran.passed(), "{}", ran.describe());
+    // A cell without a tmpfs says no size.
+    let ran = run(&chain(&[
+        system(),
+        list(&["--result", "2", "--", BIN, "__check", "exit", "0"]),
+    ]))
+    .output();
+    assert!(line_of(&ran)["tmpfs_size"].is_null(), "{}", ran.describe());
+}
+
+/// The line about the cell: the last line of stderr, after what the check
+/// said there.
+fn line_of_last(ran: &Ran) -> serde_json::Value {
+    let text = ran.err.trim_end().lines().last().unwrap_or_default();
+    serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {}", ran.describe()))
+}

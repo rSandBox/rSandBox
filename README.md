@@ -58,7 +58,9 @@ What it gives an agent platform:
 - **Two independent locks and a filter.** Read-only mounts *and* Landlock
   enforce every grant, so a bug in one still leaves the other. A seccomp
   filter refuses the calls that could change the view (mount, new namespaces,
-  kernel modules, `io_uring`, `bpf` and others).
+  kernel modules, `io_uring`, `bpf` and others), and the two `ioctl` requests
+  that type into a terminal (`TIOCSTI`, `TIOCLINUX`), so a cell cannot put a
+  command into the shell that started it.
 - **Governance built in.** Before a call: what it could change, whether it
   could leak secrets, and whether a person must approve it. After a call: a
   JSON result line and a tamper-evident record.
@@ -153,6 +155,7 @@ when the cell ends.
 | `--ro PATH` or `--ro SRC=DEST` | a file or directory the cell may read |
 | `--rw PATH` or `--rw SRC=DEST` | a file or directory the cell may also change |
 | `--tmpfs DIR` | an empty in-memory directory (64 MB) |
+| `--tmpfs-size SIZE` | the most each `--tmpfs` holds, as `512M` or `2G`; it counts toward `--memory` |
 | `--env KEY=VALUE` | one environment variable; nothing is inherited |
 | `--cwd DIR` | the starting directory (default `/`) |
 | `--pids N` | the most processes and threads at once |
@@ -356,8 +359,9 @@ A profile file:
 
 Fields: `description`; `ro`, `rw`, `tmpfs` (absolute paths, `SRC=DEST`
 allowed, nothing expanded); `ro_if_there` (granted only where the system has
-the directory and it is not a link into `/usr`); `env`; `pids`, `time` and
-`nodev` (used where the command line names none); `confidential`; `rules`.
+the directory and it is not a link into `/usr`); `env`; `pids`, `time`,
+`memory`, `cpus`, `tmpfs_size` and `nodev` (used where the command line
+names none); `confidential`; `rules`.
 A misspelt field makes the file invalid rather than quietly granting nothing.
 
 A rule has an `effect` (`allow`, `require_approval`, `deny`) and may narrow
@@ -386,7 +390,7 @@ time-limit 1
 | `code`, `signal` | the exit code, or the signal that ended the command |
 | `error` | the sentence, when the cell could not be built or was refused |
 | `build_ms`, `command_ms`, `total_ms` | how long building, the command and the whole call took |
-| `grants`, `tmpfs`, `max_processes`, `devices`, `network`, `gate`, `locks`, `landlock_abi` | the cell as it was actually built |
+| `grants`, `tmpfs`, `tmpfs_size`, `max_processes`, `devices`, `network`, `gate`, `locks`, `landlock_abi` | the cell as it was actually built |
 | `profile`, `approved`, `posture`, `exposed` | the governance decision and what it was based on |
 | `memory_limit`, `cpu_limit`, `memory_peak`, `cpu_time_us` | the limits asked for, and what a limited cell used |
 | `isolation`, `host` | what held the command (`cell`), and the machine: kernel, architecture, the hypervisor or container it runs in where it says so, and the SHA-256 of the system-call filter. A reader of a record can judge how strongly each cell was held |

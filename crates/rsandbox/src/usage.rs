@@ -41,6 +41,9 @@ GRANTS:
                                  with the grants, parents before children: one
                                  may hold a grant, or hide what a read-only
                                  grant keeps under it
+    --tmpfs-size SIZE            the most each --tmpfs directory may hold, as 512M
+                                 or 2G; 64M by default. What it holds is memory,
+                                 and counts toward --memory
     --env KEY=VALUE              a variable of the environment; none are inherited
     --cwd DIR                    where COMMAND starts; / by default
     --pids N                     the most processes COMMAND and all it starts may

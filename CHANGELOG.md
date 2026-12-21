@@ -80,6 +80,12 @@ exception:
   about how the cell ended; every cell has a 256-bit id (`RSANDBOX_CELL`);
   `rsandbox doctor` says how many cells this machine holds, which kernel
   limit binds first, and whether memory and processor limits can be kept.
+* **A cell cannot type into a terminal.** The filter refuses the `ioctl`
+  requests `TIOCSTI` and `TIOCLINUX` on any descriptor, read from the lower
+  32 bits as the kernel reads them, on every kernel whatever its settings.
+* **`--tmpfs-size`** sets the most each `--tmpfs` directory holds (64M by
+  default), and a profile's `tmpfs_size` does the same. The result line says
+  it.
 * **Every line says what held the cell.** The result line and the record
   carry `isolation` (`cell`) and `host`: the kernel, the architecture, the
   hypervisor or container the machine runs in where it says so, and the

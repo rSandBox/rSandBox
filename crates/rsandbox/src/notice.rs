@@ -186,6 +186,10 @@ pub struct Line {
     /// The processor time it used, in microseconds, where it was limited.
     #[serde(default)]
     pub cpu_time_us: Option<u64>,
+    /// The most each directory of `tmpfs` could hold, in bytes, where the
+    /// cell has any.
+    #[serde(default)]
+    pub tmpfs_size: Option<u64>,
     /// What held the command: `cell`, this program's namespaces, locks and
     /// filter on the host's own kernel. A reader judges how strongly by it
     /// and by `host`.
@@ -361,6 +365,7 @@ impl Line {
             cpu_limit: None,
             memory_peak: None,
             cpu_time_us: None,
+            tmpfs_size: None,
             isolation: Some("cell".to_string()),
             host: Some(Host::here()),
         }
@@ -512,6 +517,7 @@ mod tests {
             cpu_limit: None,
             memory_peak: None,
             cpu_time_us: None,
+            tmpfs_size: None,
             isolation: Some("cell".to_string()),
             host: None,
         }

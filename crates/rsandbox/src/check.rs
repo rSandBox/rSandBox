@@ -16,6 +16,7 @@ use rsandbox_sys::linux::syscalls;
 use std::ffi::{CString, OsString};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::os::linux::net::SocketAddrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -107,6 +108,28 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             std::fs::write(path, text.as_encoded_bytes())
                 .map(|()| format!("wrote {}", path.to_string_lossy()))
                 .map_err(|error| format!("{}: {error}", path.to_string_lossy()))
+        }
+        // Write so many bytes to a new file, and say how many went in.
+        "fill" => {
+            let [path, bytes] = rest else {
+                return Err("fill takes a path and a number of bytes".to_string());
+            };
+            let bytes: usize = bytes
+                .to_string_lossy()
+                .parse()
+                .map_err(|error| format!("fill: {error}"))?;
+            let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+            let block = vec![0u8; 1 << 16];
+            let mut written = 0;
+            while written < bytes {
+                let now = block.len().min(bytes - written);
+                if let Err(error) = io::Write::write_all(&mut file, &block[..now]) {
+                    return Err(format!("{written} bytes written, then: {error}"));
+                }
+                written += now;
+            }
+            file.sync_all().map_err(|error| error.to_string())?;
+            Ok(format!("{written} bytes written"))
         }
         "nowrite" => {
             let path = one(name, rest)?;
@@ -702,6 +725,30 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             #[cfg(not(target_arch = "x86_64"))]
             {
                 Ok("this machine has no x32 table".to_string())
+            }
+        }
+        // That a program cannot type into a terminal: the two requests that
+        // put input into one are refused by the filter, on any descriptor,
+        // whatever the upper half of the request holds. An ordinary request
+        // is not, and gets what the descriptor makes of it.
+        "noinject" => {
+            let null = std::fs::File::open("/dev/null").map_err(|error| error.to_string())?;
+            let mut requests = vec![("TIOCSTI", sys::TIOCSTI), ("TIOCLINUX", sys::TIOCLINUX)];
+            if cfg!(target_pointer_width = "64") {
+                requests.push(("TIOCSTI with an upper half", sys::TIOCSTI | 1 << 32));
+            }
+            for (name, request) in requests {
+                match sys::terminal_request(null.as_fd(), request) {
+                    Err(error) if error.raw_os_error() == Some(sys::EPERM) => {}
+                    Err(error) => return Err(format!("{name} was not refused: {error}")),
+                    Ok(()) => return Err(format!("{name} was made")),
+                }
+            }
+            match sys::terminal_request(null.as_fd(), sys::TCGETS) {
+                Err(error) if error.raw_os_error() == Some(sys::EPERM) => {
+                    Err(format!("an ordinary request was refused: {error}"))
+                }
+                _ => Ok("no request that types into a terminal was made".to_string()),
             }
         }
         "sid" => {

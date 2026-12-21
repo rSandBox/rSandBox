@@ -69,6 +69,9 @@ pub struct Spec {
     pub grants: Vec<Grant>,
     /// Empty memory-backed directories inside the cell.
     pub tmpfs: Vec<PathBuf>,
+    /// The most each of them may hold, in bytes; [`TMPFS_SIZE`] where it is
+    /// not said.
+    pub tmpfs_size: Option<u64>,
     /// The only variables of the environment.
     pub env: Vec<(String, String)>,
     /// Where the command starts.
@@ -479,6 +482,7 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
     let mut spec = Spec {
         grants: Vec::new(),
         tmpfs: Vec::new(),
+        tmpfs_size: None,
         env: Vec::new(),
         cwd: PathBuf::from("/"),
         dev: true,
@@ -561,6 +565,10 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
                 grant(&mut spec, &option, &value)?;
             }
             Some("--tmpfs") => spec.tmpfs.push(absolute(&value(&mut index)?, "--tmpfs")?),
+            Some("--tmpfs-size") => {
+                let value = value(&mut index)?;
+                spec.tmpfs_size = Some(crate::limits::tmpfs_size("--tmpfs-size", text(&value)?)?);
+            }
             Some("--env") | Some("-e") => {
                 let value = value(&mut index)?;
                 spec.env.push(variable("--env", text(&value)?)?);
@@ -646,6 +654,11 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
 /// Say whether the options make sense together: what is right on its own may
 /// not be right beside another.
 fn together(spec: &Spec) -> Result<(), String> {
+    if spec.tmpfs_size.is_some() && spec.tmpfs.is_empty() {
+        return Err(
+            "--tmpfs-size is the size of each --tmpfs directory, and none was given".to_string(),
+        );
+    }
     if spec.reach.is_none() {
         return Ok(());
     }
@@ -924,6 +937,7 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     line.approved = spec.approve;
     line.memory_limit = spec.limits.memory;
     line.cpu_limit = spec.limits.cpu;
+    line.tmpfs_size = (!spec.tmpfs.is_empty()).then(|| spec.tmpfs_size.unwrap_or(TMPFS_SIZE));
     line.gate = spec.reach.as_ref().map(|rules| {
         crate::notice::Gate::asked(crate::gate::Gate::port_for(&spec.id), rules.said())
     });
@@ -2226,7 +2240,7 @@ fn attach(plan: &Plan) -> io::Result<()> {
                     })?;
                 }
             }
-            Placed::Tmpfs(dir) => memory_backed(dir).map_err(|error| {
+            Placed::Tmpfs(dir) => memory_backed(dir, plan.tmpfs_size).map_err(|error| {
                 io::Error::other(format!(
                     "cannot mount a tmpfs on '{}': {error}",
                     dir.display()
@@ -2416,18 +2430,26 @@ fn devices(plan: &Plan) -> io::Result<()> {
         std::os::unix::fs::symlink(format!("/proc/self/fd/{target}"), dev.join(name))?;
     }
     // The shared memory programs expect, of the cell's own.
-    memory_backed(&dev.join("shm"))
+    memory_backed(&dev.join("shm"), TMPFS_SIZE)
 }
 
-/// Mount a tmpfs on `dir`, making the directory when the cell lacks it.
-fn memory_backed(dir: &Path) -> io::Result<()> {
+/// The most a tmpfs of a cell holds where `--tmpfs-size` does not say: 64
+/// MiB. What it holds is memory; in a cell with `--memory` it counts toward
+/// that limit.
+pub(crate) const TMPFS_SIZE: u64 = 64 << 20;
+
+/// Mount a tmpfs of at most `size` bytes on `dir`, making the directory when
+/// the cell lacks it.
+fn memory_backed(dir: &Path, size: u64) -> io::Result<()> {
     directory(dir)?;
+    let options = CString::new(format!("mode=1777,size={size}"))
+        .map_err(|error| io::Error::other(error.to_string()))?;
     sys::mount(
         Some(c"tmpfs"),
         &c(dir)?,
         Some(c"tmpfs"),
         sys::MS_NOSUID | sys::MS_NODEV,
-        Some(c"mode=1777,size=64m"),
+        Some(&options),
     )
 }
 
@@ -2625,6 +2647,8 @@ pub(crate) struct Plan {
     /// Empty without device files; a host without a device leaves a gap.
     devices: Vec<Option<OwnedFd>>,
     pub(crate) tmpfs: Vec<PathBuf>,
+    /// The most each tmpfs holds, in bytes.
+    tmpfs_size: u64,
     env: Vec<(String, String)>,
     cwd: PathBuf,
     dev: bool,
@@ -2960,6 +2984,7 @@ impl Plan {
             owned_anchor,
             devices,
             tmpfs,
+            tmpfs_size: spec.tmpfs_size.unwrap_or(TMPFS_SIZE),
             env,
             cwd: clean(&spec.cwd)?,
             dev: spec.dev,
@@ -3447,6 +3472,18 @@ mod tests {
             (vec!["--env="], "needs a value after ="),
             (vec!["--ro", ""], "needs a path"),
             (vec!["--tmpfs", "rel"], "--tmpfs takes an absolute path"),
+            (
+                vec!["--tmpfs", "/t", "--tmpfs-size", "0", "--", "x"],
+                "--tmpfs-size '0' is no size",
+            ),
+            (
+                vec!["--tmpfs", "/t", "--tmpfs-size", "lots", "--", "x"],
+                "--tmpfs-size takes an amount of memory",
+            ),
+            (
+                vec!["--tmpfs-size", "1G", "--", "x"],
+                "--tmpfs-size is the size of each --tmpfs directory, and none was given",
+            ),
             (vec!["--cwd", "rel"], "--cwd takes an absolute path"),
             (vec!["--pids", "many"], "--pids takes a number"),
             (vec!["--env", "PATH"], "--env takes KEY=VALUE"),
@@ -3590,6 +3627,7 @@ mod tests {
                 owned_anchor: None,
                 devices: Vec::new(),
                 tmpfs: Vec::new(),
+                tmpfs_size: super::TMPFS_SIZE,
                 env: Vec::new(),
                 cwd: PathBuf::from("/"),
                 dev: false,
