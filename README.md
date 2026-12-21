@@ -97,7 +97,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 321 tests; every input reader fuzzed (nine targets) on every pull
+- 322 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
 Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on crates.io.

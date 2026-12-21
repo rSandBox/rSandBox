@@ -467,6 +467,53 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             Err(error) => Err(format!("unshare failed for another reason: {error}")),
             Ok(()) => Err("unshare worked".to_string()),
         },
+        // That no io_uring ring can be made. Its operations run without
+        // system calls, so no filter would see them: the ring itself is what
+        // the filter refuses. Each call is made for real, and each must be
+        // answered EPERM. The kernel answers none of them so here: a ring
+        // with no parameters is EFAULT, a descriptor not open is EBADF.
+        "nouring" => {
+            let tried = sys::io_uring_tried();
+            let mut not_refused = Vec::new();
+            for (name, answered) in &tried {
+                match answered {
+                    Err(error) if error.raw_os_error() == Some(sys::EPERM) => {}
+                    Err(error) => not_refused.push(format!("{name} reached the kernel: {error}")),
+                    Ok(made) => not_refused.push(format!("{name} answered {made}")),
+                }
+            }
+            if !not_refused.is_empty() {
+                Err(not_refused.join("; "))
+            } else if tried.is_empty() {
+                Ok("this machine has no io_uring calls".to_string())
+            } else {
+                let names: Vec<&str> = tried.iter().map(|(name, _)| *name).collect();
+                Ok(format!("refused: {}", names.join(", ")))
+            }
+        }
+        // The same calls where no filter is: proof that the refusals above
+        // are the filter's. A kernel that turns io_uring off itself
+        // (kernel.io_uring_disabled) refuses a ring with EPERM too; then
+        // only the other two calls can say who answered.
+        "uring" => {
+            let kernel_refuses_rings =
+                crate::platform::util::read_line("/proc/sys/kernel/io_uring_disabled")
+                    .is_some_and(|value| value != "0");
+            let mut answers = Vec::new();
+            for (name, answered) in sys::io_uring_tried() {
+                match answered {
+                    Err(error)
+                        if error.raw_os_error() == Some(sys::EPERM)
+                            && !(name == "io_uring_setup" && kernel_refuses_rings) =>
+                    {
+                        return Err(format!("{name} was refused with no filter: {error}"));
+                    }
+                    Err(error) => answers.push(format!("{name}: {error}")),
+                    Ok(made) => answers.push(format!("{name}: {made}")),
+                }
+            }
+            Ok(format!("the kernel answered {}", answers.join("; ")))
+        }
         // The same call where nothing refuses it: proof that the refusal
         // above is the filter's, not the kernel's.
         "userns" => match sys::unshare(sys::CLONE_NEWUSER) {

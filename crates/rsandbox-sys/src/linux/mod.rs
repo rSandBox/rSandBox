@@ -1377,6 +1377,35 @@ fn unlimited(value: libc::rlim_t) -> u64 {
     }
 }
 
+/// Each call of io_uring that this machine has, tried once so that nothing
+/// is made whatever answers it: `io_uring_setup` for one entry with no
+/// parameters to read, which the kernel answers `EFAULT`, and
+/// `io_uring_enter` and `io_uring_register` on a descriptor that is not open,
+/// which it answers `EBADF`. Only used to show who answers: the filter of a
+/// cell refuses all three with `EPERM` before the kernel looks at them.
+pub fn io_uring_tried() -> Vec<(&'static str, io::Result<libc::c_long>)> {
+    // The highest descriptor number there is, which no process here holds.
+    const NOT_OPEN: libc::c_ulong = 0x7fff_ffff;
+    let calls: [(&str, syscalls::Call, &[libc::c_ulong]); 3] = [
+        ("io_uring_setup", syscalls::Call::IoUringSetup, &[1, 0]),
+        (
+            "io_uring_enter",
+            syscalls::Call::IoUringEnter,
+            &[NOT_OPEN, 0, 0, 0],
+        ),
+        (
+            "io_uring_register",
+            syscalls::Call::IoUringRegister,
+            &[NOT_OPEN, 0, 0, 0],
+        ),
+    ];
+    calls
+        .into_iter()
+        .filter(|(_, call, _)| call.number() >= 0)
+        .map(|(name, call, args)| (name, raw_call(call.number(), args)))
+        .collect()
+}
+
 /// Make the system call of this number, with no arguments. For a number the
 /// kernel gives to no call, to show what answers it.
 pub fn call(number: u32) -> io::Result<libc::c_long> {

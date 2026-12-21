@@ -1033,6 +1033,32 @@ fn a_call_in_the_x32_table_does_not_get_past_the_filter() {
     }
 }
 
+#[test]
+fn io_uring_is_refused_by_the_filter_before_the_kernel_looks() {
+    if unavailable().is_some() {
+        return;
+    }
+    // io_uring runs its operations without system calls, so no filter sees
+    // them: no ring may be made. Each of its three calls is made for real in
+    // a cell, and each is refused with EPERM, which the kernel gives none of
+    // them as they are made.
+    let ran = cell(&[], "nouring", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(ran.out.contains("io_uring_setup"), "{}", ran.describe());
+    // With the filter off and the other two locks on, the same calls reach
+    // the kernel, which answers each in its own way: the refusals were the
+    // filter's.
+    if can_unlock() {
+        let ran = checking(&[], "uring", &[]).unlocking(&[SECCOMP]).output();
+        assert!(ran.passed(), "{}", ran.describe());
+        assert!(
+            ran.out.contains("io_uring_enter: Bad file descriptor"),
+            "{}",
+            ran.describe()
+        );
+    }
+}
+
 // ---- what else a cell is and is not ---------------------------------------------------------
 
 #[test]

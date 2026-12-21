@@ -6,6 +6,16 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## Unreleased
+
+### Tested
+
+* **io_uring from inside a cell.** Each of its three calls is made for real
+  in a cell and refused with `EPERM`; with only the filter off, the same
+  calls reach the kernel and get its own answers (`EFAULT`, `EBADF`), so the
+  refusal is shown to be the filter's. Before, the filter's refusal of
+  io_uring was tested on the program alone.
+
 ## 0.2.0
 
 21 December 2026. The release that turns rSandBox from a cell launcher into

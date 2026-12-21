@@ -306,6 +306,11 @@ call number:
   kernel that is newer than the table may have a call rSandBox does not know;
   the cell cannot make it.
 * **The x32 table** on x86-64: a call through it is killed.
+* **`io_uring`** is refused at its three calls, because its operations run
+  without system calls and no filter would see them: no ring can be made. A
+  test makes each call for real in a cell and gets `EPERM`, and, with only
+  the filter off, makes them again and gets the kernel's own answers
+  (`EFAULT`, `EBADF`): the refusal is the filter's.
 * **`ioctl` with `TIOCSTI` or `TIOCLINUX`** answers `EPERM`, on any
   descriptor. The first puts a byte into a terminal's input as if typed; one
   form of the second pastes the console's selection there. A program holding
@@ -1120,7 +1125,7 @@ source.
 
 ## 13. How it is tested
 
-321 tests, run in debug and in release builds and one at a time, on
+322 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
