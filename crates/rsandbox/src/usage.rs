@@ -12,6 +12,10 @@ USAGE:
     rsandbox doctor [--json]     report what this Linux kernel allows a
                                  confined process to do, and how many cells
                                  this machine can hold at once
+    rsandbox apparmor [PATH...]  print the AppArmor profile that lets this program
+                                 build cells where the system restricts user
+                                 namespaces (Ubuntu 24.04 and later), for its own
+                                 path or the paths given. Not for a debug build
     rsandbox run [GRANTS...] -- COMMAND
                                  run COMMAND inside a cell that holds only the grants
     rsandbox plan [GRANTS...] [-- COMMAND]

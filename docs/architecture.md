@@ -842,6 +842,9 @@ taking between once and a half and twice as long.
 
 ## 10. Threat model
 
+[threat-model.md](threat-model.md) says this for users, with when to run a
+cell inside a VM.
+
 **Held against:**
 * **A cell that reaches through a gate reaching what no rule names**: by
   address, by name, by what a name resolves to, by any of the three ways of
@@ -916,8 +919,8 @@ taking between once and a half and twice as long.
   cell once the command is in it, and the server where the harness's own
   shell tool is denied (section 17).
 * **The standard streams.** They are passed as they are.
-* **The launcher's own resources.** A cell has no limit on processor time or
-  memory yet.
+* **The host's memory and processor time, without a limit.** A cell given
+  neither `--memory` nor `--cpus` can use all of them (section 8).
 * **The binary.** rSandBox does not verify itself; as any program, it is worth
   what its copy is worth.
 
@@ -1075,16 +1078,27 @@ source.
   it and names the two common refusals: `kernel.unprivileged_userns_clone`
   set to 0, and, on Ubuntu 24.04 and later, `kernel.apparmor_restrict_unprivileged_userns`,
   which lets only programs with an AppArmor profile create one. For the second,
-  the system's administrator either ships a profile for `rsandbox` of the form
+  `rsandbox apparmor` prints the profile, and the administrator loads it:
   ````
-  abi <abi/4.0>,
-  /usr/bin/rsandbox flags=(unconfined) {
-    allow userns create,
-  }
+  rsandbox apparmor | sudo tee /etc/apparmor.d/rsandbox
+  sudo apparmor_parser -r /etc/apparmor.d/rsandbox
   ````
-  in `/etc/apparmor.d/`, or lifts the restriction with
-  `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Shipping that
-  profile with the package is on the roadmap.
+  It is of the form Ubuntu ships for the programs it lets make namespaces:
+  a name, `userns,`, and `flags=(unconfined)`, attached to the binary's path
+  as the kernel knows it, every link followed (or to the paths given, as
+  `rsandbox apparmor /usr/bin/rsandbox`). A path holding a character
+  AppArmor reads as a pattern, a variable or a quote is refused rather than
+  escaped. **What it gives up:** the restriction keeps a program without
+  privileges from the capabilities a user namespace holds, and so from the
+  code of the kernel those reach. With the profile, `rsandbox` has them
+  while it builds the cell. The command the cell runs has none: it holds no
+  capability, `no_new_privs` is set, and the filter refuses every call that
+  makes a namespace. A build with debug assertions can take those locks off
+  for its tests, so it prints no profile. Continuous integration runs the
+  cells' suites on Ubuntu 24.04 with the restriction on and this profile
+  loaded, and checks that without it a cell is refused with this advice.
+  The other way is to lift the restriction for every program, with
+  `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 * **A whole `/proc`.** The kernel lets a process without privileges mount a
   `/proc` of its own only where a whole one is in view (section 11, fact 10).
   A container that masks paths under `/proc`, as Docker does by default, gives

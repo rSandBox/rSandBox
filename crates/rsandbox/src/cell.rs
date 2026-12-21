@@ -1695,9 +1695,9 @@ fn said_namespaces(error: &io::Error) -> String {
         format!(
             "{error}. This system does not let the user create namespaces: its AppArmor \
              lets only programs with a profile do it \
-             (kernel.apparmor_restrict_unprivileged_userns is 1). Give this program a \
-             profile, or lift the setting as an administrator; docs/architecture.md \
-             says how"
+             (kernel.apparmor_restrict_unprivileged_userns is 1). Give this program the \
+             profile it prints: `rsandbox apparmor | sudo tee /etc/apparmor.d/rsandbox`, \
+             then `sudo apparmor_parser -r /etc/apparmor.d/rsandbox`"
         )
     } else {
         format!(

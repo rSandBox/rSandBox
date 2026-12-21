@@ -80,6 +80,11 @@ exception:
   about how the cell ended; every cell has a 256-bit id (`RSANDBOX_CELL`);
   `rsandbox doctor` says how many cells this machine holds, which kernel
   limit binds first, and whether memory and processor limits can be kept.
+* **`rsandbox apparmor`** prints the AppArmor profile that lets rSandBox
+  build cells on Ubuntu 24.04 and later, where only programs with a profile
+  may create user namespaces. It allows `userns` and confines nothing else,
+  attached to the binary's real path. `doctor` and a refused cell name it.
+  CI runs the cells' suites with the restriction on and the profile loaded.
 * **A cell cannot type into a terminal.** The filter refuses the `ioctl`
   requests `TIOCSTI` and `TIOCLINUX` on any descriptor, read from the lower
   32 bits as the kernel reads them, on every kernel whatever its settings.
@@ -91,6 +96,8 @@ exception:
   hypervisor or container the machine runs in where it says so, and the
   SHA-256 of the system-call filter. A reader of a record can judge how
   strongly each cell was held. The record's lines are shape `2`.
+* **A threat model for users** (docs/threat-model.md): what a cell holds
+  against, what it does not, and when to run it inside a VM.
 * **Documents.** A manual at https://rsandbox.github.io;
   [docs/direction.md](docs/direction.md), the architecture decision (why
   rSandBox builds BSD's ideas in Rust instead of running a BSD);

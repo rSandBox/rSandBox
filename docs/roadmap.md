@@ -273,9 +273,10 @@ their records say so.
 ## Phase 7: reach
 
 * A static binary for x86-64 is what each release is
-  ([changelog](../CHANGELOG.md)). To do: packages for the distributions,
-  binaries for other machines, and an AppArmor profile for the systems that
-  want one before they let a program create a user namespace.
+  ([changelog](../CHANGELOG.md)). Done in 0.2.0: `rsandbox apparmor`, the
+  profile for the systems that want one before they let a program create a
+  user namespace, tested on Ubuntu 24.04 with the restriction on. To do:
+  packages for the distributions, and binaries for other machines.
 * The kernel tables that Rust publishes no target for (MIPS, m68k, 32-bit
   RISC-V and SPARC, CSKY, Hexagon, big-endian ARM, AArch64 ILP32) compiled
   with `-Z build-std` in continuous integration, if that proves possible.

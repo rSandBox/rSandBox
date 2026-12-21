@@ -10,6 +10,7 @@ static binary written in Rust.
 [Direction](docs/direction.md) ·
 [Changelog](CHANGELOG.md) ·
 [Security](SECURITY.md) ·
+[Threat model](docs/threat-model.md) ·
 [NIST alignment](docs/nist-alignment.md)
 
 ```console
@@ -502,8 +503,18 @@ arithmetic.
   whether it is; older systemd delegates cpu only with a drop-in, as for
   rootless Podman), or a cgroup this user owns and the launcher is alone in.
 - **Ubuntu 24.04+** restricts user namespaces to programs with an AppArmor
-  profile. `rsandbox doctor` detects this, and
-  [docs/architecture.md](docs/architecture.md#12-requirements) explains the fix.
+  profile. `rsandbox doctor` detects this. rSandBox prints its own profile,
+  which allows it user namespaces and confines nothing else:
+
+  ```sh
+  rsandbox apparmor | sudo tee /etc/apparmor.d/rsandbox
+  sudo apparmor_parser -r /etc/apparmor.d/rsandbox
+  ```
+
+  It attaches to the binary's real path, so print it again after moving the
+  binary. A debug build prints none.
+  [docs/architecture.md](docs/architecture.md#12-requirements) says what the
+  profile gives up.
 - **Inside Docker**, `/proc` must not be masked (`--security-opt
   systempaths=unconfined`); `doctor` says so.
 
@@ -571,6 +582,10 @@ ZFS-style snapshots) without being one. The plan adds transactional
 workspaces, a microVM tier, signed receipts and policy that chooses isolation
 per call. See [docs/direction.md](docs/direction.md) and
 [docs/roadmap.md](docs/roadmap.md).
+
+**What a cell contains.** [docs/threat-model.md](docs/threat-model.md) says
+what a cell holds against, what it does not (an exploit of the shared
+kernel), and when to run the cell inside a VM.
 
 **Governance and standards.** [docs/agents.md](docs/agents.md) is the design
 for governing agents. [docs/nist-alignment.md](docs/nist-alignment.md) maps

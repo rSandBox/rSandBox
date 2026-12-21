@@ -73,6 +73,9 @@ The interesting failures are the ones that break the promise quietly:
 
 ## What is not in scope
 
+[docs/threat-model.md](docs/threat-model.md) says the same for users: what a
+cell contains, and when to put it inside a VM.
+
 - **A gate that reads inside TLS.** The gate holds a tunnel opened by name
   to a TLS hello that names that server, but does not read what is inside
   the encryption, so a request there may ask a shared server for another

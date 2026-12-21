@@ -12,6 +12,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("rSandBox is for Linux, and has no code for any other system");
 
+mod apparmor;
 mod bus;
 mod capacity;
 mod cell;
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("doctor") => doctor::run(text(1)),
+        Some("apparmor") => apparmor::run(&args[1..]),
         // Internal: a probe that must run in a fresh process re-executes itself.
         Some("__probe") => probe::child(text(1), text(2)),
         // Internal: checks the test-suite runs inside a cell.

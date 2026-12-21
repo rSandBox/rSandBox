@@ -307,8 +307,8 @@ fn namespaces_restricted() -> bool {
 /// What to do about that setting.
 const NAMESPACE_ADVICE: &str = "this system's AppArmor lets only programs with a profile \
      create user namespaces (kernel.apparmor_restrict_unprivileged_userns is 1): give \
-     this program a profile, or lift the setting as an administrator; \
-     docs/architecture.md says how";
+     this program the one it prints, with `rsandbox apparmor | sudo tee \
+     /etc/apparmor.d/rsandbox` and `sudo apparmor_parser -r /etc/apparmor.d/rsandbox`";
 
 /// A `/proc` for a PID namespace of its own, as every cell mounts one. Without
 /// it there is no cell.
