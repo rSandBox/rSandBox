@@ -33,9 +33,10 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
 | What the code in the cell tries | What stops it |
 |---|---|
 | Read a file it was not granted (an SSH key, a cloud credential, another project) | It is not in the cell's root; Landlock refuses it as well |
-| Change a file it may only read | The read-only mount, and Landlock |
+| Change a file it may only read | The read-only mount, and Landlock. The mount alone holds a file's mode, owner, times and extended attributes, for which Landlock has no rule, and a read-only grant inside a writable one, which Landlock cannot make stricter than the one it is in |
 | Reach a host or port it was not granted | A network namespace of its own; with `--reach`, the gate allows only the names and ranges its rules give |
 | Reach a private address, the loopback or a cloud metadata service through a granted public name | The gate refuses an address in those ranges unless the range itself is granted |
+| Reach the host's loopback or a cloud metadata service by writing its IPv4 address as IPv6 (`::ffff:169.254.169.254`, `64:ff9b::a9fe:a9fe`) under a grant of IPv6, as `[::/0]` | Such an address is judged as the IPv4 address it carries, and needs a rule for that |
 | Open a tunnel to a granted name, then ask the same server for another service | The gate checks that the TLS hello names the server the tunnel was opened to |
 | Learn a hidden name, or leak data, by looking up a name no rule covers | The gate refuses such a name without looking it up |
 | See or signal the host's processes | A PID namespace of its own |

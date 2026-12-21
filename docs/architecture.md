@@ -288,6 +288,19 @@ Rights that a kernel's Landlock does not have are left out of its ruleset; the
 kernel then enforces the rest. A kernel without Landlock leaves this lock open
 and says so when the cell starts.
 
+Where Landlock is the second lock and where it is not, each tested by taking
+the other lock off. It refuses every change to a read-only grant: a write,
+cutting a file by its path (from ABI 3: below it the mount alone holds
+that), opening it again for writing through `/proc/self/fd`, making a file,
+a directory or a link, moving, renaming and removing. It does not hold two
+things, which the read-only mount alone holds:
+
+* **What a file says of itself**: its mode, owner, times and extended
+  attributes. Landlock has no right for them.
+* **A read-only grant inside a writable one**, as `--rw . --ro ./.git`.
+  Landlock gives a path the rights of every rule above it too, and a ruleset
+  cannot make a directory stricter than the one it is in.
+
 ### The filter
 
 The seccomp program is generated from the Linux 6.18 kernel headers, for every
@@ -306,11 +319,28 @@ call number:
   kernel that is newer than the table may have a call rSandBox does not know;
   the cell cannot make it.
 * **The x32 table** on x86-64: a call through it is killed.
+* **The 32-bit table** on x86-64, reached by `int 0x80`, where the numbers
+  name other calls: the machine code it is made under is not the one the
+  program is checked for, so the process is killed before its number is
+  looked at. A test makes `getpid` that way in a cell and the cell dies by
+  `SIGSYS`; with only the filter off it answers.
 * **`io_uring`** is refused at its three calls, because its operations run
-  without system calls and no filter would see them: no ring can be made. A
-  test makes each call for real in a cell and gets `EPERM`, and, with only
-  the filter off, makes them again and gets the kernel's own answers
-  (`EFAULT`, `EBADF`): the refusal is the filter's.
+  without system calls and no filter would see them: no ring can be made.
+
+Every refusal is tested twice. A test of the program alone runs it on the
+words the kernel would hand it, for each call. And a test in a cell makes
+each refused call for real, 47 of them on x86-64, with arguments that make
+nothing whoever answers: null pointers, a descriptor no process holds,
+flags no call takes. Each gets the filter's answer. Then, with only the
+filter off, the cell makes them again and the kernel answers each itself,
+and not as the filter does (`EFAULT`, `EBADF`, `EINVAL`, `EOPNOTSUPP`,
+`ENOSYS`): the refusals were the filter's. The calls the kernel refuses for
+want of a capability before it reads anything (`pivot_root`, `fsopen`,
+`fsmount`, `fspick`, `move_mount`, the module and `kexec` calls, `reboot`,
+swap, `acct`, `vm86`) are refused twice in a cell, by the filter and then by
+the kernel, and are not made where no filter is. `crates/rsandbox-sys`
+holds the list (`REFUSED`), and a test of the filter's program fails if a
+call it refuses is missing from it.
 * **`ioctl` with `TIOCSTI` or `TIOCLINUX`** answers `EPERM`, on any
   descriptor. The first puts a byte into a terminal's input as if typed; one
   form of the second pastes the console's selection there. A program holding
@@ -573,6 +603,14 @@ places without waiting for the answer; programs ask one at a time.
    is not on the public internet (read on 19 December 2026). An address of
    the sixth version that carries one of the fourth is judged by the one it
    carries.
+
+   Rule 2 holds the same way. An address that carries one of the fourth,
+   mapped (`::ffff:127.0.0.1`) or under the well-known prefix of NAT64
+   (`64:ff9b::7f00:1`), is named by a rule for the address it carries, or
+   by a rule written for the space that carries it (`[::ffff:10.0.0.0/104]`,
+   `[64:ff9b::/96]`). A wider range of the sixth version, as `[::/0]`, does
+   not name it. Up to 0.2.0 it did, so `--reach '[::/0]'` reached the host's
+   loopback and a cloud's metadata as `[::ffff:169.254.169.254]:80`.
 4. **The gate connects to the address it looked at**, never to the name
    again: there is no second lookup between the look and the connection,
    and so no name to change its answer in between.
@@ -1125,7 +1163,7 @@ source.
 
 ## 13. How it is tested
 
-322 tests, run in debug and in release builds and one at a time, on
+329 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:

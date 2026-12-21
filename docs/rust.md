@@ -27,10 +27,10 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,268, with 136 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,548 hand-written, with 26 unit tests, and 1,394 generated | 122 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 3,902, 85 tests | none |
-| `tests/gate.rs` | 1,730, 17 tests: the gate, from the outside | none |
+| `rsandbox` | 21,513, with 137 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 3,938 hand-written, with 27 unit tests, and 1,394 generated | 125 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 4,134, 89 tests | none |
+| `tests/gate.rs` | 1,787, 18 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
 | `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
 | `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
@@ -137,6 +137,18 @@ descriptor the gate has at once. Fourteen more, then, and the table says
 call. A unit test hands two listeners over a pair and reads their ports at
 the other end; the scenes drive the gate itself, which is where every one of
 these calls is made from, with nothing unsafe in it.
+
+**Three blocks for the tests of the locks.** `call_in_i386_getpid` makes
+`getpid` by `int 0x80`, the instruction of the 32-bit table, in inline
+assembly: no function of the C library makes a call through another table,
+and the test that the filter kills such a call needs one made.
+`set_attribute` is `setxattr`, which the standard library does not have: the
+test that a read-only grant holds a file's extended attributes needs one
+set. `truncate_to` is `truncate`, which cuts a file by its path with no
+descriptor opened for writing, a change that Landlock has a right of its own
+for: the standard library cuts a file only through a descriptor. The
+launcher makes none of the three; `rsandbox __check` makes them in a cell.
+The table says 125.
 
 **The lints that hold it.** Workspace-wide: `unsafe_code = "forbid"`,
 `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`,

@@ -919,6 +919,39 @@ pub fn make_file_at(dir: &impl AsFd, name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
+/// Give `path` the extended attribute `name`, with `value`. A link is
+/// followed.
+pub fn set_attribute(path: &CStr, name: &CStr, value: &[u8]) -> io::Result<()> {
+    // SAFETY: `path` and `name` are valid strings, and `value` is read for
+    // its own length alone.
+    let set = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if set < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Cut or stretch the file at `path` to `length` bytes, by its path: no
+/// descriptor is opened for writing, as `truncate` takes none. A link is
+/// followed.
+pub fn truncate_to(path: &CStr, length: u64) -> io::Result<()> {
+    let length =
+        libc::off_t::try_from(length).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    // SAFETY: `path` is a valid string; the call reads nothing else.
+    if unsafe { libc::truncate(path.as_ptr(), length) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
 /// Make a named pipe at `path`. Nothing is opened through it.
 pub fn make_fifo(path: &CStr) -> io::Result<()> {
     // SAFETY: `path` is a valid string and the mode is plain. The call makes
@@ -1299,6 +1332,37 @@ pub fn call_in_x32(number: libc::c_long) -> io::Result<libc::c_long> {
     Ok(result)
 }
 
+/// Make `getpid` through the 32-bit table, by the `int 0x80` instruction a
+/// 32-bit program uses, which a program on x86-64 can use too. Only used to
+/// show that the filter stops it: the filter reads the number of a call by
+/// the table it was made through, and a 32-bit number names another call.
+#[cfg(target_arch = "x86_64")]
+pub fn call_in_i386_getpid() -> io::Result<i64> {
+    // `getpid` in the 32-bit table.
+    const GETPID: i64 = 20;
+    let result: i64;
+    // SAFETY: `getpid` takes no argument and touches no memory. The kernel
+    // answers in rax; r8 to r11 are said to be overwritten, as kernels before
+    // 4.17 left them so after `int 0x80`.
+    unsafe {
+        std::arch::asm!(
+            "int 0x80",
+            inlateout("rax") GETPID => result,
+            out("r8") _,
+            out("r9") _,
+            out("r10") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    // The 32-bit table answers in eax: an error is a small negative number.
+    let answered = i64::from(result as i32);
+    if answered < 0 {
+        return Err(io::Error::from_raw_os_error(-answered as i32));
+    }
+    Ok(answered)
+}
+
 /// Fit a process limit into the kernel's own integer for it.
 #[cfg(target_pointer_width = "64")]
 fn rlim(limit: u64) -> libc::rlim_t {
@@ -1377,33 +1441,320 @@ fn unlimited(value: libc::rlim_t) -> u64 {
     }
 }
 
-/// Each call of io_uring that this machine has, tried once so that nothing
-/// is made whatever answers it: `io_uring_setup` for one entry with no
-/// parameters to read, which the kernel answers `EFAULT`, and
-/// `io_uring_enter` and `io_uring_register` on a descriptor that is not open,
-/// which it answers `EBADF`. Only used to show who answers: the filter of a
-/// cell refuses all three with `EPERM` before the kernel looks at them.
-pub fn io_uring_tried() -> Vec<(&'static str, io::Result<libc::c_long>)> {
-    // The highest descriptor number there is, which no process here holds.
-    const NOT_OPEN: libc::c_ulong = 0x7fff_ffff;
-    let calls: [(&str, syscalls::Call, &[libc::c_ulong]); 3] = [
-        ("io_uring_setup", syscalls::Call::IoUringSetup, &[1, 0]),
-        (
-            "io_uring_enter",
-            syscalls::Call::IoUringEnter,
-            &[NOT_OPEN, 0, 0, 0],
+/// How the kernel answers a call the filter of a cell refuses, made as
+/// [`REFUSED`] makes it, where no filter is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kernel {
+    /// With another answer than the filter's: which of the two answered is
+    /// plain from the answer.
+    Tells,
+    /// So from this version of Linux on. Before it, the kernel refused the
+    /// call for want of a privilege first, as the filter does.
+    TellsFrom(u32, u32),
+    /// So unless this setting of the kernel is not 0, when it refuses the
+    /// call itself, as the filter does.
+    TellsUnless(&'static str),
+    /// It refuses the call for want of a capability before it reads
+    /// anything, as the filter does. A cell holds no capability, so there
+    /// the call is refused twice, and only the filter's own test tells the
+    /// two apart. Such a call is not made where no filter is.
+    Refuses,
+}
+
+/// A call the filter of a cell refuses, with arguments that make nothing
+/// whoever answers: every pointer is null, every descriptor is one no
+/// process holds, and every set of flags is one the kernel turns down
+/// before it does anything.
+#[derive(Clone, Copy, Debug)]
+pub struct Refused {
+    /// The call's name, as its manual page has it, and what is asked of it.
+    pub name: &'static str,
+    /// The call.
+    pub call: syscalls::Call,
+    /// Its arguments.
+    pub arguments: &'static [libc::c_ulong],
+    /// What the filter of a cell answers it with.
+    pub filter: libc::c_int,
+    /// How the kernel answers it where no filter is.
+    pub kernel: Kernel,
+}
+
+/// The highest descriptor number there is, which no process here holds.
+const NOT_OPEN: libc::c_ulong = 0x7fff_ffff;
+/// A flag no call takes.
+const NO_SUCH_FLAG: libc::c_ulong = 0x8000_0000;
+/// `CLONE_THREAD` without `CLONE_SIGHAND`, which the kernel turns down
+/// before it makes a process: a clone asked for this way makes none.
+const NO_PROCESS: libc::c_ulong = libc::CLONE_THREAD as libc::c_ulong;
+
+/// The flags of a `clone` that asks for `namespace`, put where this machine
+/// reads them. It makes no process whoever answers.
+const fn clone_asking(namespace: libc::c_int) -> [libc::c_ulong; 2] {
+    let flags = namespace as libc::c_ulong | NO_PROCESS;
+    if syscalls::CLONE_FLAGS_ARGUMENT == 0 {
+        [flags, 0]
+    } else {
+        [0, flags]
+    }
+}
+
+/// Every call the filter of a cell refuses, each as it is made to show who
+/// answers: the filter, before the kernel looks, or the kernel. Where no
+/// filter is, the kernel answers each as its entry says: a null pointer is
+/// `EFAULT`, a descriptor not open is `EBADF`, flags no call takes are
+/// `EINVAL`, a command no call knows is `EINVAL` or `EOPNOTSUPP`, and a call
+/// the kernel no longer has is `ENOSYS`. A test of the filter's own program
+/// holds that each is refused there with the answer given here, and that no
+/// call the filter refuses is missing.
+pub const REFUSED: &[Refused] = &{
+    use Kernel::{Refuses, Tells, TellsFrom, TellsUnless};
+    use syscalls::Call;
+    const fn entry(
+        name: &'static str,
+        call: Call,
+        arguments: &'static [libc::c_ulong],
+        kernel: Kernel,
+    ) -> Refused {
+        Refused {
+            name,
+            call,
+            arguments,
+            filter: libc::EPERM,
+            kernel,
+        }
+    }
+    [
+        // The mount family. Where the kernel's first test is for the
+        // capability to mount, the call is refused twice in a cell.
+        entry("mount of nothing", Call::Mount, &[0, 0, 0, 0, 0], Tells),
+        entry("umount of nothing", Call::Umount, &[0], TellsFrom(5, 9)),
+        entry(
+            "umount2 with no such flag",
+            Call::Umount2,
+            &[0, NO_SUCH_FLAG],
+            Tells,
         ),
-        (
-            "io_uring_register",
-            syscalls::Call::IoUringRegister,
-            &[NOT_OPEN, 0, 0, 0],
+        entry("pivot_root", Call::PivotRoot, &[0, 0], Refuses),
+        entry("chroot to nothing", Call::Chroot, &[0], Tells),
+        entry(
+            "open_tree with no such flag",
+            Call::OpenTree,
+            &[NOT_OPEN, 0, NO_SUCH_FLAG],
+            Tells,
         ),
-    ];
-    calls
-        .into_iter()
-        .filter(|(_, call, _)| call.number() >= 0)
-        .map(|(name, call, args)| (name, raw_call(call.number(), args)))
-        .collect()
+        entry(
+            "move_mount",
+            Call::MoveMount,
+            &[NOT_OPEN, 0, NOT_OPEN, 0, 0],
+            Refuses,
+        ),
+        entry(
+            "mount_setattr with no such flag",
+            Call::MountSetattr,
+            &[NOT_OPEN, 0, NO_SUCH_FLAG, 0, 0],
+            Tells,
+        ),
+        entry("fsopen", Call::Fsopen, &[0, 0], Refuses),
+        entry(
+            "fsconfig of no key",
+            Call::Fsconfig,
+            &[NOT_OPEN, 0, 0, 0, 0],
+            Tells,
+        ),
+        entry("fsmount", Call::Fsmount, &[NOT_OPEN, 0, 0], Refuses),
+        entry("fspick", Call::Fspick, &[NOT_OPEN, 0, 0], Refuses),
+        entry(
+            "open_tree_attr with no such flag",
+            Call::OpenTreeAttr,
+            &[NOT_OPEN, 0, NO_SUCH_FLAG, 0, 0],
+            Tells,
+        ),
+        // Namespaces: no new one, and none of another process's.
+        entry("unshare with no such flag", Call::Unshare, &[1], Tells),
+        entry("setns to no descriptor", Call::Setns, &[NOT_OPEN, 0], Tells),
+        entry(
+            "clone asking for a mount namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWNS),
+            Tells,
+        ),
+        entry(
+            "clone asking for a UTS namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWUTS),
+            Tells,
+        ),
+        entry(
+            "clone asking for an IPC namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWIPC),
+            Tells,
+        ),
+        entry(
+            "clone asking for a user namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWUSER),
+            Tells,
+        ),
+        entry(
+            "clone asking for a PID namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWPID),
+            Tells,
+        ),
+        entry(
+            "clone asking for a network namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWNET),
+            Tells,
+        ),
+        entry(
+            "clone asking for a cgroup namespace",
+            Call::Clone,
+            &clone_asking(libc::CLONE_NEWCGROUP),
+            Tells,
+        ),
+        Refused {
+            name: "clone3 of nothing",
+            call: Call::Clone3,
+            arguments: &[0, 0],
+            filter: libc::ENOSYS,
+            kernel: Tells,
+        },
+        // Kernel code, the machine, and its accounting.
+        entry("init_module", Call::InitModule, &[0, 0, 0], Refuses),
+        entry(
+            "finit_module",
+            Call::FinitModule,
+            &[NOT_OPEN, 0, 0],
+            Refuses,
+        ),
+        entry("delete_module", Call::DeleteModule, &[0, 0], Refuses),
+        entry("kexec_load", Call::KexecLoad, &[0, 0, 0, 0], Refuses),
+        entry(
+            "kexec_file_load",
+            Call::KexecFileLoad,
+            &[NOT_OPEN, NOT_OPEN, 0, 0, 0],
+            Refuses,
+        ),
+        entry("reboot with no magic", Call::Reboot, &[0, 0, 0, 0], Refuses),
+        entry("swapon", Call::Swapon, &[0, 0], Refuses),
+        entry("swapoff", Call::Swapoff, &[0], Refuses),
+        entry("acct", Call::Acct, &[0], Refuses),
+        entry(
+            "quotactl of no such type",
+            Call::Quotactl,
+            &[0xff, 0, 0, 0],
+            Tells,
+        ),
+        entry(
+            "quotactl_fd on no descriptor",
+            Call::QuotactlFd,
+            &[NOT_OPEN, 0, 0, 0],
+            Tells,
+        ),
+        entry(
+            "nfsservctl, which Linux no longer has",
+            Call::Nfsservctl,
+            &[0, 0, 0],
+            Tells,
+        ),
+        // What reaches into the kernel's own workings.
+        entry(
+            "bpf with no such command",
+            Call::Bpf,
+            &[0xffff, 0, 0],
+            TellsFrom(6, 5),
+        ),
+        entry(
+            "perf_event_open of nothing",
+            Call::PerfEventOpen,
+            &[0, 0, 0, 0, 0],
+            Tells,
+        ),
+        // UFFD_USER_MODE_ONLY, which needs no privilege, and a flag no
+        // descriptor takes.
+        entry(
+            "userfaultfd with no such flag",
+            Call::Userfaultfd,
+            &[0x11],
+            TellsFrom(5, 11),
+        ),
+        entry(
+            "keyctl with no such command",
+            Call::Keyctl,
+            &[0xffff, 0, 0, 0, 0],
+            Tells,
+        ),
+        entry("add_key of no type", Call::AddKey, &[0, 0, 0, 0, 0], Tells),
+        entry(
+            "request_key of no type",
+            Call::RequestKey,
+            &[0, 0, 0, 0],
+            Tells,
+        ),
+        // io_uring: its operations run without system calls, past any
+        // filter, so the ring itself is refused.
+        entry(
+            "io_uring_setup with no parameters",
+            Call::IoUringSetup,
+            &[1, 0],
+            TellsUnless("/proc/sys/kernel/io_uring_disabled"),
+        ),
+        entry(
+            "io_uring_enter on no ring",
+            Call::IoUringEnter,
+            &[NOT_OPEN, 0, 0, 0],
+            Tells,
+        ),
+        entry(
+            "io_uring_register on no ring",
+            Call::IoUringRegister,
+            &[NOT_OPEN, 0, 0, 0],
+            Tells,
+        ),
+        // The size of the kernel's log, which it tells anyone unless told not to.
+        entry(
+            "syslog asking the size of the log",
+            Call::Syslog,
+            &[10, 0, 0],
+            TellsUnless("/proc/sys/kernel/dmesg_restrict"),
+        ),
+        // The x86 calls for the machine's ports and segments.
+        entry("vm86", Call::Vm86, &[0, 0], Refuses),
+        entry(
+            "modify_ldt with no such function",
+            Call::ModifyLdt,
+            &[99, 0, 0],
+            Tells,
+        ),
+        entry("ioperm of no port", Call::Ioperm, &[0, 0, 0], Tells),
+        entry("iopl above the highest level", Call::Iopl, &[4], Tells),
+    ]
+};
+
+/// The answer to one entry of [`REFUSED`], made here. `None` where this
+/// machine has no such call.
+pub fn try_refused(refused: &Refused) -> Option<io::Result<libc::c_long>> {
+    let number = refused.call.number();
+    if number < 0 {
+        return None;
+    }
+    let answered = raw_call(number, refused.arguments);
+    // `modify_ldt` answers in an `int`, as its first callers did: the kernel
+    // cuts its answer to 32 bits, so that an error comes back as a large
+    // number. Read as an `int`, it is the error it is.
+    if refused.call == syscalls::Call::ModifyLdt {
+        if let Ok(value) = answered {
+            let value = value as i32;
+            return Some(if value < 0 {
+                Err(io::Error::from_raw_os_error(-value))
+            } else {
+                Ok(libc::c_long::from(value))
+            });
+        }
+    }
+    Some(answered)
 }
 
 /// Make the system call of this number, with no arguments. For a number the

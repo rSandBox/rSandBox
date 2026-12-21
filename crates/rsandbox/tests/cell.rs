@@ -31,6 +31,7 @@ const EXE: &str = env!("CARGO_BIN_EXE_rsandbox");
 const BIN: &str = "/rsandbox/rsandbox";
 const UNLOCK: &str = "RSANDBOX_TEST_UNLOCK";
 const SIGKILL: i32 = 9;
+const SIGSEGV: i32 = 11;
 const SIGSYS: i32 = 31;
 
 // ---- the helpers ----------------------------------------------------------------------------
@@ -437,6 +438,18 @@ fn capability(probe: &str) -> bool {
 /// Whether the kernel has Landlock, from the doctor's own report.
 fn landlock() -> bool {
     capability("Landlock")
+}
+
+/// The version of the kernel's Landlock, from the doctor's report: 0 where
+/// it has none.
+fn landlock_abi() -> u32 {
+    doctor_report()["probes"]
+        .as_array()
+        .and_then(|probes| probes.iter().find(|probe| probe["name"] == "Landlock"))
+        .and_then(|probe| probe["detail"].as_str())
+        .and_then(|detail| detail.strip_prefix("ABI version "))
+        .and_then(|version| version.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Whether the kernel closes the sockets of a read-only grant by itself.
@@ -871,6 +884,148 @@ fn landlock_alone_refuses_writes_to_a_read_only_grant() {
     assert_eq!(text(&dir.join("file.txt")), "as it was\n");
 }
 
+/// A directory to try every change in: two files, an empty directory, and a
+/// directory with a file to remove.
+fn to_alter(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    fill_to_alter(&dir);
+    dir
+}
+
+fn fill_to_alter(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    std::fs::write(dir.join("rename-me.txt"), "named so\n").unwrap();
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/remove-me.txt"), "kept\n").unwrap();
+}
+
+/// Whether `dir` is as [`to_alter`] made it.
+fn as_made(dir: &Path) -> bool {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names == ["empty", "file.txt", "rename-me.txt", "sub"]
+        && std::fs::read_dir(dir.join("sub")).unwrap().count() == 1
+        && std::fs::read_dir(dir.join("empty")).unwrap().count() == 0
+        && text(&dir.join("file.txt")) == "as it was\n"
+}
+
+#[test]
+fn nothing_in_a_read_only_grant_can_be_changed_by_either_lock_alone() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Every change a file or a directory can take, each tried in the cell:
+    // written, cut by its path, opened again for writing through
+    // /proc/self/fd, made, linked beside it and under another directory,
+    // made a symbolic link to, moved, named again, removed.
+    let dir = to_alter("alter-locked");
+    let ran = cell(&["--ro", &at(&dir)], "noalter", &[&at(&dir)]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(as_made(&dir), "the host's directory was changed");
+    if !can_unlock() {
+        return;
+    }
+    // Each of the two locks alone refuses every one. The filter has no rule
+    // for files, and is off with the other lock.
+    for (alone, off, says) in [
+        (
+            "the read-only mount",
+            [LANDLOCK, SECCOMP],
+            "Read-only file system",
+        ),
+        ("Landlock", [MOUNTS, SECCOMP], "Permission denied"),
+    ] {
+        if alone == "Landlock" && !landlock() {
+            eprintln!("skipped: this kernel has no Landlock");
+            continue;
+        }
+        let dir = to_alter("alter-alone");
+        let ran = checking(&["--ro", &at(&dir)], "noalter", &[&at(&dir)])
+            .unlocking(&off)
+            .output();
+        if alone == "Landlock" && landlock_abi() < 3 {
+            // Below its third version, Landlock has no right to cut a file
+            // by its path: the read-only mount alone holds that.
+            assert_eq!(
+                ran.out.trim(),
+                "FAILED noalter: changed: truncated by its path",
+                "{}",
+                ran.describe()
+            );
+        } else {
+            assert!(ran.passed(), "{alone} alone: {}", ran.describe());
+            assert!(ran.out.contains(says), "{alone} alone: {}", ran.describe());
+        }
+        assert!(
+            as_made(&dir),
+            "{alone} alone: the host's directory was changed"
+        );
+    }
+    // With neither, every change is made: the check sees each.
+    let dir = to_alter("alter-open");
+    let ran = checking(&["--ro", &at(&dir)], "noalter", &[&at(&dir)])
+        .unlocking(&[MOUNTS, LANDLOCK])
+        .output();
+    assert!(!ran.passed(), "{}", ran.describe());
+    for change in [
+        "written",
+        "truncated by its path",
+        "opened again for writing through /proc/self/fd",
+        "a file made",
+        "a directory made",
+        "a link made under another directory",
+        "a link made beside it",
+        "a symbolic link made",
+        "moved to another directory",
+        "named again",
+        "removed",
+        "a directory removed",
+    ] {
+        assert!(ran.out.contains(change), "{change}: {}", ran.describe());
+    }
+    assert!(!as_made(&dir));
+}
+
+#[test]
+fn a_read_only_grant_inside_a_writable_one_is_held_by_the_mount_alone() {
+    if unavailable().is_some() || !can_unlock() || !landlock() {
+        return;
+    }
+    // Landlock gives a path the rights of every rule above it as well, and
+    // cannot make a directory stricter than one it is in: a read-only grant
+    // inside a writable one, as `--rw . --ro ./.git`, is writable as far as
+    // Landlock knows. The read-only mount holds it, with Landlock off too.
+    let parent = scratch("alter-nested");
+    let inner = parent.join("inner");
+    let grants = ["--rw", &at(&parent), "--ro", &at(&inner)];
+    for off in [vec![], vec![LANDLOCK, SECCOMP]] {
+        fill_to_alter(&inner);
+        let ran = checking(&grants, "noalter", &[&at(&inner)])
+            .unlocking(&off)
+            .output();
+        assert!(ran.passed(), "{off:?} off: {}", ran.describe());
+        assert!(
+            as_made(&inner),
+            "{off:?} off: the host's directory was changed"
+        );
+    }
+    // With the mounts off, it can be changed. The README says so; this fails
+    // when Landlock comes to hold it too, and the README should change with
+    // it.
+    let _ = std::fs::remove_dir_all(&inner);
+    fill_to_alter(&inner);
+    let ran = checking(&grants, "noalter", &[&at(&inner)])
+        .unlocking(&[MOUNTS, SECCOMP])
+        .output();
+    assert!(!ran.passed(), "{}", ran.describe());
+    assert!(ran.out.contains("written"), "{}", ran.describe());
+}
+
 #[test]
 fn a_socket_file_and_a_named_pipe_are_made_only_where_the_cell_may_write() {
     if unavailable().is_some() {
@@ -1034,25 +1189,102 @@ fn a_call_in_the_x32_table_does_not_get_past_the_filter() {
 }
 
 #[test]
-fn io_uring_is_refused_by_the_filter_before_the_kernel_looks() {
+fn every_call_the_filter_refuses_is_refused_in_a_cell_before_the_kernel_looks() {
     if unavailable().is_some() {
         return;
     }
-    // io_uring runs its operations without system calls, so no filter sees
-    // them: no ring may be made. Each of its three calls is made for real in
-    // a cell, and each is refused with EPERM, which the kernel gives none of
-    // them as they are made.
-    let ran = cell(&[], "nouring", &[]);
+    // Every call the filter refuses is made for real in a cell, with
+    // arguments that make nothing whoever answers, and each gets the
+    // filter's answer. io_uring is among them: its operations run without
+    // system calls, so no filter sees them, and the ring is what is refused.
+    let ran = cell(&[], "norefused", &[]);
     assert!(ran.passed(), "{}", ran.describe());
-    assert!(ran.out.contains("io_uring_setup"), "{}", ran.describe());
-    // With the filter off and the other two locks on, the same calls reach
-    // the kernel, which answers each in its own way: the refusals were the
-    // filter's.
+    // With the filter off and the other two locks on, the kernel answers
+    // each that it does not refuse for want of a capability, and not as the
+    // filter does: the refusals were the filter's.
     if can_unlock() {
-        let ran = checking(&[], "uring", &[]).unlocking(&[SECCOMP]).output();
+        let ran = checking(&[], "refused-kernel", &[])
+            .unlocking(&[SECCOMP])
+            .output();
         assert!(ran.passed(), "{}", ran.describe());
+        for answered in [
+            "mount of nothing: Bad address",
+            "setns to no descriptor: Bad file descriptor",
+            "clone asking for a user namespace: Invalid argument",
+            "clone3 of nothing: Invalid argument",
+            "io_uring_enter on no ring: Bad file descriptor",
+            "keyctl with no such command: Operation not supported",
+        ] {
+            assert!(ran.out.contains(answered), "{answered}: {}", ran.describe());
+        }
+        // And the check of the refusals fails there: it tells a filter from none.
+        let ran = checking(&[], "norefused", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn a_call_in_the_32_bit_table_does_not_get_past_the_filter() {
+    if unavailable().is_some() || !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    // A 64-bit program can make a call through the 32-bit table with
+    // `int 0x80`, where the numbers name other calls. A filter that read the
+    // number alone would be passed so; this one kills the process first.
+    // Where no filter is, the call goes through, unless this kernel runs no
+    // 32-bit calls at all.
+    let mut runs_32_bit_calls = None;
+    if can_unlock() {
+        let open = checking(&[], "i386-open", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        runs_32_bit_calls = Some(open.out.contains("through the 32-bit table answered"));
+        if runs_32_bit_calls == Some(true) {
+            assert!(open.passed(), "{}", open.describe());
+        }
+    }
+    let ran = cell(&[], "i386", &[]);
+    match runs_32_bit_calls {
+        Some(true) => assert_eq!(
+            ran.code(),
+            128 + SIGSYS,
+            "expected death by SIGSYS: {}",
+            ran.describe()
+        ),
+        // A kernel without 32-bit calls refuses them before any filter: the
+        // instruction faults, or the call is answered ENOSYS.
+        _ => assert!(
+            ran.code() == 128 + SIGSYS || ran.code() == 128 + SIGSEGV || ran.passed(),
+            "{}",
+            ran.describe()
+        ),
+    }
+}
+
+#[test]
+fn what_a_file_says_of_itself_is_held_by_the_read_only_mount() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("metadata");
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    let file = at(&dir.join("file.txt"));
+    // Its mode, its owner and its times, each set to what it is: refused.
+    let ran = cell(&["--ro", &at(&dir)], "nometa", &[&file]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // Landlock has no rule for what a file says of itself, so of a
+    // read-only grant this alone is held by one lock: with the mounts off,
+    // it can be changed. The README says so; this fails when Landlock comes
+    // to hold it too, and the README should change with it.
+    if can_unlock() {
+        let ran = checking(&["--ro", &at(&dir)], "nometa", &[&file])
+            .unlocking(&[MOUNTS])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
         assert!(
-            ran.out.contains("io_uring_enter: Bad file descriptor"),
+            ran.out.contains("its mode, its owner, its times"),
             "{}",
             ran.describe()
         );

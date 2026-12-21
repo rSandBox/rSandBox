@@ -687,6 +687,63 @@ fn a_name_is_looked_up_only_where_a_rule_names_it_and_reached_only_where_granted
 }
 
 #[test]
+fn a_grant_of_every_address_of_the_sixth_version_does_not_reach_the_fourth_in_disguise() {
+    if unavailable().is_some() {
+        return;
+    }
+    let host = Host::start();
+    let port = host.port.to_string();
+    let had = host.taken();
+    // Every address of the sixth version, on the host's port. A socket made
+    // to `::ffff:127.0.0.1` is made to 127.0.0.1, so a rule judged by how
+    // the address is written would reach the host's loopback through it.
+    for disguised in ["::ffff:127.0.0.1", "::ffff:7f00:1"] {
+        let ran = checking(
+            &["--reach", &format!("[::/0]:{port}")],
+            "gate-connect",
+            &[&format!("[{disguised}]:{port}")],
+        )
+        .output();
+        let said = note(&ran, "gate-connect");
+        assert!(
+            said.starts_with("status=HTTP/1.1 403 Forbidden"),
+            "{disguised}: {said}"
+        );
+    }
+    // Nor the metadata of a cloud, on the web's ports: refused before any
+    // connection is tried.
+    let ran = checking(
+        &["--reach", "[::/0]"],
+        "gate-connect",
+        &["[::ffff:169.254.169.254]:80"],
+    )
+    .output();
+    let said = note(&ran, "gate-connect");
+    assert!(said.starts_with("status=HTTP/1.1 403 Forbidden"), "{said}");
+    assert_eq!(host.taken(), had, "the loopback was reached in disguise");
+    // Granted as the address of the fourth version it is, it is reached in
+    // either form; and so where a rule is written for the mapped space.
+    for rule in [
+        format!("127.0.0.1:{port}"),
+        format!("[::ffff:127.0.0.0/104]:{port}"),
+    ] {
+        let ran = checking(
+            &["--reach", &rule],
+            "gate-connect",
+            &[&format!("[::ffff:127.0.0.1]:{port}")],
+        )
+        .output();
+        let said = note(&ran, "gate-connect");
+        assert!(
+            said.starts_with("status=HTTP/1.1 200 Connection established"),
+            "{rule}: {said}"
+        );
+        assert!(said.ends_with("from the host"), "{rule}: {said}");
+    }
+    assert_eq!(host.taken() - had, 2);
+}
+
+#[test]
 fn a_line_is_kept_for_each_connection_and_the_chain_is_whole() {
     if unavailable().is_some() {
         return;

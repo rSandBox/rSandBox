@@ -69,6 +69,15 @@ fn report(name: &str, outcome: Outcome) -> ExitCode {
 
 type Outcome = Result<String, String>;
 
+/// The major and minor version of a kernel's release, as `6.18` of
+/// `6.18.33.2-microsoft-standard-WSL2`; nothing where it says none.
+fn version_of(release: &str) -> (u32, u32) {
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|number| number.parse().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+}
+
 fn one(name: &str, rest: &[OsString]) -> Result<String, String> {
     match rest {
         [arg] => Ok(arg.to_string_lossy().into_owned()),
@@ -467,52 +476,220 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
             Err(error) => Err(format!("unshare failed for another reason: {error}")),
             Ok(()) => Err("unshare worked".to_string()),
         },
-        // That no io_uring ring can be made. Its operations run without
-        // system calls, so no filter would see them: the ring itself is what
-        // the filter refuses. Each call is made for real, and each must be
-        // answered EPERM. The kernel answers none of them so here: a ring
-        // with no parameters is EFAULT, a descriptor not open is EBADF.
-        "nouring" => {
-            let tried = sys::io_uring_tried();
+        // That every call the filter refuses is refused, made for real, each
+        // with the filter's own answer. Each is made as sys::REFUSED says, so
+        // that it makes nothing whoever answers. Among them is io_uring,
+        // whose operations run without system calls, past any filter: the
+        // ring itself is what is refused.
+        "norefused" => {
+            let mut made = 0;
             let mut not_refused = Vec::new();
-            for (name, answered) in &tried {
+            for refused in sys::REFUSED {
+                let Some(answered) = sys::try_refused(refused) else {
+                    continue;
+                };
+                made += 1;
                 match answered {
-                    Err(error) if error.raw_os_error() == Some(sys::EPERM) => {}
-                    Err(error) => not_refused.push(format!("{name} reached the kernel: {error}")),
-                    Ok(made) => not_refused.push(format!("{name} answered {made}")),
+                    Err(error) if error.raw_os_error() == Some(refused.filter) => {}
+                    Err(error) => not_refused.push(format!("{}: {error}", refused.name)),
+                    Ok(answer) => not_refused.push(format!("{}: answered {answer}", refused.name)),
                 }
             }
-            if !not_refused.is_empty() {
-                Err(not_refused.join("; "))
-            } else if tried.is_empty() {
-                Ok("this machine has no io_uring calls".to_string())
+            if not_refused.is_empty() {
+                Ok(format!(
+                    "{made} calls were refused as the filter refuses them"
+                ))
             } else {
-                let names: Vec<&str> = tried.iter().map(|(name, _)| *name).collect();
-                Ok(format!("refused: {}", names.join(", ")))
+                Err(not_refused.join("; "))
             }
         }
-        // The same calls where no filter is: proof that the refusals above
-        // are the filter's. A kernel that turns io_uring off itself
-        // (kernel.io_uring_disabled) refuses a ring with EPERM too; then
-        // only the other two calls can say who answered.
-        "uring" => {
-            let kernel_refuses_rings =
-                crate::platform::util::read_line("/proc/sys/kernel/io_uring_disabled")
-                    .is_some_and(|value| value != "0");
+        // The same calls where no filter is, but for those the kernel refuses
+        // for want of a capability before anything else. The kernel answers
+        // each itself, and not as the filter does: the refusals above were
+        // the filter's.
+        "refused-kernel" => {
+            let release =
+                crate::platform::util::read_line("/proc/sys/kernel/osrelease").unwrap_or_default();
             let mut answers = Vec::new();
-            for (name, answered) in sys::io_uring_tried() {
+            let mut as_the_filter = Vec::new();
+            for refused in sys::REFUSED {
+                let kernel_may_refuse = match refused.kernel {
+                    sys::Kernel::Refuses => continue,
+                    sys::Kernel::Tells => false,
+                    sys::Kernel::TellsFrom(major, minor) => version_of(&release) < (major, minor),
+                    sys::Kernel::TellsUnless(setting) => {
+                        crate::platform::util::read_line(setting).is_none_or(|value| value != "0")
+                    }
+                };
+                let Some(answered) = sys::try_refused(refused) else {
+                    continue;
+                };
+                let said = match &answered {
+                    Ok(answer) => format!("{}: {answer}", refused.name),
+                    Err(error) => format!("{}: {error}", refused.name),
+                };
                 match answered {
                     Err(error)
-                        if error.raw_os_error() == Some(sys::EPERM)
-                            && !(name == "io_uring_setup" && kernel_refuses_rings) =>
+                        if error.raw_os_error() == Some(refused.filter) && !kernel_may_refuse =>
                     {
-                        return Err(format!("{name} was refused with no filter: {error}"));
+                        as_the_filter.push(said);
                     }
-                    Err(error) => answers.push(format!("{name}: {error}")),
-                    Ok(made) => answers.push(format!("{name}: {made}")),
+                    _ => answers.push(said),
                 }
             }
-            Ok(format!("the kernel answered {}", answers.join("; ")))
+            if as_the_filter.is_empty() {
+                Ok(format!("the kernel answered {}", answers.join("; ")))
+            } else {
+                Err(format!(
+                    "answered as the filter does, with no filter: {}",
+                    as_the_filter.join("; ")
+                ))
+            }
+        }
+        // `getpid` through the 32-bit table, by `int 0x80`. The filter reads
+        // a call's number by the table it was made through, so a call made
+        // through another table is killed before its number is looked at.
+        "i386" | "i386-open" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                match sys::call_in_i386_getpid() {
+                    Ok(answered) if name == "i386" => Err(format!(
+                        "a 32-bit call went through: getpid answered {answered}"
+                    )),
+                    Ok(answered) if answered == i64::from(std::process::id()) => Ok(format!(
+                        "getpid through the 32-bit table answered {answered}"
+                    )),
+                    Ok(answered) => Err(format!(
+                        "getpid through the 32-bit table answered {answered}, not {}",
+                        std::process::id()
+                    )),
+                    Err(error) => Ok(format!("this kernel runs no 32-bit calls: {error}")),
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                Ok("this machine has no 32-bit table to reach".to_string())
+            }
+        }
+        // That nothing in a read-only directory can be changed, in any of the
+        // ways a file or a directory is: written, cut to its own length by
+        // its path, opened again for writing through /proc/self/fd, made,
+        // linked under another directory, named again, removed. What can be
+        // changed is said by name. The directory holds `file.txt`,
+        // `rename-me.txt`, an empty directory `empty`, and a directory `sub`
+        // that holds `remove-me.txt`.
+        "noalter" => {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::ffi::OsStrExt;
+            let dir = std::path::PathBuf::from(one(name, rest)?);
+            let file = dir.join("file.txt");
+            let length = std::fs::metadata(&file)
+                .map_err(|error| format!("{}: {error}", file.display()))?
+                .len();
+            let as_text = |path: &std::path::Path| {
+                CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())
+            };
+            let mut changed = Vec::new();
+            let mut refused = Vec::new();
+            let mut tried = |what: &'static str, done: std::io::Result<()>| match done {
+                Ok(()) => changed.push(what),
+                Err(error) => refused.push(format!("{what}: {error}")),
+            };
+            tried(
+                "written",
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&file)
+                    .map(drop),
+            );
+            tried(
+                "truncated by its path",
+                sys::truncate_to(&as_text(&file)?, length),
+            );
+            let reopened = std::fs::File::open(&file).and_then(|opened| {
+                let again = format!("/proc/self/fd/{}", opened.as_raw_fd());
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(again)
+                    .map(drop)
+            });
+            tried("opened again for writing through /proc/self/fd", reopened);
+            tried(
+                "a file made",
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join("made.txt"))
+                    .map(drop),
+            );
+            tried("a directory made", std::fs::create_dir(dir.join("made")));
+            tried(
+                "a link made under another directory",
+                std::fs::hard_link(&file, dir.join("sub/linked.txt")),
+            );
+            tried(
+                "a link made beside it",
+                std::fs::hard_link(&file, dir.join("linked.txt")),
+            );
+            tried(
+                "a symbolic link made",
+                std::os::unix::fs::symlink("file.txt", dir.join("symbolic")),
+            );
+            tried(
+                "moved to another directory",
+                std::fs::rename(&file, dir.join("sub/moved.txt")),
+            );
+            tried(
+                "named again",
+                std::fs::rename(dir.join("rename-me.txt"), dir.join("renamed.txt")),
+            );
+            tried(
+                "removed",
+                std::fs::remove_file(dir.join("sub/remove-me.txt")),
+            );
+            tried(
+                "a directory removed",
+                std::fs::remove_dir(dir.join("empty")),
+            );
+            if changed.is_empty() {
+                Ok(format!("nothing was changed: {}", refused.join("; ")))
+            } else {
+                Err(format!("changed: {}", changed.join(", ")))
+            }
+        }
+        // That what a file says of itself is not changed: its mode, its
+        // owner and its times, each set to what it already is, and an
+        // extended attribute of the user's. Landlock has no rule for these:
+        // a read-only mount holds them.
+        "nometa" => {
+            use std::os::unix::fs::MetadataExt;
+            let path = one(name, rest)?;
+            let said = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+            let mut changed = Vec::new();
+            if std::fs::set_permissions(&path, said.permissions()).is_ok() {
+                changed.push("its mode");
+            }
+            if std::os::unix::fs::chown(&path, Some(said.uid()), Some(said.gid())).is_ok() {
+                changed.push("its owner");
+            }
+            let modified = said.modified().map_err(|error| error.to_string())?;
+            if std::fs::File::open(&path)
+                .and_then(|file| file.set_modified(modified))
+                .is_ok()
+            {
+                changed.push("its times");
+            }
+            let at = std::ffi::CString::new(path.as_str()).map_err(|error| error.to_string())?;
+            // A file system that keeps no attributes of the user's has
+            // nothing of the kind to change.
+            if sys::set_attribute(&at, c"user.rsandbox", b"changed").is_ok() {
+                changed.push("an attribute");
+            }
+            if changed.is_empty() {
+                Ok(format!("nothing {path} says of itself was changed"))
+            } else {
+                Err(format!("changed: {}", changed.join(", ")))
+            }
         }
         // The same call where nothing refuses it: proof that the refusal
         // above is the filter's, not the kernel's.

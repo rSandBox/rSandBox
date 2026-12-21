@@ -8,13 +8,50 @@ for macOS.
 
 ## Unreleased
 
+### Fixed
+
+* **The gate: a grant of IPv6 reached IPv4 in disguise.** A rule for an
+  IPv6 range was matched against an address as it was written. So
+  `--reach '[::/0]'` also matched `::ffff:127.0.0.1` and
+  `::ffff:169.254.169.254`, and a socket made to either goes to the IPv4
+  address: the host's loopback, or a cloud's metadata on the web ports. An
+  address that carries an IPv4 one (mapped, or under NAT64's `64:ff9b::/96`)
+  is now named only by a rule for the IPv4 address, or by a rule written for
+  the space that carries it (`[::ffff:10.0.0.0/104]`, `[64:ff9b::/96]`).
+  Rules of IPv4, names, and IPv6 rules that do not cover these spaces are
+  unchanged. Found by the audit below; a live test reaches the host's
+  loopback the old way and is refused.
+
 ### Tested
 
-* **io_uring from inside a cell.** Each of its three calls is made for real
-  in a cell and refused with `EPERM`; with only the filter off, the same
-  calls reach the kernel and get its own answers (`EFAULT`, `EBADF`), so the
-  refusal is shown to be the filter's. Before, the filter's refusal of
-  io_uring was tested on the program alone.
+* **Every call the filter refuses, from inside a cell.** Before, the filter's
+  refusals (but for `unshare`, x32, unused numbers, `TIOCSTI` and the
+  socket rules) were tested on its program alone. Now each of the 47 refused
+  calls is made for real in a cell, with arguments that make nothing, and
+  gets the filter's answer. With only the filter off they are made again
+  and the kernel answers each itself, and not as the filter does, so the
+  refusals are shown to be the filter's. Among them: the mount family, a
+  `clone` asking for each namespace, `clone3`, `setns`, `bpf`,
+  `perf_event_open`, `userfaultfd`, the keyring and `io_uring`. A unit test
+  fails if a call the filter refuses is left out of the list.
+* **A 32-bit call from a 64-bit cell.** `getpid` made by `int 0x80` kills the
+  cell with `SIGSYS`; with only the filter off it answers.
+* **Every change to a read-only grant, one lock at a time.** A write,
+  cutting a file by its path, opening it again for writing through
+  `/proc/self/fd`, making a file, a directory, a hard link (beside it and
+  under another directory) or a symbolic link, moving, renaming, removing:
+  each is refused with every lock on, with the mounts alone and with
+  Landlock alone, and each goes through with neither, so the test sees it.
+* **Where only one lock holds a read-only grant.** The audit found two
+  places, and the README said "a bug in one still leaves the other" of
+  every grant. In a read-only grant, a file's mode, owner, times and
+  extended attributes are held by the read-only mount alone: Landlock has no
+  rule for them. And a read-only grant inside a writable one
+  (`--rw . --ro ./.git`) is held by the mount alone: Landlock gives a path
+  the rights of every rule above it, and cannot make a directory stricter
+  than one it is in. Both are now said in the README, the threat model and
+  the architecture, and tested. Each test fails if Landlock comes to hold
+  them, so that the documents change with it.
 
 ## 0.2.0
 

@@ -381,12 +381,33 @@ impl Rules {
     /// cell that may reach a name would reach every address there is by
     /// asking for one of them.
     ///
-    /// An address that carries one of the fourth version is named by a rule
-    /// for the range it is written in, or for the range of the one it
-    /// carries: the connection goes to that address in the end.
+    /// An address that carries one of the fourth version, mapped or under
+    /// the well-known prefix of NAT64, is named by a rule for the one it
+    /// carries: the connection goes to that address in the end. A rule of the
+    /// sixth version names it only where the rule is written for the space
+    /// that carries it, as `[::ffff:10.0.0.0/104]` or `[64:ff9b::/96]` is. A
+    /// wider range, as `[::/0]`, grants addresses of the sixth version, and
+    /// the fourth's in their disguise are not among them: else a rule for
+    /// every address of the sixth would reach the host's loopback and the
+    /// metadata of its cloud as `::ffff:127.0.0.1` and
+    /// `::ffff:169.254.169.254`.
     pub fn names_address(&self, address: IpAddr, port: u16) -> bool {
-        self.names(address, port)
-            || carried(address).is_some_and(|carried| self.names(carried, port))
+        let Some(four) = carried(address) else {
+            return self.names(address, port);
+        };
+        let carrier = if flattened(address) == four {
+            MAPPED
+        } else {
+            CARRIES_V4
+        };
+        self.names(four, port)
+            || self.0.iter().any(|rule| {
+                matches!(rule, Rule::Net { address: net, prefix, ports }
+                    if *prefix >= carrier.1
+                        && in_range(IpAddr::V6(carrier.0), carrier.1, *net)
+                        && in_range(*net, *prefix, address)
+                        && ports.holds(port))
+            })
     }
 
     /// Whether a rule of a range names `address` as it is written.
@@ -505,6 +526,10 @@ const NOT_PUBLIC_V6: [(Ipv6Addr, u8); 14] = [
     (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
     (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
 ];
+
+/// The addresses of the sixth version mapped to those of the fourth,
+/// ::ffff:0:0/96: a socket made to one is made to the one it carries.
+const MAPPED: (Ipv6Addr, u8) = (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96);
 
 /// The well-known prefix of NAT64, 64:ff9b::/96: an address under it carries
 /// an address of the fourth version in its last four bytes, and a translator
@@ -3846,6 +3871,49 @@ mod tests {
         // Every port of a range with a prefix that is nothing.
         assert!(rules(&["0.0.0.0/0:53"]).names_address(address("8.8.8.8"), 53));
         assert!(!rules(&["0.0.0.0/0:53"]).names_address(address("8.8.8.8"), 54));
+    }
+
+    #[test]
+    fn a_grant_of_the_sixth_version_holds_none_of_the_fourth_in_its_disguise() {
+        // Every address of the sixth version, on the web's ports: those of
+        // the sixth, the loopback among them, as asked.
+        let six = rules(&["[::/0]"]);
+        assert!(six.names_address(address("2606:4700:4700::1111"), 443));
+        assert!(six.names_address(address("::1"), 80));
+        // And not the fourth, however it is put in the sixth: the host's
+        // loopback, its network and the metadata of its cloud are each
+        // reached by a socket made to one of these. A rule of the fourth
+        // version names them, or one written for the space that carries them.
+        for disguised in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(!six.names_address(address(disguised), 80), "{disguised}");
+            assert!(!six.takes_resolved(address(disguised), 80), "{disguised}");
+        }
+        // A public one is not named either; a name may still resolve to it.
+        assert!(!six.names_address(address("::ffff:8.8.8.8"), 80));
+        assert!(six.takes_resolved(address("::ffff:8.8.8.8"), 80));
+        assert!(!rules(&["[::/1]:80"]).names_address(address("::ffff:127.0.0.1"), 80));
+        assert!(!rules(&["[::/64]:80"]).names_address(address("::ffff:127.0.0.1"), 80));
+        assert!(!rules(&["[64:ff9b::/32]"]).names_address(address("64:ff9b::a9fe:a9fe"), 80));
+        // Written for the space that carries them, a rule names them there.
+        let mapped = rules(&["[::ffff:10.0.0.0/104]:5432"]);
+        assert!(mapped.names_address(address("::ffff:10.1.2.3"), 5432));
+        assert!(!mapped.names_address(address("::ffff:11.1.2.3"), 5432));
+        assert!(!mapped.names_address(address("64:ff9b::a01:203"), 5432));
+        let translated = rules(&["[64:ff9b::/96]"]);
+        assert!(translated.names_address(address("64:ff9b::808:808"), 443));
+        assert!(!translated.names_address(address("::ffff:8.8.8.8"), 443));
+        // And a rule of the fourth names each that carries an address of its own.
+        let four = rules(&["127.0.0.1:8080"]);
+        assert_eq!(address("::ffff:0:0"), IpAddr::V6(MAPPED.0));
+        assert!(four.names_address(address("::ffff:127.0.0.1"), 8080));
+        assert!(four.names_address(address("64:ff9b::7f00:1"), 8080));
+        assert!(!four.names_address(address("::ffff:127.0.0.2"), 8080));
     }
 
     #[test]
