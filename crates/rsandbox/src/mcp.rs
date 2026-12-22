@@ -243,9 +243,14 @@ fn described(spec: &Spec) -> String {
     } else {
         "it has no device files".to_string()
     });
-    said.push(match &spec.network {
-        None => "it has no network but its own loopback".to_string(),
-        Some(network) => {
+    said.push(match (&spec.network, &spec.reach) {
+        (None, None) => "it has no network but its own loopback".to_string(),
+        (None, Some(rules)) => format!(
+            "it reaches {} through a gate, the proxy its environment names, and no other \
+             place; a rule without a port is ports 80 and 443",
+            listed(&rules.said())
+        ),
+        (Some(network), _) => {
             let mut grants = Vec::new();
             if network.any_port {
                 grants.push("any TCP port may be reached".to_string());
@@ -354,7 +359,7 @@ fn tools(spec: &Spec) -> Value {
             },
             "annotations": {
                 "readOnlyHint": false,
-                "openWorldHint": spec.network.is_some()
+                "openWorldHint": spec.network.is_some() || spec.reach.is_some()
             }
         },
         {
@@ -1557,5 +1562,31 @@ mod tests {
         // Not first, it is one of the grants, and is left to them.
         let late = args(&["--ro", "/usr", "--at-once"]);
         assert_eq!(at_once(&late).unwrap().1.len(), 3);
+    }
+
+    #[test]
+    fn a_client_is_told_of_the_network_as_the_cell_has_it() {
+        let of = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let spec = cell::grants(&args).unwrap();
+            let open = tools(&spec)[0]["annotations"]["openWorldHint"].clone();
+            (described(&spec), open)
+        };
+        let (said, open) = of(&["--ro", "/usr"]);
+        assert!(
+            said.contains("it has no network but its own loopback"),
+            "{said}"
+        );
+        assert_eq!(open, json!(false));
+        let (said, open) = of(&["--reach", "example.com", "--reach", "10.0.0.0/8:22"]);
+        assert!(!said.contains("no network"), "{said}");
+        assert!(
+            said.contains("it reaches example.com and 10.0.0.0/8:22 through a gate"),
+            "{said}"
+        );
+        assert_eq!(open, json!(true));
+        let (said, open) = of(&["--net", "443"]);
+        assert!(said.contains("TCP ports 443 may be reached"), "{said}");
+        assert_eq!(open, json!(true));
     }
 }

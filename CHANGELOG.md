@@ -26,6 +26,12 @@ limits processes). The entries below say why.
 
 ### Fixed
 
+* **The server said a cell with `--reach` had no network.** What `rsandbox
+  mcp` tells a client of its cell said "it has no network but its own
+  loopback" where the cell reached places through the gate, and the tool
+  `run` was marked `openWorldHint: false`. The cell was held to its rules all
+  the same. It now names the places, and the mark is `true`.
+
 * **The gate: a grant of IPv6 reached IPv4 in disguise.** A rule for an
   IPv6 range was matched against an address as it was written. So
   `--reach '[::/0]'` also matched `::ffff:127.0.0.1` and
