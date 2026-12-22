@@ -27,9 +27,9 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,519, with 137 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox` | 21,555, with 138 unit tests | none: `#![forbid(unsafe_code)]` in every file |
 | `rsandbox-sys` | 3,938 hand-written, with 27 unit tests, and 1,394 generated | 125 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 4,134, 89 tests | none |
+| `tests/cell.rs` | 4,181, 90 tests | none |
 | `tests/gate.rs` | 1,787, 18 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
 | `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
@@ -246,7 +246,9 @@ are for, and the table says 121.
     sentence goes back to the launcher on a pipe of the cell's own, and the
     line of `--result` says `failed`, with it. Until 2026-12-18 the launcher
     could only see the exit code, and wrote `exit` with 125 or 127 as if the
-    command had run.
+    command had run. Until 2026-12-22 it still did where the cell could not
+    be built, for it read the sentence as the moment the command started:
+    the two now come each behind a mark of its own.
 
 ## 4. The generated table
 

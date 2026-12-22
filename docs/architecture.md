@@ -1163,7 +1163,7 @@ source.
 
 ## 13. How it is tested
 
-329 tests, run in debug and in release builds and one at a time, on
+331 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1223,6 +1223,9 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   launcher forked — at a directory of the cell that is not there, at a
   program that cannot be run — ends `125` and `127` as before, and its line
   says `failed`, with the sentence, and no code and no time for a command.
+  Each step of the building is broken in turn, and the line has to name the
+  step; a grant with a file in its way is refused as a caller meets it, and
+  the line and the record both say why.
 * **The server is driven over pipes, as a harness drives it** (15 tests). A
   client of the suite's own speaks both revisions of the protocol, and each
   answer is checked in the shape of its own; a command runs in the cell and

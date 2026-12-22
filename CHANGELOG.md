@@ -23,6 +23,16 @@ for macOS.
   `NO_PROXY` names, is judged the same way. Found by the audit below; a live
   test reaches the host's loopback the old way and is refused, and the gate's
   fuzz target holds the rule over any rule it reads.
+* **A cell that could not be built was recorded as a command that exited.**
+  When the building failed after the launcher had forked (a grant that is to
+  be where a file is in the way, say), the line of `--result` and the entry in
+  the record said `exit` with code 125, no `error`, and a `build_ms` of 74
+  years. Nothing had run, and both now say so: `failed`, with the
+  sentence, and no code. What came on the error output, and the exit code of
+  `rsandbox run`, were right and are unchanged. Records written before keep
+  what they say: an entry of 0.2.0 or earlier that `ended` with `exit` and
+  `code` 125, and whose `build_ms` is above 2,000,000,000,000, is of a cell that
+  was never built.
 
 ### Tested
 

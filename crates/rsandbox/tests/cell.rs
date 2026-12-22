@@ -2577,11 +2577,13 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
     let before = left_behind();
     let points = points();
     assert!(points.len() >= 25, "{points:?}");
+    let result = dir.join("line.json");
     for (point, _) in &points {
         let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&result);
         let ran = run(&chain(&[
             system(),
-            list(&["--rw", &at(&dir)]),
+            list(&["--rw", &at(&dir), "--result", &at(&result)]),
             list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
         ]))
         .with_env("RSANDBOX_TEST_FAIL", point)
@@ -2594,6 +2596,16 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
             ran.describe()
         );
         assert!(!marker.exists(), "{point}: the command ran");
+        // The line says the same, and nothing of a command: none ran.
+        let line: serde_json::Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(line["ended"], "failed", "{point}: {line}");
+        assert_eq!(line["code"], serde_json::Value::Null, "{point}: {line}");
+        assert!(
+            line["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(&format!("stopped on purpose at '{point}'"))),
+            "{point}: {line}"
+        );
         assert!(
             wait_until(5, || hosts_running(&needle(&["__check", "write"]))
                 .is_empty()),
@@ -2605,6 +2617,41 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
         left_behind(),
         "a broken cell left a directory behind"
     );
+}
+
+#[test]
+fn a_cell_that_cannot_be_built_is_no_command_that_exited() {
+    if unavailable().is_some() {
+        return;
+    }
+    // As a caller meets it: a grant that is to be where a file is in the way.
+    // The line and the record both say that nothing ran, and why.
+    let dir = scratch("unbuilt");
+    let (result, record) = (dir.join("line.json"), dir.join("record"));
+    std::fs::create_dir(dir.join("given")).unwrap();
+    std::fs::write(dir.join("given/file"), "").unwrap();
+    let ran = run(&chain(&[
+        system(),
+        list(&["--ro", &format!("{}=/given", at(&dir.join("given")))]),
+        list(&["--ro", &format!("{}=/given/file/x", at(&dir))]),
+        list(&["--result", &at(&result), "--record", &at(&record)]),
+        list(&["--", BIN, "__check", "exit", "0"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    for said in [text(&result), text(&record)] {
+        let said: serde_json::Value = serde_json::from_str(said.trim()).unwrap();
+        assert_eq!(said["ended"], "failed", "{said}");
+        for nothing in ["code", "signal", "build_ms"] {
+            assert_eq!(said[nothing], serde_json::Value::Null, "{nothing}: {said}");
+        }
+        assert!(
+            said["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("a file is in the way")),
+            "{said}"
+        );
+    }
 }
 
 #[test]
