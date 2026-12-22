@@ -459,7 +459,7 @@ impl Engagement {
 
     /// Why a cell is not built under this engagement, as a sentence that
     /// goes on from "nothing ran."; `None` where it is inside.
-    pub fn refuses(&self, spec: &Spec, plan: &Plan) -> Option<String> {
+    pub(crate) fn refuses(&self, spec: &Spec, plan: &Plan) -> Option<String> {
         if let Some(why) = self.closed_at(wall()) {
             return Some(format!("The engagement '{}' {why}", self.file.engagement));
         }

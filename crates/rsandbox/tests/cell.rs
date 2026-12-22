@@ -2448,9 +2448,16 @@ fn left_behind() -> Vec<String> {
 }
 
 /// The mounts of the caller's own namespace. A cell makes every mount of its
-/// in a namespace of its own, and none may show up in this table.
-fn mounts() -> String {
-    std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+/// in a namespace of its own, and none may show up in this table, nor may one
+/// that is there become another. The options of the filesystem behind each are
+/// left out: they are the host's to change, whatever is mounted.
+fn mounts() -> Vec<String> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split(" - ").next())
+        .map(str::to_string)
+        .collect()
 }
 
 #[test]
