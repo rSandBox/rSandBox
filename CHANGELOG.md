@@ -23,6 +23,16 @@ for macOS.
   `NO_PROXY` names, is judged the same way. Found by the audit below; a live
   test reaches the host's loopback the old way and is refused, and the gate's
   fuzz target holds the rule over any rule it reads.
+* **A command started by root kept its capabilities.** Where `rsandbox run`
+  was itself started by root, as in a container, the kernel gave the command
+  every capability back at its `exec`, over the namespaces of its own cell.
+  The documents say it has none. The mounts, Landlock and the system-call
+  filter held all the same: it could not mount, change a read-only grant or
+  make a namespace. It could change the network and the hostname of the cell,
+  and so reach code of the kernel that a cell is there to keep out of reach.
+  The command now has none, whoever starts it, and can gain none. A cell
+  started by any other user never had them. rSandBox is still not meant to be
+  run as root.
 * **A cell that could not be built was recorded as a command that exited.**
   When the building failed after the launcher had forked (a grant that is to
   be where a file is in the way, say), the line of `--result` and the entry in

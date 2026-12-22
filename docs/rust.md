@@ -27,15 +27,15 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,555, with 138 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,938 hand-written, with 27 unit tests, and 1,394 generated | 125 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 4,181, 90 tests | none |
+| `rsandbox` | 21,562, with 138 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 3,959 hand-written, with 27 unit tests, and 1,394 generated | 126 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 4,247, 91 tests | none |
 | `tests/gate.rs` | 1,787, 18 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
 | `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
 | `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
 | `tests/limits.rs` | 212, 7 tests: memory and processor limits, through the binary | none |
-| `fuzz/` | 1,201, nine targets | none |
+| `fuzz/` | 1,233, nine targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
@@ -149,6 +149,11 @@ descriptor opened for writing, a change that Landlock has a right of its own
 for: the standard library cuts a file only through a descriptor. The
 launcher makes none of the three; `rsandbox __check` makes them in a cell.
 The table says 125.
+
+**The block that takes root's capabilities.** `drop_capability_bounds` empties
+the set of capabilities that an `exec` may take from, one `prctl` with
+`PR_CAPBSET_DROP` for each, in one block. Without it a command started by root,
+as in a container, had every capability over the namespaces of its own cell.
 
 **The lints that hold it.** Workspace-wide: `unsafe_code = "forbid"`,
 `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`,

@@ -213,6 +213,27 @@ pub fn set_no_new_privs() -> io::Result<()> {
     Ok(())
 }
 
+/// Empty the set of capabilities that an `exec` may take from. The kernel
+/// gives root its capabilities anew at each `exec`, and root is what uid 0 of a
+/// user namespace is there: with this set empty nobody has one after the next
+/// `exec`, whoever they are. What the calling process holds until then it
+/// keeps, and it needs the right to do this (`CAP_SETPCAP`) in its namespace.
+pub fn drop_capability_bounds() -> io::Result<()> {
+    // The kernel says which it knows by refusing the first it does not. It
+    // keeps them in 64 bits, so there are never more.
+    for capability in 0..64 {
+        // SAFETY: PR_CAPBSET_DROP takes a number and no pointers.
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) } < 0 {
+            let error = last_error();
+            if capability > 0 && error.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// Install a filter that allows every system call. It restricts nothing.
 ///
 /// Installing it only answers the question "can this process install a

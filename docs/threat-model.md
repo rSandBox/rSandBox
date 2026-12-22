@@ -56,7 +56,7 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
   40 kernel operations reachable from an unprivileged container without a
   user namespace and 27 of 40 with one
   ([Edera](https://edera.dev/stories/user-namespaces-are-not-a-security-boundary)).
-  rSandBox shrinks that surface (no capabilities in the cell, no new
+  rSandBox shrinks that surface (no capability for the command, no new
   namespaces, no `io_uring` or `bpf`), but it cannot remove it.
 * **Hardware side channels.** Cache timing and similar attacks work across
   every software boundary, and across VMs too.

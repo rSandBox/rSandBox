@@ -281,6 +281,7 @@ pub enum Point {
     Landlock,
     Seccomp,
     CommandDirectory,
+    Capabilities,
     ProcessLimit,
     CloseInherited,
     Dumpable,
@@ -290,7 +291,7 @@ pub enum Point {
 
 impl Point {
     /// Every step, in the order a cell is built in.
-    pub const ALL: [Point; 26] = [
+    pub const ALL: [Point; 27] = [
         Point::Namespaces,
         Point::MapIds,
         Point::Hostname,
@@ -312,6 +313,7 @@ impl Point {
         Point::Landlock,
         Point::Seccomp,
         Point::CommandDirectory,
+        Point::Capabilities,
         Point::ProcessLimit,
         Point::CloseInherited,
         Point::Dumpable,
@@ -343,6 +345,7 @@ impl Point {
             Point::Landlock => "landlock",
             Point::Seccomp => "seccomp",
             Point::CommandDirectory => "command-directory",
+            Point::Capabilities => "capabilities",
             Point::ProcessLimit => "process-limit",
             Point::CloseInherited => "close-inherited",
             Point::Dumpable => "dumpable",
@@ -1897,7 +1900,11 @@ fn payload(plan: &Plan, command: &[OsString], news: &mut std::fs::File) -> ! {
             ),
         );
     }
-    let ready = test_point(Point::ProcessLimit)
+    // Nobody has a capability in a cell. The `exec` below takes them from
+    // anyone but root, and from root too with none left to give.
+    let ready = test_point(Point::Capabilities)
+        .and_then(|()| sys::drop_capability_bounds())
+        .and_then(|()| test_point(Point::ProcessLimit))
         .and_then(|()| limit_processes(plan))
         .and_then(|()| test_point(Point::CloseInherited))
         // Close everything but the standard streams: nothing of the launcher's

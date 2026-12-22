@@ -1814,6 +1814,72 @@ fn nothing_of_the_launcher_is_inherited_but_the_streams() {
 }
 
 #[test]
+fn the_command_holds_no_capability_even_where_root_started_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/usr/bin/unshare", "/usr/bin/cat", "/usr/bin/sh"]).is_some() {
+        return;
+    }
+    // Root of a user namespace, as in a container. Where the system lets only
+    // programs with a profile have capabilities in one, there is none to be.
+    let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    let root_is_there = !std::fs::read_to_string(restricted).is_ok_and(|text| text.trim() == "1");
+    if !root_is_there {
+        eprintln!("skipped in part: this system lets `unshare` have no capability");
+    }
+    for as_root in [false, true] {
+        if as_root && !root_is_there {
+            continue;
+        }
+        for extra in [&[][..], &["--net"], &["--pids", "50"]] {
+            let args = chain(&[
+                list(&["run"]),
+                system(),
+                list(&["--env", "PATH=/usr/bin:/bin"]),
+                list(extra),
+                // Of the command, and of what it starts.
+                list(&[
+                    "--",
+                    "sh",
+                    "-c",
+                    "cat /proc/$$/status; cat /proc/self/status",
+                ]),
+            ]);
+            let mut command = if as_root {
+                let mut command = Command::new("unshare");
+                command.args(["-Ur", "--", EXE]);
+                command
+            } else {
+                Command::new(EXE)
+            };
+            command.args(args).env_remove(UNLOCK);
+            let ran = Launch(command).output();
+            assert_eq!(ran.code(), 0, "root: {as_root}: {}", ran.describe());
+            let every = |field: &str| -> Vec<String> {
+                ran.out
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+                    .map(|said| said.split_whitespace().next().unwrap().to_string())
+                    .collect()
+            };
+            // Root of its namespace is what it is meant to be.
+            let is_root = every("Uid").iter().all(|uid| uid == "0");
+            assert_eq!(is_root, as_root, "{}", ran.describe());
+            for set in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+                assert_eq!(
+                    every(set),
+                    ["0000000000000000"; 2],
+                    "root: {as_root}, {extra:?}, {set}"
+                );
+            }
+            assert_eq!(every("NoNewPrivs"), ["1"; 2]);
+            assert_eq!(every("Seccomp"), ["2"; 2]);
+        }
+    }
+}
+
+#[test]
 fn a_program_is_found_through_the_path_of_the_cell_only() {
     if unavailable().is_some() {
         return;
