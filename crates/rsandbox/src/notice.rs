@@ -127,7 +127,8 @@ pub struct Line {
     pub error: Option<String>,
     /// The limit asked for, in seconds.
     pub time_limit: Option<u32>,
-    /// From the launcher's start to the command's start.
+    /// From the launcher's start to the command's start; for a cell that was
+    /// `ready`, from the call.
     pub build_ms: Option<u64>,
     /// From the command's start to its end.
     pub command_ms: Option<u64>,
@@ -203,6 +204,10 @@ pub struct Line {
     /// file called itself, and its digest.
     #[serde(default)]
     pub engagement: Option<crate::engagement::Stated>,
+    /// Whether the cell was built before it was called for, by the server of
+    /// `rsandbox mcp`. Said only where it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ready: bool,
 }
 
 /// The machine a cell ran on, as a process without privileges can tell it:
@@ -373,6 +378,7 @@ impl Line {
             isolation: Some("cell".to_string()),
             host: Some(Host::here()),
             engagement: None,
+            ready: false,
         }
     }
 
@@ -518,6 +524,7 @@ mod tests {
             approved: true,
             posture: Some("file-reversible".to_string()),
             exposed: Some(false),
+            ready: false,
             engagement: Some(crate::engagement::Stated {
                 name: "Example, December".to_string(),
                 authorized_by: "A. Person, Example Ltd".to_string(),

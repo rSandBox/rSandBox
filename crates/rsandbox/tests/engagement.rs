@@ -21,7 +21,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -778,40 +778,56 @@ fn a_pinned_file_is_the_same_engagement_with_the_addresses_of_now() {
 
 // ---- its end ----------------------------------------------------------------------------------
 
+/// `attempt` something that has to begin before an engagement ends, with an
+/// end so many seconds from now. `None` from it says that it began too late, as
+/// it may on a machine that waits for its disk: it is given longer then.
+fn before_it_ends(attempt: impl FnMut(u64) -> Option<()>) {
+    assert!(
+        [4, 15, 60].into_iter().find_map(attempt).is_some(),
+        "a minute was not enough to begin in"
+    );
+}
+
 #[test]
 fn a_cell_ends_with_its_engagement() {
     if unavailable() {
         return;
     }
-    let scratch = Scratch::new();
-    let record = scratch.path("record");
-    let key = scratch.path("key");
-    let mut engagement = of(&["127.0.0.1"], &[]);
-    let ends = now().as_secs() + 4;
-    engagement["not_after"] = json!(spelled(ends));
-    let file = scratch.write("e.json", &engagement);
-    let ran = cell(
-        &[
-            "--engagement",
-            &file,
-            "--record",
-            &record,
-            "--record-key",
-            &key,
-        ],
-        &["sleep", "60"],
-    );
-    assert!(now().as_secs_f64() < ends as f64 + 1.0, "it outlived it");
-    assert_eq!(ran.code, 124, "{}", ran.describe());
-    let line = lines(&record).pop().unwrap();
-    assert_eq!(line["ended"], "time-limit", "{line}");
-    assert!(line["time_limit"].as_u64().unwrap() <= 4, "{line}");
-    // From then on there is none.
-    assert!(wait_until(5, || now().as_secs() >= ends));
-    cell(&["--engagement", &file], &["true"]).refused("ended at");
-    let checked = program(&["engagement", "check", &file]);
-    assert_eq!(checked.code, 3, "{}", checked.describe());
-    assert!(checked.out.contains("\"over\""), "{}", checked.describe());
+    before_it_ends(|seconds| {
+        let scratch = Scratch::new();
+        let record = scratch.path("record");
+        let key = scratch.path("key");
+        let mut engagement = of(&["127.0.0.1"], &[]);
+        let ends = now().as_secs() + seconds;
+        engagement["not_after"] = json!(spelled(ends));
+        let file = scratch.write("e.json", &engagement);
+        let ran = cell(
+            &[
+                "--engagement",
+                &file,
+                "--record",
+                &record,
+                "--record-key",
+                &key,
+            ],
+            &["sleep", "60"],
+        );
+        if ran.code == 3 && ran.err.contains("ended at") {
+            return None;
+        }
+        assert!(now().as_secs_f64() < ends as f64 + 1.0, "it outlived it");
+        assert_eq!(ran.code, 124, "{}", ran.describe());
+        let line = lines(&record).pop().unwrap();
+        assert_eq!(line["ended"], "time-limit", "{line}");
+        assert!(line["time_limit"].as_u64().unwrap() <= seconds, "{line}");
+        // From then on there is none.
+        assert!(wait_until(5, || now().as_secs() >= ends));
+        cell(&["--engagement", &file], &["true"]).refused("ended at");
+        let checked = program(&["engagement", "check", &file]);
+        assert_eq!(checked.code, 3, "{}", checked.describe());
+        assert!(checked.out.contains("\"over\""), "{}", checked.describe());
+        Some(())
+    });
 }
 
 #[test]
@@ -819,74 +835,80 @@ fn a_command_that_will_not_stop_reaches_nothing_after_the_end() {
     if unavailable() {
         return;
     }
-    let scratch = Scratch::new();
-    let record = scratch.path("record");
-    let key = scratch.path("key");
-    let host = Host::on("127.0.0.1", 0);
-    let to = format!("127.0.0.1:{}", host.port);
-    let mut engagement = of(&["127.0.0.1"], &[]);
-    let ends = now().as_secs() + 4;
-    engagement["not_after"] = json!(spelled(ends));
-    let file = scratch.write("e.json", &engagement);
-    // It lets the request to stop go by, and goes on asking for the time it
-    // is given to stop in, which ends after the engagement does.
-    let system = system();
-    let args = arguments(
-        &system,
-        &[
-            "--reach",
-            &to,
-            "--engagement",
-            &file,
-            "--record",
-            &record,
-            "--record-key",
-            &key,
-        ],
-        &[
-            "sh",
-            "-c",
-            "trap '' TERM; while :; do \"$0\" __check gate-connect \"$1\"; sleep 0.1; done",
-            BIN,
-            &to,
-        ],
-    );
-    let mut launcher = Command::new(EXE)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let after_the_end = || {
-        lines(&record)
-            .iter()
-            .filter(|line| line.to_string().contains("the engagement ended at"))
-            .count()
-    };
-    // Watched for long enough past the end that a connection let through then
-    // is told from one that was made just before it.
-    let refused = wait_until(15, || {
-        after_the_end() >= 3 && now().as_secs_f64() > ends as f64 + 2.0
+    before_it_ends(|seconds| {
+        let scratch = Scratch::new();
+        let record = scratch.path("record");
+        let key = scratch.path("key");
+        let host = Host::on("127.0.0.1", 0);
+        let to = format!("127.0.0.1:{}", host.port);
+        let mut engagement = of(&["127.0.0.1"], &[]);
+        let ends = now().as_secs() + seconds;
+        engagement["not_after"] = json!(spelled(ends));
+        let file = scratch.write("e.json", &engagement);
+        // It lets the request to stop go by, and goes on asking for the time it
+        // is given to stop in, which ends after the engagement does.
+        let system = system();
+        let args = arguments(
+            &system,
+            &[
+                "--reach",
+                &to,
+                "--engagement",
+                &file,
+                "--record",
+                &record,
+                "--record-key",
+                &key,
+            ],
+            &[
+                "sh",
+                "-c",
+                "trap '' TERM; while :; do \"$0\" __check gate-connect \"$1\"; sleep 0.1; done",
+                BIN,
+                &to,
+            ],
+        );
+        let mut launcher = Command::new(EXE)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let after_the_end = || {
+            lines(&record)
+                .iter()
+                .filter(|line| line.to_string().contains("the engagement ended at"))
+                .count()
+        };
+        // Watched for long enough past the end that a connection let through then
+        // is told from one that was made just before it.
+        let refused = wait_until(seconds + 11, || {
+            (after_the_end() >= 3 && now().as_secs_f64() > ends as f64 + 2.0)
+                || launcher.try_wait().unwrap().is_some()
+        });
+        // A second request to stop is the last.
+        let _ = program(&["__signal", &launcher.id().to_string(), "TERM"]);
+        let status = launcher.wait().unwrap();
+        let taken = host.taken.lock().unwrap().clone();
+        if taken.is_empty() {
+            return None;
+        }
+        assert!(
+            refused,
+            "nothing was refused after the end: {:?}",
+            lines(&record)
+        );
+        assert_eq!(status.code(), Some(124));
+        // The other side takes a connection a moment after it is made.
+        let last = taken.last().unwrap().as_secs_f64();
+        assert!(
+            last < ends as f64 + 0.5,
+            "reached {last}, after the end, {ends}"
+        );
+        assert_eq!(program(&["verify", &record]).code, 0);
+        Some(())
     });
-    // A second request to stop is the last.
-    let _ = program(&["__signal", &launcher.id().to_string(), "TERM"]);
-    let status = launcher.wait().unwrap();
-    assert!(
-        refused,
-        "nothing was refused after the end: {:?}",
-        lines(&record)
-    );
-    assert_eq!(status.code(), Some(124));
-    let taken = host.taken.lock().unwrap().clone();
-    assert!(!taken.is_empty(), "nothing was reached before the end");
-    // The other side takes a connection a moment after it is made.
-    let last = taken.last().unwrap().as_secs_f64();
-    assert!(
-        last < ends as f64 + 0.5,
-        "reached {last}, after the end, {ends}"
-    );
-    assert_eq!(program(&["verify", &record]).code, 0);
 }
 
 #[test]
@@ -894,71 +916,79 @@ fn a_tunnel_still_open_at_the_end_is_closed_then() {
     if unavailable() {
         return;
     }
-    let scratch = Scratch::new();
-    let record = scratch.path("record");
-    let key = scratch.path("key");
-    // The other side goes on talking for as long as it is let, and says when
-    // that ended.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let to = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let talks = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-        loop {
-            match stream.read(&mut [0u8; 256]) {
-                Ok(0) => return now(),
-                Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return now(),
-                _ => {}
+    before_it_ends(|seconds| {
+        let scratch = Scratch::new();
+        let record = scratch.path("record");
+        let key = scratch.path("key");
+        // The other side goes on talking for as long as it is let, and says when
+        // that ended.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let to = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let talks = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            loop {
+                match stream.read(&mut [0u8; 256]) {
+                    Ok(0) => return now(),
+                    Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return now(),
+                    _ => {}
+                }
+                if stream.write_all(b".").is_err() {
+                    return now();
+                }
             }
-            if stream.write_all(b".").is_err() {
-                return now();
-            }
+        });
+        let mut engagement = of(&["127.0.0.1"], &[]);
+        let ends = now().as_secs() + seconds;
+        engagement["not_after"] = json!(spelled(ends));
+        let file = scratch.write("e.json", &engagement);
+        // The request to stop, a moment before the end, goes unheard: what closes
+        // the tunnel is the end itself, and not the ten seconds a cell is given
+        // to stop in.
+        let ran = cell(
+            &[
+                "--reach",
+                &to,
+                "--engagement",
+                &file,
+                "--record",
+                &record,
+                "--record-key",
+                &key,
+            ],
+            &[
+                "sh",
+                "-c",
+                "trap '' TERM; exec \"$0\" __check gate-connect \"$1\"",
+                BIN,
+                &to,
+            ],
+        );
+        let lines = lines(&record);
+        let line = &lines[0];
+        if line["received"].as_u64().unwrap_or(0) == 0 {
+            // Nobody came to the other side in time, and it waits for somebody.
+            drop(TcpStream::connect(&to));
+            talks.join().unwrap();
+            return None;
         }
+        let closed = talks.join().unwrap().as_secs_f64();
+        let end = ends as f64;
+        assert!(
+            closed >= end && closed < end + 2.0,
+            "closed at {closed}, and the end was {end}: {}",
+            ran.describe()
+        );
+        assert_eq!(line["kind"], "connection", "{line}");
+        assert_eq!(line["ended"], "refused", "{line}");
+        assert_eq!(
+            line["why"],
+            format!("the engagement ended at {}", spelled(ends)),
+            "{line}"
+        );
+        assert_eq!(program(&["verify", &record]).code, 0);
+        Some(())
     });
-    let mut engagement = of(&["127.0.0.1"], &[]);
-    let ends = now().as_secs() + 4;
-    engagement["not_after"] = json!(spelled(ends));
-    let file = scratch.write("e.json", &engagement);
-    // The request to stop, a moment before the end, goes unheard: what closes
-    // the tunnel is the end itself, and not the ten seconds a cell is given
-    // to stop in.
-    let ran = cell(
-        &[
-            "--reach",
-            &to,
-            "--engagement",
-            &file,
-            "--record",
-            &record,
-            "--record-key",
-            &key,
-        ],
-        &[
-            "sh",
-            "-c",
-            "trap '' TERM; exec \"$0\" __check gate-connect \"$1\"",
-            BIN,
-            &to,
-        ],
-    );
-    let closed = talks.join().unwrap().as_secs_f64();
-    let end = ends as f64;
-    assert!(
-        closed >= end && closed < end + 2.0,
-        "closed at {closed}, and the end was {end}: {}",
-        ran.describe()
-    );
-    let lines = lines(&record);
-    let line = &lines[0];
-    assert_eq!(line["kind"], "connection", "{line}");
-    assert_eq!(line["ended"], "refused", "{line}");
-    assert_eq!(
-        line["why"],
-        format!("the engagement ended at {}", spelled(ends)),
-        "{line}"
-    );
-    assert!(line["received"].as_u64() > Some(0), "{line}");
-    assert_eq!(program(&["verify", &record]).code, 0);
 }
 
 // ---- the server and the hook ------------------------------------------------------------------

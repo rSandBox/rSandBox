@@ -12,6 +12,8 @@
 //! test below says so when one is not.
 #![deny(unsafe_code)]
 
+#[path = "../../crates/rsandbox/src/ahead.rs"]
+pub mod ahead;
 #[path = "../../crates/rsandbox/src/apparmor.rs"]
 pub mod apparmor;
 #[path = "../../crates/rsandbox/src/bus.rs"]
@@ -76,6 +78,7 @@ mod declared {
         assert_eq!(
             modules,
             [
+                "ahead",
                 "apparmor",
                 "bus",
                 "capacity",

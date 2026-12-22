@@ -105,7 +105,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 365 tests; every input reader fuzzed (ten targets) on every pull
+- 392 tests; every input reader fuzzed (ten targets) on every pull
   request and nightly.
 
 Upgrade from any earlier version with `cargo install --locked rsandbox`.
@@ -520,6 +520,7 @@ time-limit 1
 | `code`, `signal` | the exit code, or the signal that ended the command |
 | `error` | the sentence, when the cell could not be built or was refused |
 | `build_ms`, `command_ms`, `total_ms` | how long building, the command and the whole call took |
+| `ready` | `true` where the server had built the cell before the call; `build_ms` then counts from the call |
 | `grants`, `tmpfs`, `tmpfs_size`, `max_processes`, `devices`, `network`, `gate`, `locks`, `landlock_abi` | the cell as it was actually built |
 | `profile`, `approved`, `posture`, `exposed` | the governance decision and what it was based on |
 | `engagement` | the rules of engagement the cell was held to: `name`, `authorized_by`, `reference`, `not_after`, and the `digest` of the file |
@@ -555,6 +556,12 @@ server on standard input and output, with three tools: `run`, `plan` and
 command and may only *narrow* the limits (a shorter `time`, a `cwd` inside the
 cell). Nothing a model writes can widen the cell. Every cell ends when the
 server's input closes, so a harness that goes away takes its cells with it.
+
+The server keeps one cell built and waiting (`--ready N` for more, `0` for
+none), so a call does not wait for the building. Everything is still decided
+when the call is made: the profile, the engagement and the guard are asked of
+what is on the host then, and a cell that is no longer the one the call would
+get is thrown away unused. Each cell runs one command and is gone.
 
 ```console
 $ rsandbox mcp --profile workspace --rw "$PWD=/work" --cwd /work
@@ -706,6 +713,16 @@ call costs about 10 ns more, opening a file about 0.4 µs more. Real commands
 paid the start-up cost and nothing else: `gcc` 34.1 → 37.6 ms, a `git`
 commit 10.2 → 13.2 ms, Python importing `json`, `http` and `ssl` 26.9 → 30.1 ms.
 Method in [docs/architecture.md](docs/architecture.md).
+
+A tool call through `rsandbox mcp` finds its cell built already. Measured on
+the same machine while it was busy with other work (a load of 10 to 14 on four
+processors), so read the columns against each other and not as what an idle
+machine does:
+
+| A tool call that runs `true`, as the client sees it | built at the call (`--ready 0`) | a cell ready (`--ready 1`) |
+|---|---|---|
+| `/usr` and `/etc` granted | 29 ms | 16 ms |
+| the same, with `--memory` and `--cpus` | 41 ms | 24 ms |
 
 ## Project
 

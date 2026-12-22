@@ -1758,6 +1758,16 @@ impl Gate {
         self.engagement = Some(engagement);
     }
 
+    /// Take over what the stage of a cell built ahead hands over, or has
+    /// handed over, to `other`: the listeners of that cell are this gate's.
+    /// The rules, the engagement and where lines are kept are this one's.
+    pub fn take_the_place_of(&mut self, other: &mut Gate) {
+        self.port = other.port;
+        self.channel = other.channel.take();
+        self.stage_end = None;
+        self.listeners = std::mem::take(&mut other.listeners);
+    }
+
     /// The port of the gate, as the cell is told of it.
     pub fn port(&self) -> u16 {
         self.port

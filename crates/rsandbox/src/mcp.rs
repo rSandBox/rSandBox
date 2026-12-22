@@ -18,11 +18,19 @@
 //! it, and to no other: its methods are no methods where the earlier ones are
 //! spoken, and its fields stand in none of their answers.
 //!
-//! The server builds nothing itself: every cell is the program's own `run`,
-//! started as a child process, and `doctor` is started the same way. A cell
-//! is built between `fork` and `exec`, which is sound only in a process with
-//! one thread, and this one has a few: those that wait on cells, and those
-//! that read what the cells write.
+//! The server builds nothing itself: every cell is a launcher's, started as
+//! a child process, and `doctor` is started the same way. A cell is built
+//! between `fork` and `exec`, which is sound only in a process with one
+//! thread, and this one has a few: those that wait on cells, those that read
+//! what the cells write, and one that keeps launchers ready.
+//!
+//! Building a cell takes longer than a small command runs, and the server
+//! knows its grants before any call comes. So it keeps a launcher or more
+//! (`--ready`) that built its cell already and waits for the command. The
+//! launcher asks on the call all that `rsandbox run` asks, and builds the
+//! cell anew where anything it was built from is not what it was
+//! ([ahead](crate::ahead)). Each cell runs one command, whenever it was
+//! built.
 //!
 //! What a cell writes on its streams is the command's, and is kept to the end
 //! of each, where a failure usually says why. The line about the cell comes
@@ -30,16 +38,18 @@
 //! is tied to the thread that started it, so that it, and its cell with it,
 //! ends however the server goes.
 
+use crate::ahead;
 use crate::cell::{self, Spec};
 use crate::posture::{self, Verdict};
 use rsandbox_sys::linux as sys;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -68,11 +78,15 @@ const TOOLS_FRESH_FOR_MS: u64 = 3_600_000;
 const AT_ONCE: usize = 4;
 const AT_ONCE_MOST: usize = 64;
 const WAITING: usize = 64;
+/// Cells kept ready for calls to come, and the most a caller may ask for.
+const READY: usize = 1;
+const READY_MOST: usize = 64;
 /// How long cells are given to end when the client is gone, before their
 /// launchers are killed, as a launcher killed ends its cell all the same.
 const GIVEN_TO_END: Duration = Duration::from_secs(2);
-/// The descriptor the line about a cell comes to the server on.
-const LINE: i32 = 3;
+/// How long the server waits before it tries again to start a launcher ahead
+/// of a call, where the machine let it start none.
+const TRIED_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// What the server was started with, and what it says of its cell.
 #[derive(Debug)]
@@ -83,6 +97,8 @@ pub struct Server {
     cell_args: Vec<OsString>,
     spec: Spec,
     at_once: usize,
+    /// How many cells are kept ready for calls to come.
+    ready: usize,
     /// What a client is told of the cell, in one paragraph.
     instructions: String,
     /// The tools, in an order that never changes.
@@ -91,14 +107,14 @@ pub struct Server {
     plan: String,
 }
 
-/// `rsandbox mcp [--at-once N] [GRANTS...]`: serve until the standard input
+/// `rsandbox mcp [--at-once N] [--ready N] [GRANTS...]`: serve until the standard input
 /// is closed.
 pub fn run(args: &[OsString]) -> ExitCode {
     let usage = |message: String| -> ExitCode {
         eprintln!("rsandbox mcp: {message}\n\n{}", crate::usage::USAGE);
         ExitCode::from(2)
     };
-    let (at_once, cell_args) = match at_once(args) {
+    let (at_once, ready, cell_args) = match numbers(args) {
         Ok(found) => found,
         Err(message) => return usage(message),
     };
@@ -122,7 +138,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
         }
     };
     let server = match Server::assembled(spec, cell_args.to_vec(), at_once, exe) {
-        Ok(server) => server,
+        Ok(server) => Server { ready, ..server },
         Err(error) => {
             // The refusal of a profile is said as the launcher says it, of what would run.
             let said = error.to_string();
@@ -133,36 +149,51 @@ pub fn run(args: &[OsString]) -> ExitCode {
     // The grants may hold what no other process should read, as a variable
     // of the cell's environment does.
     let _ = cell::hide_command_line(b"rsandbox mcp");
+    // Once for every launcher, and before there is a thread or a child.
+    if server.spec.limits.any() {
+        crate::limits::share();
+    }
     serve(&Arc::new(server))
 }
 
-/// `--at-once N` or `--at-once=N`, as the first argument if at all, and the
-/// rest: the grants of the cell. It comes first because an option is not
-/// looked for among the grants, where one may be the value of another.
-fn at_once(args: &[OsString]) -> Result<(usize, &[OsString]), String> {
-    let Some(first) = args.first() else {
-        return Ok((AT_ONCE, args));
-    };
-    let text = first.to_string_lossy();
-    let named = |number: &str| -> Result<usize, String> {
-        number
+/// `--at-once N` and `--ready N`, before the grants of the cell if at all, and
+/// then those. They come first because an option is not looked for among the
+/// grants, where one may be the value of another.
+fn numbers(args: &[OsString]) -> Result<(usize, usize, &[OsString]), String> {
+    let (mut at_once, mut ready) = (None, None);
+    let mut left = args;
+    while let Some(first) = left.first() {
+        let text = first.to_string_lossy();
+        let (name, given) = match text.split_once('=') {
+            Some((name, given)) => (name.to_string(), Some(given.to_string())),
+            None => (text.to_string(), None),
+        };
+        let (kept, least, most) = match name.as_str() {
+            "--at-once" => (&mut at_once, 1, AT_ONCE_MOST),
+            "--ready" => (&mut ready, 0, READY_MOST),
+            _ => break,
+        };
+        let joined = given.is_some();
+        let Some(number) =
+            given.or_else(|| left.get(1).map(|next| next.to_string_lossy().to_string()))
+        else {
+            return Err(format!(
+                "{name} needs a number, and comes before the grants"
+            ));
+        };
+        let number = number
             .parse::<usize>()
             .ok()
-            .filter(|at_once| (1..=AT_ONCE_MOST).contains(at_once))
+            .filter(|number| (least..=most).contains(number))
             .ok_or_else(|| {
-                format!("--at-once takes a number from 1 to {AT_ONCE_MOST}, not '{number}'")
-            })
-    };
-    if text == "--at-once" {
-        let Some(number) = args.get(1) else {
-            return Err("--at-once needs a number, and comes before the grants".to_string());
-        };
-        return Ok((named(&number.to_string_lossy())?, &args[2..]));
+                format!("{name} takes a number from {least} to {most}, not '{number}'")
+            })?;
+        if kept.replace(number).is_some() {
+            return Err(format!("{name} is given twice"));
+        }
+        left = &left[if joined { 1 } else { 2 }..];
     }
-    match text.strip_prefix("--at-once=") {
-        Some(number) => Ok((named(number)?, &args[1..])),
-        None => Ok((AT_ONCE, args)),
-    }
+    Ok((at_once.unwrap_or(AT_ONCE), ready.unwrap_or(READY), left))
 }
 
 impl Server {
@@ -194,6 +225,7 @@ impl Server {
             cell_args,
             spec,
             at_once,
+            ready: 0,
             instructions,
             tools,
             plan,
@@ -456,6 +488,11 @@ struct Shared {
     out: Mutex<io::Stdout>,
     state: Mutex<State>,
     woke: Condvar,
+    /// A launcher that waited was called, or the client is gone: for the one
+    /// that keeps launchers ready. It has a condition of its own because a
+    /// new job wakes one of those that wait on `woke`, and that must be one
+    /// that takes jobs.
+    called: Condvar,
 }
 
 /// The work, as the threads see it.
@@ -464,14 +501,116 @@ struct State {
     /// The jobs waiting for a thread.
     pending: VecDeque<Job>,
     /// Every cell taken by a thread and not done: the id of its request, and
-    /// the process of its launcher, zero until it has started.
+    /// the process of its launcher, or [`NO_PROCESS`]. A launcher is not waited
+    /// for while its number is here, so with this held it is signaled safely.
     active: Vec<(String, i32)>,
     /// The requests asked to stop while they wait or run.
     cancelled: HashSet<String>,
     /// The threads taken a job and not done with it.
     working: usize,
+    /// The launchers that wait for a call, the oldest first.
+    ready: VecDeque<Launcher>,
     /// The client is gone: nothing more is taken, and every cell is ended.
     stopping: bool,
+}
+
+/// In place of the number of a launcher that is not there: it has not started,
+/// or it has ended.
+const NO_PROCESS: i32 = 0;
+
+/// A launcher that was not called yet: its process, and where it is called on
+/// and answers. Letting go of the second without a call has it end its cell
+/// and leave.
+#[derive(Debug)]
+struct Launcher {
+    child: Child,
+    channel: OwnedFd,
+}
+
+/// Start a launcher: one that builds its cell `early` and is called when that
+/// is wanted, or one that is called right away. It ends with the thread that
+/// calls this.
+fn launcher(server: &Server, early: bool) -> io::Result<Launcher> {
+    let (channel, theirs) = sys::gate::pair()?;
+    let mut command = Command::new(&server.exe);
+    command
+        .arg(if early { "__ready" } else { "__called" })
+        .args(&server.cell_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The call goes and the line about the cell comes on a descriptor of the
+    // server's own, and nothing of either goes to the command's streams.
+    // Neither do the arguments of the call: no table of processes has them.
+    sys::give_descriptor(&mut command, theirs, ahead::CALLED_ON)?;
+    sys::ends_with_this_thread(&mut command)?;
+    let child = command.spawn()?;
+    // With the command gone its end of the pair closes here too: the line
+    // ends when the launcher has written it and gone.
+    drop(command);
+    Ok(Launcher { child, channel })
+}
+
+/// A launcher to call now: one that waits, where one does and is alive, or a
+/// new one.
+fn a_launcher(server: &Server, shared: &Shared) -> io::Result<Launcher> {
+    loop {
+        let waits = held(&shared.state).ready.pop_front();
+        let Some(mut waits) = waits else {
+            return launcher(server, false);
+        };
+        if matches!(waits.child.try_wait(), Ok(None)) {
+            return Ok(waits);
+        }
+        end_now(waits);
+    }
+}
+
+/// One thread's work: keep launchers ready, until the client is gone. They
+/// end with this thread, so it is the last to go.
+fn keep_ready(server: &Server, shared: &Shared) {
+    loop {
+        {
+            let mut state = held(&shared.state);
+            while !state.stopping && state.ready.len() >= server.ready {
+                state = shared
+                    .called
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.stopping {
+                break;
+            }
+        }
+        match launcher(server, true) {
+            Ok(one) => held(&shared.state).ready.push_back(one),
+            // A call says why none can be started, if that is still so then.
+            Err(_) => {
+                let state = held(&shared.state);
+                if !state.stopping {
+                    drop(shared.called.wait_timeout(state, TRIED_AGAIN_AFTER));
+                }
+            }
+        }
+    }
+    // Each is asked to stop, and ends its cell; one that does not is made to.
+    let mut unused = std::mem::take(&mut held(&shared.state).ready);
+    for one in &unused {
+        if let Ok(process) = i32::try_from(one.child.id()) {
+            let _ = sys::signal::send_to(process, sys::SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + GIVEN_TO_END;
+    while !unused.is_empty() && Instant::now() < deadline {
+        unused.retain_mut(|one| matches!(one.child.try_wait(), Ok(None)));
+        thread::sleep(Duration::from_millis(1));
+    }
+    unused.into_iter().for_each(end_now);
+    // Those that were called end with this thread too, and are given the time
+    // the server gives them.
+    while !gone(&shared.state) {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -485,14 +624,20 @@ fn serve(server: &Arc<Server>) -> ExitCode {
         out: Mutex::new(io::stdout()),
         state: Mutex::new(State::default()),
         woke: Condvar::new(),
+        called: Condvar::new(),
     });
-    let threads: Vec<thread::JoinHandle<()>> = (0..server.at_once)
+    let mut threads: Vec<thread::JoinHandle<()>> = (0..server.at_once)
         .map(|_| {
             let shared = Arc::clone(&shared);
             let server = Arc::clone(server);
             thread::spawn(move || work(&server, &shared))
         })
         .collect();
+    if server.ready > 0 {
+        let shared = Arc::clone(&shared);
+        let server = Arc::clone(server);
+        threads.push(thread::spawn(move || keep_ready(&server, &shared)));
+    }
     let stdin = io::stdin();
     let mut lines = Lines::new(stdin.lock());
     while let Some(line) = lines.next() {
@@ -520,23 +665,18 @@ fn serve(server: &Arc<Server>) -> ExitCode {
     // The client closed its end, or can no longer be read. Every cell is
     // ended, as two requests to stop a launcher end one, and nothing more is
     // said; the server ends once no job is left.
-    let running: Vec<(String, i32)> = {
+    {
         let mut state = held(&shared.state);
         state.stopping = true;
         state.pending.clear();
         let taken: Vec<String> = state.active.iter().map(|(id, _)| id.clone()).collect();
         state.cancelled.extend(taken);
-        state
-            .active
-            .iter()
-            .filter(|(_, process)| *process != 0)
-            .cloned()
-            .collect()
-    };
-    shared.woke.notify_all();
-    for (key, process) in running {
-        end(&shared, key, process);
+        for (key, process) in &state.active {
+            end(&shared, key.clone(), *process);
+        }
     }
+    shared.woke.notify_all();
+    shared.called.notify_all();
     let deadline = Instant::now() + GIVEN_TO_END;
     loop {
         if gone(&shared.state) {
@@ -550,7 +690,7 @@ fn serve(server: &Arc<Server>) -> ExitCode {
         if Instant::now() > deadline {
             // A launcher that did not end is made to.
             for (_, process) in &state.active {
-                if *process != 0 {
+                if *process != NO_PROCESS {
                     let _ = sys::signal::send_to(*process, sys::SIGKILL);
                 }
             }
@@ -880,7 +1020,7 @@ fn take_job(shared: &Shared) -> Option<Job> {
             if let Job::Cell(run) = &job {
                 // Named from here, so that a request to stop it is found
                 // before its launcher is.
-                state.active.push((run.id.to_string(), 0));
+                state.active.push((run.id.to_string(), NO_PROCESS));
             }
             return Some(job);
         }
@@ -908,27 +1048,17 @@ fn cancel(shared: &Arc<Shared>, request: Option<&Value>) {
         return;
     };
     let key = request.to_string();
-    let running: Vec<i32> = {
-        let mut state = held(&shared.state);
-        let known = state.pending.iter().any(|job| job.id() == request)
-            || state.active.iter().any(|(id, _)| id == &key);
-        if !known {
-            return;
-        }
-        let running: Vec<i32> = state
-            .active
-            .iter()
-            .filter(|(id, _)| id == &key)
-            .map(|(_, process)| *process)
-            .filter(|process| *process != 0)
-            .collect();
-        state.cancelled.insert(key.clone());
-        state.pending.retain(|job| job.id() != request);
-        running
-    };
-    for process in running {
-        end(shared, key.clone(), process);
+    let mut state = held(&shared.state);
+    let known = state.pending.iter().any(|job| job.id() == request)
+        || state.active.iter().any(|(id, _)| id == &key);
+    if !known {
+        return;
     }
+    for (_, process) in state.active.iter().filter(|(id, _)| id == &key) {
+        end(shared, key.clone(), *process);
+    }
+    state.cancelled.insert(key);
+    state.pending.retain(|job| job.id() != request);
 }
 
 /// How long a command has to end by itself once its call is asked to stop:
@@ -941,6 +1071,9 @@ const TO_END_BY_ITSELF: Duration = crate::cell::SAME_REQUEST.saturating_mul(2);
 /// that is no longer there, whose number another process may have. Where no
 /// thread can be had for it, the command has the launcher's own grace.
 fn end(shared: &Arc<Shared>, key: String, process: i32) {
+    if process == NO_PROCESS {
+        return;
+    }
     let _ = sys::signal::send_to(process, sys::SIGTERM);
     let shared = Arc::clone(shared);
     let _ = thread::Builder::new().spawn(move || {
@@ -999,52 +1132,25 @@ fn doctor(server: &Server) -> (String, bool) {
     }
 }
 
-/// Run the cell of one `run` call, and answer it: nothing, where its request
-/// was asked to stop meanwhile, or the client is gone.
-fn one_cell(server: &Server, shared: &Arc<Shared>, run: &Run) -> Option<Value> {
+/// What came of one launcher that was given a call.
+struct Came {
+    said: Said,
+    ended: io::Result<std::process::ExitStatus>,
+    stdout: (Vec<u8>, u64),
+    stderr: (Vec<u8>, u64),
+}
+
+/// Give `call` to `launcher`, and wait until it has ended.
+fn came_of(shared: &Arc<Shared>, run: &Run, launcher: Launcher, call: &[u8]) -> Came {
+    let Launcher { mut child, channel } = launcher;
+    // What cannot be given is not taken, and the launcher says so by its end.
+    let given = ahead::give(&channel, call);
+    // The next is made ready now, and not while this one was being called.
+    shared.called.notify_all();
+    if given.is_err() {
+        let _ = child.kill();
+    }
     let key = run.id.to_string();
-    if quiet(shared, &run.id) {
-        return None;
-    }
-    let (line_read, line_write) = match sys::pipe() {
-        Ok(ends) => ends,
-        Err(error) => {
-            return finished(
-                shared,
-                run,
-                format!("cannot make the pipe for the line about the cell: {error}"),
-                true,
-            );
-        }
-    };
-    let mut command = Command::new(&server.exe);
-    command.arg("run").args(&server.cell_args);
-    if let Some(seconds) = run.args.time {
-        command.arg("--time").arg(seconds.to_string());
-    }
-    if let Some(dir) = &run.args.cwd {
-        command.arg("--cwd").arg(dir);
-    }
-    // The line about the cell comes on a descriptor of the server's own, and
-    // nothing of it goes to the command's streams.
-    command
-        .args(["--result", &LINE.to_string(), "--"])
-        .args(&run.args.command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let started = sys::give_descriptor(&mut command, line_write, LINE)
-        .and_then(|()| sys::ends_with_this_thread(&mut command))
-        .and_then(|()| command.spawn());
-    let mut child = match started {
-        Ok(child) => child,
-        Err(error) => {
-            return finished(shared, run, format!("cannot start the cell: {error}"), true);
-        }
-    };
-    // With the command gone, the server's end of the line's pipe closes too:
-    // the line ends when the launcher has written it and gone.
-    drop(command);
     let process = i32::try_from(child.id()).unwrap_or(i32::MAX);
     {
         let mut state = held(&shared.state);
@@ -1063,32 +1169,72 @@ fn one_cell(server: &Server, shared: &Arc<Shared>, run: &Run) -> Option<Value> {
         .stderr
         .take()
         .map(|mut stream| thread::spawn(move || tail_of(&mut stream)));
-    let ended = child.wait();
-    // Its number may be another process's from here on: nothing more is sent
-    // to it.
-    if let Some((_, there)) = held(&shared.state)
-        .active
-        .iter_mut()
-        .find(|(id, _)| id == &key)
+    // Read to its end before the launcher is waited for: a line longer than
+    // the channel holds is written only as it is read.
+    let said = said_by(channel);
     {
-        *there = 0;
+        // Its number may be another process's as soon as it is waited for.
+        let mut state = held(&shared.state);
+        if let Some((_, there)) = state.active.iter_mut().find(|(id, _)| id == &key) {
+            *there = NO_PROCESS;
+        }
     }
-    let stdout = joined(out);
-    let stderr = joined(err);
-    let mut line = String::new();
-    let _ = File::from(line_read).read_to_string(&mut line);
-    let mut result = match serde_json::from_str::<Value>(line.trim()) {
+    let ended = child.wait();
+    Came {
+        said,
+        ended,
+        stdout: joined(out),
+        stderr: joined(err),
+    }
+}
+
+/// Run the cell of one `run` call, and answer it: nothing, where its request
+/// was asked to stop meanwhile, or the client is gone.
+fn one_cell(server: &Server, shared: &Arc<Shared>, run: &Run) -> Option<Value> {
+    if quiet(shared, &run.id) {
+        return None;
+    }
+    let not_started =
+        |error: io::Error| finished(shared, run, format!("cannot start the cell: {error}"), true);
+    let call = match called(run) {
+        Ok(call) => call,
+        Err(error) => return not_started(error),
+    };
+    let mut came = match a_launcher(server, shared) {
+        Ok(one) => came_of(shared, run, one, &call),
+        Err(error) => return not_started(error),
+    };
+    if !came.said.taken && !quiet(shared, &run.id) {
+        // It was ending while it waited, and did not hear the call, or not
+        // the whole of it. So nothing ran: another is called, once.
+        crate::limits::forget(&came.said.cell);
+        came = match launcher(server, false) {
+            Ok(one) => came_of(shared, run, one, &call),
+            Err(error) => return not_started(error),
+        };
+    }
+    let Came {
+        said: Said { cell, line, .. },
+        ended,
+        stdout,
+        stderr,
+    } = came;
+    let mut result = match serde_json::from_str::<Value>(&line) {
         Ok(result @ Value::Object(_)) => result,
-        _ => json!({
-            "ended": "failed",
-            "error": format!(
-                "the launcher ended with no line about the cell: {}",
-                match ended {
-                    Ok(status) => status.to_string(),
-                    Err(error) => error.to_string(),
-                }
-            ),
-        }),
+        _ => {
+            // Whatever ended the launcher kept it from clearing up as well.
+            crate::limits::forget(&cell);
+            json!({
+                "ended": "failed",
+                "error": format!(
+                    "the launcher ended with no line about the cell: {}",
+                    match ended {
+                        Ok(status) => status.to_string(),
+                        Err(error) => error.to_string(),
+                    }
+                ),
+            })
+        }
     };
     result["stdout"] = json!(String::from_utf8_lossy(&stdout.0));
     result["stderr"] = json!(String::from_utf8_lossy(&stderr.0));
@@ -1098,6 +1244,58 @@ fn one_cell(server: &Server, shared: &Arc<Shared>, run: &Run) -> Option<Value> {
     let text = serde_json::to_string_pretty(&result)
         .unwrap_or_else(|error| format!("cannot put the line about the cell in JSON: {error}"));
     finished(shared, run, text, went_wrong)
+}
+
+/// What a call says to a launcher: the options it adds to the grants, and
+/// the command.
+pub fn called(run: &Run) -> io::Result<Vec<u8>> {
+    let mut words = Vec::new();
+    if let Some(seconds) = run.args.time {
+        words.extend(["--time".to_string(), seconds.to_string()]);
+    }
+    if let Some(dir) = &run.args.cwd {
+        words.extend(["--cwd".to_string(), dir.clone()]);
+    }
+    words.extend([
+        "--result".to_string(),
+        ahead::CALLED_ON.to_string(),
+        "--".to_string(),
+    ]);
+    ahead::order(words.iter().chain(&run.args.command).map(OsStr::new))
+}
+
+/// End a launcher that could not be called, wait for it, and remove what it
+/// left.
+fn end_now(launcher: Launcher) {
+    let Launcher { mut child, channel } = launcher;
+    let _ = child.kill();
+    let _ = child.wait();
+    crate::limits::forget(&said_by(channel).cell);
+}
+
+/// What a launcher said on its channel.
+struct Said {
+    /// The id of its cell, empty where it did not come to say it.
+    cell: String,
+    /// It heard the whole of a call, and may have run its command.
+    taken: bool,
+    /// The line about the cell, empty where it was kept from writing one.
+    line: String,
+}
+
+/// Read what a launcher says, to its end.
+fn said_by(channel: OwnedFd) -> Said {
+    let mut said = Vec::new();
+    let _ = File::from(channel).read_to_end(&mut said);
+    let said = String::from_utf8_lossy(&said);
+    let (cell, rest) = said.split_once('\n').unwrap_or_default();
+    // A mark that was cut short is one too: it is made once a call is heard.
+    let (taken, line) = rest.split_once('\n').unwrap_or((rest, ""));
+    Said {
+        cell: cell.to_string(),
+        taken: !taken.is_empty() && ahead::TAKEN.starts_with(taken),
+        line: line.trim().to_string(),
+    }
 }
 
 /// The answer to a `run` call, or nothing where nothing more is to be said.
@@ -1548,28 +1746,41 @@ mod tests {
     }
 
     #[test]
-    fn at_once_comes_first() {
+    fn the_numbers_come_first() {
         let args = |parts: &[&str]| -> Vec<OsString> { parts.iter().map(OsString::from).collect() };
-        let none = args(&[]);
-        let (found, rest) = at_once(&none).unwrap();
-        assert_eq!((found, rest.len()), (AT_ONCE, 0));
-        let given = args(&["--at-once", "8", "--ro", "/usr"]);
-        let (found, rest) = at_once(&given).unwrap();
-        assert_eq!((found, rest.len()), (8, 2));
-        assert_eq!(at_once(&args(&["--at-once=1"])).unwrap().0, 1);
-        for (parts, why) in [
-            (vec!["--at-once", "65"], "from 1 to 64"),
-            (vec!["--at-once", "0"], "from 1 to 64"),
-            (vec!["--at-once", "x"], "from 1 to 64"),
-            (vec!["--at-once="], "from 1 to 64"),
-            (vec!["--at-once"], "needs a number"),
+        for (given, at_once, ready, left) in [
+            (&[][..], AT_ONCE, READY, 0),
+            (&["--at-once", "8", "--ro", "/usr"], 8, READY, 2),
+            (&["--at-once=1"], 1, READY, 0),
+            (&["--ready", "0"], AT_ONCE, 0, 0),
+            (&["--ready=3", "--at-once", "2", "--ro", "/usr"], 2, 3, 2),
+            (&["--at-once", "2", "--ready=64", "--ro", "/usr"], 2, 64, 2),
+            // Not first, it is one of the grants, and is left to them.
+            (&["--ro", "/usr", "--at-once", "2"], AT_ONCE, READY, 4),
+            (&["--ready=0", "--ro", "/usr", "--at-once"], AT_ONCE, 0, 3),
         ] {
-            let said = at_once(&args(&parts)).unwrap_err();
+            let given = args(given);
+            let found = numbers(&given).unwrap();
+            assert_eq!(
+                (found.0, found.1, found.2.len()),
+                (at_once, ready, left),
+                "{given:?}"
+            );
+        }
+        for (parts, why) in [
+            (&["--at-once", "65"][..], "from 1 to 64"),
+            (&["--at-once", "0"], "from 1 to 64"),
+            (&["--at-once", "x"], "from 1 to 64"),
+            (&["--at-once="], "from 1 to 64"),
+            (&["--at-once"], "needs a number"),
+            (&["--ready", "65"], "from 0 to 64"),
+            (&["--ready", "-1"], "from 0 to 64"),
+            (&["--at-once", "2", "--ready"], "needs a number"),
+            (&["--ready=1", "--at-once=2", "--ready=1"], "given twice"),
+        ] {
+            let said = numbers(&args(parts)).unwrap_err();
             assert!(said.contains(why), "{said} does not say '{why}'");
         }
-        // Not first, it is one of the grants, and is left to them.
-        let late = args(&["--ro", "/usr", "--at-once"]);
-        assert_eq!(at_once(&late).unwrap().1.len(), 3);
     }
 
     #[test]

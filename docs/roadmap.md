@@ -47,6 +47,10 @@ Built on the five steps agreed on 17 December 2026 and the exposure guard
   agreed, and the record carries its digest
   ([architecture.md](architecture.md#rules-of-engagement)). A signature on
   the file comes with the signed records below.
+* **Cells ready before the call** (built, not yet released). The server of
+  `rsandbox mcp` keeps cells built and waiting, and sets up their limits once.
+  What a call may do is still decided when it is made
+  ([architecture.md](architecture.md#the-server)).
 * **Signed records.** Each line signed with Ed25519 by a key of the
   launcher's, in the form of in-toto attestations, so that a reader who was
   not there can check who ran what under which scope. Optionally, an RFC

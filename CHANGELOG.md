@@ -27,6 +27,22 @@ Not released yet.
   is stopped at the engagement's end, and the gate carries nothing after it.
   `rsandbox plan` answers `outside-its-engagement`; the result line and the
   record name the engagement and its SHA-256.
+* **Cells that are ready before the call: `rsandbox mcp --ready N`.** The
+  server keeps N cells built (1 by default, up to 64, 0 for none), and a tool
+  call's command starts in one at once: a call of `true` took 16 ms in place
+  of 29 on a busy machine. What a call may do is still decided when it is made. The launcher
+  reads the profile and the engagement again, resolves the grants, and asks
+  the rules, the engagement and the guard against exposure of what is there
+  then; and it uses the cell that waits only if that is the cell it would
+  build: every grant the same file or directory and no other in its place, the
+  same mounts and sockets, the same options. If not, that cell is ended with
+  nothing run in it, and one is built as before. A cell runs one command,
+  whenever it was built. The line about it says `ready`.
+* **Limits are set up once for a server.** `rsandbox mcp` with `--memory` or
+  `--cpus` asks systemd for one scope when it starts, and the cgroup of each
+  cell is made in that. Before, each call asked for a scope of its own. On the
+  same busy machine such a call took 41 ms in place of 57, and 24 with a cell
+  ready.
 * **`rsandbox engagement pin FILE [NAME...]`** prints the file with every
   name in scope pinned to what it resolves to now, and **`rsandbox engagement
   check FILE`** says what a file states and whether it is open.

@@ -48,6 +48,8 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
 | Mount, change root, make a namespace, load kernel code, use `io_uring`, `bpf`, `userfaultfd`, `perf_event_open` or the keyring | The filter refuses these calls; the command has no capabilities to use them anyway |
 | Gain privileges through a setuid program | `no_new_privs` |
 | Change what the record says about it | The record is written by the launcher, outside the cell, and `rsandbox verify` finds a line that was changed |
+| Have a cell run what was allowed before and is not now, because the server had it ready | What a call may do is decided when it is made, of what is on the host then; a cell that was built of anything else is ended with nothing run in it |
+| Find what an earlier call left in its cell | A cell runs one command and ends with it, whenever it was built |
 | Widen its own grants through an agent harness | The grants come from the command line or a profile; a tool call may only narrow them |
 
 ## What a cell does not hold against

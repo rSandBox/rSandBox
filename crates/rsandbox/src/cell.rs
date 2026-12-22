@@ -47,6 +47,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 // For waiting at a held step, which only a debug build can.
 #[cfg(debug_assertions)]
@@ -923,7 +924,15 @@ pub fn stop(process: Option<&str>, name: Option<&str>) -> Result<(), String> {
 /// What a profile asks of the cell's posture is asked before anything is
 /// built: a cell that a rule refuses is never built, and is in the record
 /// as refused.
-pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
+///
+/// `ready` is what a launcher brings that waited for this call: the id of the
+/// cell, and a cell built already. Everything is asked as without it, and it
+/// serves only where it is the cell that would be built.
+pub fn run(
+    mut spec: Spec,
+    command: &[OsString],
+    ready: Option<crate::ahead::Ready>,
+) -> io::Result<End> {
     // First of all: from here nothing shows what was given, not `ps`, and
     // not journald, which notes the command line of whoever sends it a line.
     if let Err(error) = sys::hide_command_line(b"rsandbox run") {
@@ -944,7 +953,10 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     // From here on, what goes wrong is said in the line, as with the cell:
     // the line's destination may by now be the only place left to say it,
     // for it is the caller's descriptor, and it is closed with the line.
-    let id = record::new_id();
+    let (id, ahead) = match ready {
+        Some(ready) => (Ok(ready.id), ready.ahead),
+        None => (record::new_id(), None),
+    };
     spec.id = id.as_ref().cloned().unwrap_or_default();
     // A cell does not outlive its engagement.
     if let Some(engagement) = &spec.engagement {
@@ -1033,13 +1045,13 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
                     gate.tell_with(move |ended| connections.keep(ended).map(|_| ()));
                 }
             }
-            if spec.limits.any() {
-                plan.group = Some(crate::limits::Group::make(&spec.id, spec.limits)?);
-            }
-            if let Some(dir) = &plan.owned_anchor {
-                std::fs::create_dir(dir)?;
-            }
-            let end = launch(&mut plan, command, &mut line, began);
+            let served = ahead.and_then(|ahead| ahead.serve(&mut plan, spec.limits, command));
+            line.ready = served.is_some();
+            let started = match served {
+                Some(started) => started,
+                None => begin(&mut plan, spec.limits, Some(command))?,
+            };
+            let end = watch(&mut plan, started, &mut line, began);
             if let (Some(group), Ok(_)) = (&plan.group, &end) {
                 line.used(group.usage());
             }
@@ -1158,9 +1170,66 @@ pub fn exit(end: End) -> ExitCode {
     ExitCode::from((128 + signal) as u8)
 }
 
-/// The launcher: start the chain, pass stop requests on, keep the time limit,
-/// report the end.
-fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) -> io::Result<End> {
+/// The processes of a cell, and what the launcher holds of them until they
+/// have ended.
+#[derive(Debug)]
+pub(crate) struct Started {
+    /// The first of the chain, and this process's child.
+    pub(crate) stage: sys::Process,
+    /// Where the cell is told its command, when it was built without one.
+    pub(crate) tells: Option<OwnedFd>,
+    /// Where the chain says when the command starts, or why it does not.
+    news: OwnedFd,
+    /// Held for as long as this process lives, and never written to.
+    life: OwnedFd,
+    /// What the signals of the launcher did before.
+    caught: sys::signal::Saved,
+}
+
+impl Started {
+    /// Have the signals put back in the end as `before` says, and not as this
+    /// cell found them.
+    pub(crate) fn restores(&mut self, before: sys::signal::Saved) {
+        self.caught = before;
+    }
+
+    /// Let go of processes that are gone, with nothing to be said of them.
+    pub(crate) fn forget(self) {
+        sys::signal::restore(&self.caught);
+    }
+}
+
+/// What the command of a cell is to its processes.
+enum Runs<'a> {
+    /// Known: it starts as soon as the cell is built.
+    This(&'a [OsString]),
+    /// Not known yet: the cell is built, and waits for it here.
+    WhatComes(OwnedFd),
+}
+
+/// Make what the cell of `plan` has outside itself, and start its processes:
+/// for `command`, or, where there is none yet, for what [`Started::tells`] is
+/// told.
+pub(crate) fn begin(
+    plan: &mut Plan,
+    limits: crate::limits::Limits,
+    command: Option<&[OsString]>,
+) -> io::Result<Started> {
+    if limits.any() {
+        plan.group = Some(crate::limits::Group::make(&plan.id, limits)?);
+    }
+    if let Some(dir) = &plan.owned_anchor {
+        std::fs::create_dir(dir)?;
+    }
+    let started = start(plan, command);
+    if started.is_err() {
+        plan.clear_up();
+    }
+    started
+}
+
+/// Start the chain.
+fn start(plan: &mut Plan, command: Option<&[OsString]>) -> io::Result<Started> {
     let caught = sys::signal::catch(&sys::SUPERVISOR_SIGNALS)?;
     // Whatever started the launcher may hold those signals back. A held-back
     // signal never reaches its handler, and the launcher would wait for good.
@@ -1175,13 +1244,57 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     // The kernel ends the stage with the launcher, but not at once, and a
     // stage that is still ending must not let the command start.
     let (life_read, life_write) = sys::pipe()?;
+    // A pair, and no pipe: where nobody hears any more, telling is an error
+    // and raises no signal.
+    let told = match command {
+        Some(_) => None,
+        None => Some(sys::gate::pair()?),
+    };
     let stage = match sys::fork().map_err(said_fork)? {
-        sys::Fork::Child => stage(plan, command, launcher, news_write, life_read, life_write),
+        sys::Fork::Child => {
+            let runs = match told {
+                Some((tells, hears)) => {
+                    // The launcher's end: the cell must learn when that is
+                    // let go of.
+                    drop(tells);
+                    Runs::WhatComes(hears)
+                }
+                None => Runs::This(command.unwrap_or_default()),
+            };
+            stage(plan, runs, launcher, news_write, life_read, life_write)
+        }
         sys::Fork::Parent(stage) => stage,
     };
     // Only the chain holds the other end from now on: the pipe ends with it.
     drop(news_write);
     drop(life_read);
+    // From here the stage alone holds its end of the pair the gate's
+    // listeners come over: this one lets go of it, and learns when the stage
+    // has handed them over, or has gone.
+    if let Some(gate) = &mut plan.gate {
+        gate.the_stage_is_forked();
+    }
+    Ok(Started {
+        stage,
+        tells: told.map(|(tells, _)| tells),
+        news: news_read,
+        life: life_write,
+        caught,
+    })
+}
+
+/// The launcher from here on: pass stop requests on, keep the time limit,
+/// report the end.
+fn watch(plan: &mut Plan, started: Started, line: &mut Line, began: u64) -> io::Result<End> {
+    let Started {
+        stage,
+        tells,
+        news: news_read,
+        life,
+        caught,
+    } = started;
+    // It has its command, and is told no more.
+    drop(tells);
     // The gate writes to sockets of programs that may be gone by then. A
     // write into one raises SIGPIPE, which would end the launcher before the
     // record of the cell is written: it is let alone while the gate is kept,
@@ -1191,12 +1304,6 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
         .is_some()
         .then(|| sys::signal::ignore(&[sys::SIGPIPE]))
         .transpose()?;
-    // From here the stage alone holds its end of the pair the gate's
-    // listeners come over: this one lets go of it, and learns when the stage
-    // has handed them over, or has gone.
-    if let Some(gate) = &mut plan.gate {
-        gate.the_stage_is_forked();
-    }
     if let Some(seconds) = plan.time_limit {
         sys::signal::alarm_after(seconds);
     }
@@ -1243,6 +1350,7 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
         sys::signal::restore(let_alone);
     }
     let ended = now();
+    drop(life);
     let news = read_news(news_read);
     sys::signal::restore(&caught);
     let (command_at, failure) = news?;
@@ -1465,7 +1573,7 @@ fn said_fork(error: io::Error) -> io::Error {
 /// start on, and a process of the chain why it gave up.
 fn stage(
     plan: &mut Plan,
-    command: &[OsString],
+    runs: Runs<'_>,
     launcher: sys::Process,
     news: OwnedFd,
     life: OwnedFd,
@@ -1492,6 +1600,9 @@ fn stage(
             BUILD_FAILED,
             &format!("cannot start the cell: {error}"),
         );
+    }
+    if let Runs::WhatComes(_) = runs {
+        *UNSAID.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
     }
     // Into the cell's cgroup before anything else, so that what the cell
     // starts is counted from its first page, and its cgroup namespace is
@@ -1527,14 +1638,19 @@ fn stage(
     let init = match sys::fork() {
         Ok(sys::Fork::Child) => init(
             plan,
-            command,
+            runs,
             alive_read,
             alive_write,
             report_write,
             life,
             &mut news,
         ),
-        Ok(sys::Fork::Parent(init)) => init,
+        Ok(sys::Fork::Parent(init)) => {
+            // `init` alone hears the command of a cell that waits for one:
+            // the launcher learns from that when nobody will.
+            drop(runs);
+            init
+        }
         Err(error) => fail(
             &mut news,
             BUILD_FAILED,
@@ -1598,7 +1714,7 @@ fn stage(
 /// The first process of the cell's PID namespace. Never returns.
 fn init(
     plan: &Plan,
-    command: &[OsString],
+    runs: Runs<'_>,
     alive: OwnedFd,
     alive_write: OwnedFd,
     report: OwnedFd,
@@ -1623,6 +1739,34 @@ fn init(
         );
     }
     drop(alive);
+    // The cell is whole. One built before it was called for waits here, with
+    // both locks closed on this process already, for what it is to run.
+    let told;
+    let (cwd, command) = match runs {
+        Runs::This(command) => (plan.cwd.as_path(), command),
+        // A request to stop is let through for as long as it waits, and ends
+        // it: held back, it would be made of the command that comes next.
+        Runs::WhatComes(hears) => match sys::signal::unblock(&sys::STOP_SIGNALS)
+            .and_then(|()| crate::ahead::hear(hears))
+            .and_then(|heard| sys::signal::block(&sys::STOP_SIGNALS).map(|()| heard))
+        {
+            Ok(Some(heard)) => {
+                let unsaid = UNSAID.lock().map(|mut unsaid| unsaid.take());
+                for message in unsaid.ok().flatten().unwrap_or_default() {
+                    say(&message);
+                }
+                told = heard;
+                (told.cwd.as_path(), told.command.as_slice())
+            }
+            // The launcher let go of the cell: nothing runs in it.
+            Ok(None) => sys::exit_now(0),
+            Err(error) => fail(
+                news,
+                BUILD_FAILED,
+                &format!("cannot start the cell: {error}"),
+            ),
+        },
+    };
     // Last, after every step of the building: the launcher itself. A stage
     // the kernel is ending with a launcher that was killed may not have
     // ended yet, and what it holds open says nothing then. This pipe's
@@ -1649,10 +1793,10 @@ fn init(
     let mut started = [STARTED; 9];
     started[1..].copy_from_slice(&now().to_le_bytes());
     let _ = news.write_all(&started);
-    // Requests to stop are held back since the stage began, and over this
-    // fork: the command's process lets them through by itself.
+    // Requests to stop are held back over this fork, as they were for the
+    // building: the command's process lets them through by itself.
     let payload = match sys::fork() {
-        Ok(sys::Fork::Child) => payload(plan, command, news),
+        Ok(sys::Fork::Child) => payload(plan, cwd, command, news),
         Ok(sys::Fork::Parent(payload)) => payload,
         Err(error) => fail(
             news,
@@ -1835,9 +1979,9 @@ fn lock(plan: &Plan) -> io::Result<()> {
         // A kernel without Landlock leaves the first lock alone. That is said
         // once, here, where whoever started the cell reads it.
         if sys::landlock::abi().is_none() {
-            eprintln!(
-                "rsandbox: this kernel has no Landlock. The cell has one lock, not two; \
-                 rsandbox doctor says what the kernel allows"
+            say(
+                "this kernel has no Landlock. The cell has one lock, not two; rsandbox doctor \
+                 says what the kernel allows",
             );
         }
         step(Point::Landlock, "closing the Landlock lock", || {
@@ -1986,17 +2130,17 @@ fn landlock(plan: &Plan) -> io::Result<()> {
 }
 
 /// Forked from `init`: become the command. Never returns.
-fn payload(plan: &Plan, command: &[OsString], news: &mut std::fs::File) -> ! {
+fn payload(plan: &Plan, cwd: &Path, command: &[OsString], news: &mut std::fs::File) -> ! {
     let (program, arguments) = (&command[0], &command[1..]);
     let directory =
-        test_point(Point::CommandDirectory).and_then(|()| std::env::set_current_dir(&plan.cwd));
+        test_point(Point::CommandDirectory).and_then(|()| std::env::set_current_dir(cwd));
     if let Err(error) = directory {
         fail(
             news,
             BUILD_FAILED,
             &format!(
                 "--cwd '{}' is not a directory inside the cell: {error}",
-                plan.cwd.display()
+                cwd.display()
             ),
         );
     }
@@ -2140,6 +2284,20 @@ fn executable(path: &Path) -> bool {
         .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
 }
 
+/// What a cell that was built before it was called for has to say on the error
+/// output, kept until it is called: `None` in any other. One that is never
+/// called says nothing, and the cell that is built in its place says it.
+static UNSAID: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Say `message` on the error output, for whoever started the cell.
+fn say(message: &str) {
+    let mut unsaid = UNSAID.lock().unwrap_or_else(PoisonError::into_inner);
+    match unsaid.as_mut() {
+        Some(unsaid) => unsaid.push(message.to_string()),
+        None => eprintln!("rsandbox: {message}"),
+    }
+}
+
 /// Give up, from a process of the chain: say why on the launcher's pipe, for
 /// the line about the cell; say it on the error output, for whoever reads
 /// that; and end with `code`. Never returns.
@@ -2148,7 +2306,7 @@ fn fail(news: &mut std::fs::File, code: i32, message: &str) -> ! {
     let most = message.len().min(SAID_AT_MOST);
     said.extend_from_slice(&message.as_bytes()[..most]);
     let _ = news.write_all(&said);
-    eprintln!("rsandbox: {message}");
+    say(message);
     sys::exit_now(code)
 }
 
@@ -2842,6 +3000,23 @@ struct Opened {
     device: u64,
 }
 
+/// What the options of a cell come to, beside its grants, as far as it is
+/// built from them: not its time limit and not where its command starts,
+/// which are no part of the building.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Rest {
+    aliases: Vec<(PathBuf, PathBuf)>,
+    tmpfs: Vec<PathBuf>,
+    tmpfs_size: u64,
+    env: Vec<(String, String)>,
+    dev: bool,
+    max_processes: u64,
+    unlocked: Unlocks,
+    network: Option<Network>,
+    gate: Option<u16>,
+    id: String,
+}
+
 /// A link of the host that points into `/usr`, kept so that `/bin/sh` and
 /// the loader keep working on merged systems.
 #[derive(Debug)]
@@ -3258,6 +3433,102 @@ impl Plan {
             grant.opened = Some(opened);
         }
         Ok(())
+    }
+
+    /// What the options come to beside the grants.
+    pub(crate) fn rest(&self) -> Rest {
+        // Every field by name: one that is added has to be thought of here.
+        let Plan {
+            aliases,
+            tmpfs,
+            tmpfs_size,
+            env,
+            dev,
+            max_processes,
+            unlocked,
+            network,
+            gate,
+            id,
+            // Looked at as what is there: `ahead::Look`.
+            grants: _,
+            devices: _,
+            // Of the call, and no part of the building.
+            cwd: _,
+            time_limit: _,
+            // What the cell has outside itself, which is taken over with it.
+            anchor: _,
+            owned_anchor: _,
+            group: _,
+        } = self;
+        Rest {
+            aliases: aliases
+                .iter()
+                .map(|alias| (alias.name.clone(), alias.target.clone()))
+                .collect(),
+            tmpfs: tmpfs.clone(),
+            tmpfs_size: *tmpfs_size,
+            env: env.clone(),
+            dev: *dev,
+            max_processes: *max_processes,
+            unlocked: *unlocked,
+            network: network.clone(),
+            gate: gate.as_ref().map(crate::gate::Gate::port),
+            id: id.clone(),
+        }
+    }
+
+    /// Where the command starts.
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Where on the host the sockets would be that [`close_sockets`] closes
+    /// in the cell: each looked for in the last thing mounted over its place.
+    pub(crate) fn sockets_on_the_host(&self) -> Vec<PathBuf> {
+        let placed = self.placements();
+        let mut found = Vec::new();
+        for grant in self.grants.iter().filter(|grant| !grant.writable) {
+            for name in SOCKETS {
+                let target = grant.target.join(name);
+                let holds = placed
+                    .iter()
+                    .rev()
+                    .find(|placed| target.starts_with(placed.path()));
+                if let Some(Placed::Grant(holds)) = holds {
+                    if let Ok(under) = target.strip_prefix(&holds.target) {
+                        found.push(holds.source.join(under));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The device files the cell is given of the host.
+    pub(crate) fn devices_on_the_host(&self) -> Vec<PathBuf> {
+        let given = if self.dev { &DEVICES[..] } else { &[] };
+        given
+            .iter()
+            .map(|name| Path::new("/dev").join(name))
+            .collect()
+    }
+
+    /// Take over what a cell that was built from `other` has outside itself:
+    /// its cgroup, the place its root was built over, and its gate's sockets.
+    pub(crate) fn take_the_place_of(&mut self, other: &mut Plan) {
+        self.group = other.group.take();
+        self.owned_anchor = other.owned_anchor.take();
+        if let (Some(gate), Some(other)) = (&mut self.gate, &mut other.gate) {
+            gate.take_the_place_of(other);
+        }
+    }
+
+    /// Remove what the cell had outside itself. Its processes are gone.
+    pub(crate) fn clear_up(&mut self) {
+        self.group = None;
+        if let Some(dir) = &self.owned_anchor {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     /// Let go of the host's files. Once they are attached that is of no use

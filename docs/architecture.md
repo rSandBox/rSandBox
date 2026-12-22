@@ -803,6 +803,13 @@ per process:
    the launcher waits until `/proc/self/cgroup` puts it in the scope it asked
    for.
 
+A server of `rsandbox mcp` finds one before it serves, and moves itself into
+the `launcher` cgroup below it. The launchers it starts are in that cgroup from
+their first moment. One that finds itself in a `launcher` cgroup whose parent
+is this user's, holds no process and has its controllers enabled makes the
+cgroup of its cell there, and asks systemd for nothing. A launcher that is
+killed cannot remove its cell's cgroup, so the server does.
+
 The controllers are then enabled below that cgroup, and each cell gets
 `cell-<first 16 of its id>` with `memory.max`, `memory.swap.max` set to 0
 (no swap beyond the limit), `memory.oom.group` set to 1 (an out-of-memory
@@ -864,9 +871,9 @@ limit, 12.1 ms with `--memory 256M`, 11.4 ms with `--memory` and `--cpus`
 (the 90th percentile 7.0, 45.5 and 16.7 ms). The 6 to 7 ms is the launcher
 asking systemd for its scope and waiting until it is in it; the cell's own
 cgroup costs little beside it. A launcher asks once, so it is paid per
-`rsandbox run`, and per tool call of `rsandbox mcp`, whose calls are each a
-`rsandbox run`. The machine was busier than for the table above (5.2 ms
-against 3.1 ms for the plain cell).
+`rsandbox run`. A server of `rsandbox mcp` asks once for all its calls
+(section 8); until 2026-12-22 each call asked. The machine was busier than for
+the table above (5.2 ms against 3.1 ms for the plain cell).
 
 These are numbers from one machine, in a virtual machine, to be redone on bare
 metal.
@@ -900,6 +907,26 @@ to 4.89 ms a cell, through the server 4.55 to 5.33 ms a call, over four
 runs: the server adds 0.3 to 0.9 ms a call, about half a millisecond, which
 is the launcher's line read back, the end of two streams kept, and the
 answer written (section 17).
+
+**What a cell that is ready saves**, release build, the same machine, on
+2026-12-22: calls of `true` as the client sees them, from the request written
+to the answer read, with `/usr` and `/etc` granted. Six servers ran side by
+side and were asked in turn, 150 calls each, so that the machine's other work
+fell on all alike; there was much of it (a load of 10 to 14 on four
+processors), so the figures are to be read against each other. In
+milliseconds, the 10th percentile, the median and the 90th:
+
+| | before 2026-12-22 | `--ready 0` | `--ready 1` |
+|---|---|---|---|
+| no limit | 18.0, 30.1, 53.0 | 18.9, 29.2, 50.0 | 10.9, 16.1, 29.6 |
+| `--memory 256M --cpus 1` | 44.1, 56.5, 76.9 | 31.8, 40.5, 61.7 | 9.4, 24.0, 38.5 |
+
+All 150 calls of each server with a cell ready found it so. The middle column
+of the second row is the shared scope alone. What is left of a call is mostly
+the kernel's: starting `true` took 2.0 and 3.6 ms with no cell around it (10th
+percentile and median), and the namespaces are taken down after it. A cell
+that waits is three processes asleep, which together hold about 1 to 1.5 MiB
+that nothing else shares, and used no processor time in five seconds.
 
 **What a gate costs**, release build, the same machine, on 19 December
 2026, rounds interleaved, the machine otherwise idle, and taken three
@@ -1189,7 +1216,7 @@ source.
 
 ## 13. How it is tested
 
-365 tests, run in debug and in release builds and one at a time, on
+392 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1279,6 +1306,22 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   cells run at once as the server was asked for; the server shows no more of
   its command line than its name; a server whose grants are wrong, or whose
   cell its profile does not let run, serves nothing.
+* **A cell that was ready is the cell the call would have got** (20 tests).
+  A directory or a file that takes the place of a grant, by a rename, by a
+  link, or made again under the same name; a mount made inside a grant, and
+  one made elsewhere; a socket that appears; a secret that appears beside a
+  way out; a profile, an engagement or a limit that changes; each option of a
+  profile, one at a time: each call gets what is there when it is made, or is
+  refused. The gate of a cell that waited holds to the rules and the scope of
+  the call. No two calls share a cell, its files, its processes or its name. A
+  process of a waiting cell that is killed costs the next call nothing but the
+  time to build, and a call given to a launcher as it ends is run by another,
+  and once; a server that is killed leaves none; and the cgroups of cells
+  whose launchers were killed are gone. The comparisons of the grants, the
+  mounts, the sockets, the environment, the tmpfs, the processes, the limits
+  and the gate were taken out one at a time, and a test failed for each but
+  the last: a cell with a gate and one without also differ in their
+  environment.
 * **Each hook answers as its harness expects** (10 tests). A shell call
   comes back as the same call inside a cell, and the wrapped command runs
   there and comes whole; a call that is not the shell tool's is left alone;
@@ -1740,7 +1783,7 @@ configuration of each harness as its vendor documents it.
 
 ### The server
 
-**`rsandbox mcp [--at-once N] [GRANTS...]`** speaks the Model Context
+**`rsandbox mcp [--at-once N] [--ready N] [GRANTS...]`** speaks the Model Context
 Protocol on the standard streams: one message of JSON on each line. No
 library speaks it for rSandBox; the reader and the writer are its own, over
 `serde_json`.
@@ -1751,20 +1794,50 @@ library speaks it for rSandBox; the reader and the writer are its own, over
   built, or that its profile does not let run, ends the server at its start
   with exit `2` and the sentence: nothing is served. `--result` is refused
   among the grants, because the line about the cell is the answer to a call.
-  `--at-once` is read as the first argument and nowhere else.
+  `--at-once` and `--ready` are read before the grants and nowhere else.
 * **A tool call names little.** `run` takes `command` (an array of strings,
   the program first), `time` (seconds, at most the server's own `--time`)
   and `cwd` (an absolute path, inside the cell). Any other field is refused
   with the JSON-RPC error `-32602`, before any cell exists. `plan` answers
   with what `rsandbox plan` says of the server's own cell, and `doctor` with
   what `rsandbox doctor --json` says.
-* **The server builds no cell.** Each cell is the program's own `run`,
-  started as a child with the server's grants, the call's `--time` and
-  `--cwd`, and `--result 3`; its standard input is closed and its two
-  streams are piped. A cell is built between `fork` and `exec`, which is
-  sound only in a process with one thread. The server has threads — as many
-  as cells may run at once (`--at-once`, 4 by default and 64 at the most) —
-  and each waits on a cell, with two more to read what the cell writes.
+* **The server builds no cell.** Each cell is a launcher's, a child started
+  with the server's grants; its standard input is closed and its two streams
+  are piped. On descriptor 3 it has one end of a socket pair: it is told the
+  call's `--time`, `--cwd` and command there, runs them as `rsandbox run`
+  does, and answers with the line. Before it does anything about a call it
+  says that it has heard the whole of it. A launcher that was ending as it was
+  called says nothing, so nothing ran, and the call is given to another, once;
+  one that said it and ended with no line may have run the command, and that
+  call has failed. No process shows what a call asked for. A
+  cell is built between `fork` and `exec`, which is sound only in a process
+  with one thread. The server has threads — as many as cells may run at once
+  (`--at-once`, 4 by default and 64 at the most) — and each waits on a cell,
+  with two more to read what the cell writes, and one that keeps launchers
+  ready.
+* **A cell may be ready before the call** (`src/ahead.rs`). `--ready N`
+  launchers, 1 by default, have built their cell already: its `init` has every
+  mount made and both locks closed on it, and waits to be told a command. What
+  a call may do is not decided by that. On the call the launcher does all that
+  `rsandbox run` does: it reads the profile and the engagement again, resolves
+  the grants, and asks the engagement, the rules and the guard of what is
+  there now. Then it looks whether the cell that waits is the one it would
+  build. It took a look before the building, and takes one again: at each
+  grant (the path, the device and inode behind it, what it is and when it was
+  made), at the host's mounts that hold a grant or are inside one, at the
+  sockets a read-only grant has closed, at the device files, and at every
+  option, limits included. If the two looks are the same, `init` is told the
+  directory and the command, and starts it. If they differ, if the cell has
+  ended, or if the command is too long to be handed over at once, the cell
+  that waits is ended with nothing run in it, and one is built as ever. The
+  gate, where there is one, is the call's: it takes the listeners of the cell
+  that waited, and holds to the rules and the engagement read at the call.
+  The time limit counts from the call. The two looks cannot see a grant that
+  was put in another's place and put back while the cell was being built; a
+  cell built at the call has the same moment. Until then the cell that waits
+  holds the filesystems of its grants, so one that is unmounted on the host
+  meanwhile stays in use until the next call. A cell runs one command, whenever
+  it was built, and its launcher ends with it.
 * **The answer is the line, and the end of the streams.** The line of
   `--result` comes to the server on a descriptor of its own, so that nothing
   a command writes can stand in for it. With it come `stdout`, `stderr`,
