@@ -2884,12 +2884,41 @@ fn lowest_listenable_port() -> u16 {
         .unwrap_or(0)
 }
 
+/// Whether the kernel may know `uid` as the root of the host, by the `map` of
+/// this user namespace (`/proc/self/uid_map`): it is mapped to 0 outside. In a
+/// namespace inside another that 0 may be somebody else further out, which
+/// cannot be seen from here.
+fn may_be_the_hosts_root(uid: u32, map: &str) -> bool {
+    map.lines().any(|line| {
+        let mut numbers = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) =
+            (numbers.next(), numbers.next(), numbers.next())
+        else {
+            return false;
+        };
+        inside == uid && outside == 0 && count > 0
+    })
+}
+
 impl Plan {
     pub(crate) fn resolve(spec: &Spec) -> io::Result<Plan> {
         if spec.max_processes > 0 && !sys::kernel_version().is_some_and(|v| v >= (5, 14)) {
             return Err(io::Error::other(
                 "--pids needs Linux 5.14 or later: older kernels count every \
                  process this user runs on the whole system, not only the cell's",
+            ));
+        }
+        // The kernel lets the host's root start as many as it likes, whatever
+        // the limit and whatever capabilities are left to it.
+        if spec.max_processes > 0
+            && std::fs::read_to_string("/proc/self/uid_map").map_or(sys::real_uid() == 0, |map| {
+                may_be_the_hosts_root(sys::real_uid(), &map)
+            })
+        {
+            return Err(io::Error::other(
+                "a limit of processes (--pids, or a profile's) is not kept for root: the \
+                 kernel holds every user to it but the host's root. Start rsandbox as \
+                 another user, or a cell without that limit",
             ));
         }
         let mut grants = Vec::new();
@@ -3415,6 +3444,29 @@ mod tests {
 
     fn words(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_hosts_root_is_known_by_the_map_of_ids() {
+        for (uid, map, root) in [
+            // The host's own namespace, and a container that shares it.
+            (0, "         0          0 4294967295\n", true),
+            (1000, "         0          0 4294967295\n", false),
+            // Root of a namespace a user made, or of a container whose ids
+            // are another range of the host's.
+            (0, "0 1000 1\n", false),
+            (0, "0 100000 65536\n", false),
+            // Root under another name, and one among several ranges.
+            (1000, "1000 0 1\n", true),
+            (1, "0 1000 1\n1 0 1\n2 100000 65536\n", true),
+            (0, "0 1000 1\n1 0 1\n", false),
+            // Nothing that names it.
+            (0, "", false),
+            (0, "0 0\n", false),
+            (0, "0 0 0\n", false),
+        ] {
+            assert_eq!(may_be_the_hosts_root(uid, map), root, "{uid} in {map:?}");
+        }
     }
 
     #[test]

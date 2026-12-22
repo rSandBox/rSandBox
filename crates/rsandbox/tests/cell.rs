@@ -2237,6 +2237,73 @@ fn a_cell_can_be_told_how_many_processes_it_may_run() {
     }
 }
 
+#[test]
+fn a_limit_of_processes_is_refused_to_who_may_be_the_hosts_root() {
+    if unavailable().is_some() {
+        return;
+    }
+    let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    if missing(&["/usr/bin/unshare"]).is_some()
+        || std::fs::read_to_string(restricted).is_ok_and(|text| text.trim() == "1")
+    {
+        eprintln!("skipped: `unshare` makes no root of a namespace here");
+        return;
+    }
+    // Root of a namespace in another whose root it is: seen from in there it
+    // is mapped to 0, as the host's own root is.
+    let within = |deep: usize, verb: &str, extra: &[&str]| {
+        let mut command = Command::new("unshare");
+        for _ in 1..deep {
+            command.args(["-Ur", "--", "unshare"]);
+        }
+        command
+            .args(["-Ur", "--", EXE, verb])
+            .args(chain(&[
+                system(),
+                list(extra),
+                list(&["--", BIN, "__check", "pids", "20"]),
+            ]))
+            .env_remove(UNLOCK);
+        Launch(command).output()
+    };
+    let ran = within(2, "run", &["--pids", "2"]);
+    if old_kernel(&ran).is_some() {
+        return;
+    }
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    assert!(
+        ran.err.contains("is not kept for root") && ran.out.is_empty(),
+        "{}",
+        ran.describe()
+    );
+    // What it would do is asked the same way, and a profile's limit is one.
+    let ran = within(2, "plan", &["--pids", "2"]);
+    assert!(
+        ran.code() == 1 && ran.out.contains("is not kept for root"),
+        "{}",
+        ran.describe()
+    );
+    let ran = within(2, "run", &["--profile", "shell"]);
+    assert!(
+        ran.code() == 125 && ran.err.contains("is not kept for root"),
+        "{}",
+        ran.describe()
+    );
+    // Without the limit it runs; and who is somebody else outside is held.
+    let ran = within(2, "run", &[]);
+    assert!(
+        ran.out.contains("all 20 processes started"),
+        "{}",
+        ran.describe()
+    );
+    let ran = within(1, "run", &["--pids", "2"]);
+    assert!(
+        ran.passed() && ran.out.contains("only 1 of 20"),
+        "{}",
+        ran.describe()
+    );
+}
+
 /// Why `--pids` cannot work on this kernel, if it cannot.
 fn old_kernel(ran: &Ran) -> Option<String> {
     (ran.code() == 125 && ran.err.contains("5.14")).then(|| ran.err.trim().to_string())

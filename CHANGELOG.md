@@ -33,6 +33,11 @@ for macOS.
   The command now has none, whoever starts it, and can gain none. A cell
   started by any other user never had them. rSandBox is still not meant to be
   run as root.
+* **`--pids` did nothing where root started the cell.** The kernel holds every
+  user to that limit but the host's root, a container's included where its ids
+  are the host's. A cell with a limit of processes, `--pids` or a profile's, is
+  now refused there, with a sentence, as it was already on a kernel too old for
+  the limit. Before, it ran with no limit and its line said it had one.
 * **A cell that could not be built was recorded as a command that exited.**
   When the building failed after the launcher had forked (a grant that is to
   be where a file is in the way, say), the line of `--result` and the entry in

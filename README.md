@@ -101,7 +101,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 332 tests; every input reader fuzzed (nine targets) on every pull
+- 334 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
 Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on crates.io.
@@ -513,7 +513,8 @@ checked, is in [docs/integrations.md](docs/integrations.md).
 
 - **`--time SECONDS`** is the longest a cell may live. At the end the command
   gets `TERM`, then `KILL` ten seconds later; the exit is `124`.
-- **`--pids N`** bounds processes and threads (Linux 5.14+).
+- **`--pids N`** bounds processes and threads (Linux 5.14+). The kernel holds
+  no such limit against the host's root, so it is refused to root.
 - **`--memory SIZE`** bounds what the cell may hold in memory: what its
   processes allocate, the files of its tmpfs and its page cache, with no swap
   beyond it. A cell that needs more is ended, all of it, and its result line

@@ -739,7 +739,11 @@ exits as any program of the shell does, by `SIGPIPE`, and prints no panic.
 `--pids N` limits the command and all it starts to `N` processes, a thread
 counting as one. It is `RLIMIT_NPROC`, which Linux 5.14 started to count per
 user namespace; on older kernels the limit would count every process of the
-user on the whole system, so `--pids` is refused there. The cell's `init` and
+user on the whole system, so `--pids` is refused there. It is refused to the
+host's root too, as in a container that runs as root: the kernel lets that user
+past the limit whatever capabilities it has left (`copy_process` in the source
+of 6.18). Whether this is who started the launcher is read in
+`/proc/self/uid_map`: its id is 0 outside this namespace. The cell's `init` and
 the stage are charged to the same namespace, so the number is raised by two.
 
 `--time SECONDS` limits how long the cell may live (section 7).
@@ -1167,7 +1171,7 @@ source.
 
 ## 13. How it is tested
 
-332 tests, run in debug and in release builds and one at a time, on
+334 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
