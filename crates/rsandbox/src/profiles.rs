@@ -316,6 +316,7 @@ mod tests {
             network: None,
             time_limit: None,
             reach: None,
+            engagement: None,
             notice: None,
             record: None,
             record_key: None,

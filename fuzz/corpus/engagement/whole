@@ -1,0 +1,13 @@
+{
+  "engagement": "Example Ltd, external test, December 2026",
+  "authorized_by": "A. Person, CISO, Example Ltd",
+  "reference": "SOW-2026-118",
+  "not_before": "2026-12-01T08:00:00Z",
+  "not_after": "2999-01-15T18:00:00Z",
+  "in_scope": ["example.com", "app.example.org:443,8000-8099", "10.20.0.0/16:22,443"],
+  "out_of_scope": ["billing.example.com", "10.20.9.0/24"],
+  "pins": [
+    {"name": "example.com", "addresses": ["93.184.216.34", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"]},
+    {"name": "app.example.org", "addresses": ["93.184.216.40"]}
+  ]
+}

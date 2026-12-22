@@ -113,6 +113,9 @@ pub struct Spec {
     /// Where the cell may reach through the gate, by `--reach`; `None` leaves
     /// the cell a network of its own and no way out of it.
     pub reach: Option<crate::gate::Rules>,
+    /// The rules of engagement the cell is held to, by `--engagement`. They
+    /// grant nothing.
+    pub engagement: Option<crate::engagement::Engagement>,
     /// The cell's id: 256 bits of the kernel's randomness, in hexadecimal,
     /// its hostname and `RSANDBOX_CELL` in it. The launcher makes it; it is
     /// empty until then.
@@ -506,6 +509,7 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         approve: false,
         confidential: Vec::new(),
         reach: None,
+        engagement: None,
         id: String::new(),
     };
     let mut index = 0;
@@ -649,6 +653,17 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
                 spec.reach
                     .get_or_insert_with(crate::gate::Rules::default)
                     .take(rule);
+            }
+            Some("--engagement") => {
+                let path = file(&value(&mut index)?, "--engagement")?;
+                if spec.engagement.is_some() {
+                    return Err(
+                        "--engagement was given twice: a cell is held to one, and which of two \
+                         was meant cannot be known"
+                            .to_string(),
+                    );
+                }
+                spec.engagement = Some(crate::engagement::load(&path)?);
             }
             Some("--nodev") => spec.dev = false,
             _ => return Err(format!("unknown option '{}'", option.to_string_lossy())),
@@ -811,6 +826,14 @@ pub const CELL_VARIABLE: &str = "RSANDBOX_CELL";
 
 /// The ports of a list such as `80,443,8000-8999`, a range spelled out.
 fn ports(list: &str, option: &str) -> Result<Vec<u16>, String> {
+    Ok(port_ranges(list, option)?
+        .into_iter()
+        .flat_map(|(first, last)| first..=last)
+        .collect())
+}
+
+/// The ports of such a list, each range as its first and its last.
+pub(crate) fn port_ranges(list: &str, option: &str) -> Result<Vec<(u16, u16)>, String> {
     if list.is_empty() {
         return Err(format!("{option} needs ports, as 443 or 80,443,8000-8999"));
     }
@@ -834,7 +857,7 @@ fn ports(list: &str, option: &str) -> Result<Vec<u16>, String> {
         if first > last {
             return Err(said(": the range is the wrong way round"));
         }
-        ports.extend(first..=last);
+        ports.push((first, last));
     }
     Ok(ports)
 }
@@ -923,6 +946,10 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     // for it is the caller's descriptor, and it is closed with the line.
     let id = record::new_id();
     spec.id = id.as_ref().cloned().unwrap_or_default();
+    // A cell does not outlive its engagement.
+    if let Some(engagement) = &spec.engagement {
+        spec.time_limit = engagement.time_limit(spec.time_limit);
+    }
     let mut line = Line::asked(
         spec.id.clone(),
         spec.time_limit,
@@ -942,6 +969,10 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
     );
     line.profile = spec.profile.as_ref().map(|profile| profile.name.clone());
     line.approved = spec.approve;
+    line.engagement = spec
+        .engagement
+        .as_ref()
+        .map(crate::engagement::Engagement::stated);
     line.memory_limit = spec.limits.memory;
     line.cpu_limit = spec.limits.cpu;
     line.tmpfs_size = (!spec.tmpfs.is_empty()).then(|| spec.tmpfs_size.unwrap_or(TMPFS_SIZE));
@@ -973,12 +1004,20 @@ pub fn run(mut spec: Spec, command: &[OsString]) -> io::Result<End> {
             if let Some(host) = &mut line.host {
                 host.filter = filter_digest(&plan);
             }
+            // The engagement first: what it refuses, nobody can approve.
+            if let Some(why) = spec
+                .engagement
+                .as_ref()
+                .and_then(|engagement| engagement.refuses(&spec, &plan))
+            {
+                return Err(io::Error::other(format!("{REFUSED}: nothing ran. {why}")));
+            }
             let way_out = crate::posture::holds_a_way_out(&spec.confidential, &plan)?;
-            if !spec.rules.is_empty() || way_out {
+            if !spec.rules.is_empty() || way_out || spec.engagement.is_some() {
                 let reading = crate::posture::read(&plan, &spec.confidential)?;
                 line.posture = Some(reading.posture.name().to_string());
                 line.exposed = Some(reading.exposure.exposed);
-                let (verdict, reason) = crate::posture::judge(&reading, &spec.rules, spec.approve);
+                let (verdict, reason) = crate::posture::decide(&spec, &reading);
                 if let Some(refusal) = reading.refusal(verdict, reason.as_deref()) {
                     return Err(io::Error::other(format!("{REFUSED}: {refusal}")));
                 }
@@ -3075,7 +3114,13 @@ impl Plan {
             None => None,
         };
         let gate = match &spec.reach {
-            Some(rules) => Some(open_gate(rules, unlocked, &spec.id)?),
+            Some(rules) => {
+                let mut gate = open_gate(rules, unlocked, &spec.id)?;
+                if let Some(engagement) = &spec.engagement {
+                    gate.hold_to(engagement.clone());
+                }
+                Some(gate)
+            }
             None => None,
         };
         let mut env = spec.env.clone();

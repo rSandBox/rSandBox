@@ -261,6 +261,9 @@ impl Reading {
         let (could, because) = self.said_of(reason);
         match verdict {
             Verdict::Allow => None,
+            Verdict::OutsideItsEngagement => {
+                Some(format!("nothing ran. {}", reason.unwrap_or_default()))
+            }
             Verdict::Deny => Some(format!("nothing ran. Its profile denies {could}{because}")),
             Verdict::NeedsAPerson if reason.is_some() => Some(format!(
                 "nothing ran. A person must approve {could}{because} Start it again with \
@@ -303,7 +306,9 @@ pub struct Answer {
     pub limits: crate::limits::Limits,
     /// The profile the grants came from, when one did.
     pub profile: Option<crate::profiles::Named>,
-    /// What its rules say.
+    /// The engagement the cell is held to, when there is one.
+    pub engagement: Option<crate::engagement::Stated>,
+    /// What the engagement and the profile's rules say.
     pub verdict: Verdict,
     /// Why, as the rule says it.
     pub reason: Option<String>,
@@ -319,6 +324,9 @@ pub enum Verdict {
     NeedsAPerson,
     /// It never runs.
     Deny,
+    /// It is outside the engagement it is held to, or that is over: it does
+    /// not run, whoever approves.
+    OutsideItsEngagement,
 }
 
 /// What the rules say of a cell read as `reading`. A rule that denies is
@@ -344,6 +352,27 @@ pub fn judge(reading: &Reading, rules: &[Rule], approved: bool) -> (Verdict, Opt
         Some(rule) => (Verdict::NeedsAPerson, rule.reason.clone()),
         None => (Verdict::Allow, None),
     }
+}
+
+/// What is decided of a cell that is inside its engagement, or has none: what
+/// the rules say, and under an engagement one floor more. What listens on a
+/// socket, or is behind a device, may reach further than any engagement
+/// names, and neither the kernel nor the gate can say where: a person decides.
+pub(crate) fn decide(spec: &Spec, reading: &Reading) -> (Verdict, Option<String>) {
+    let (verdict, reason) = judge(reading, &spec.rules, spec.approve);
+    let past_the_gate =
+        reading.exposure.ways_out.contains(&"socket") || reading.residue.contains(&"device");
+    if verdict == Verdict::Allow && spec.engagement.is_some() && past_the_gate && !spec.approve {
+        return (
+            Verdict::NeedsAPerson,
+            Some(
+                "It is held to an engagement, and could also reach a socket or a device, which \
+                 may lead further than the engagement names"
+                    .to_string(),
+            ),
+        );
+    }
+    (verdict, reason)
 }
 
 /// Whether a cell holds a way out, from what is cheap to know: the network
@@ -798,7 +827,14 @@ fn closed_by_name(path: &Path, root: &Path) -> bool {
 /// What the grants say of the cell, and what its profile's rules say of that.
 pub(crate) fn judged(spec: &Spec, plan: &Plan) -> io::Result<(Reading, Verdict, Option<String>)> {
     let reading = read(plan, &spec.confidential)?;
-    let (verdict, reason) = judge(&reading, &spec.rules, spec.approve);
+    if let Some(why) = spec
+        .engagement
+        .as_ref()
+        .and_then(|engagement| engagement.refuses(spec, plan))
+    {
+        return Ok((reading, Verdict::OutsideItsEngagement, Some(why)));
+    }
+    let (verdict, reason) = decide(spec, &reading);
     Ok((reading, verdict, reason))
 }
 
@@ -825,6 +861,10 @@ pub(crate) fn from_reading(
         exposure: reading.exposure,
         limits: spec.limits,
         profile: spec.profile.clone(),
+        engagement: spec
+            .engagement
+            .as_ref()
+            .map(crate::engagement::Engagement::stated),
         verdict,
         reason,
     }

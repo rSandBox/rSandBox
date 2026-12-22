@@ -22,6 +22,12 @@ USAGE:
                                  say, as JSON, what the cell could change and what it
                                  could reach, and whether its profile lets it run.
                                  Nothing is built
+    rsandbox engagement check FILE
+                                 say, as JSON, what an engagement states, its digest and
+                                 whether it is open now; the exit is 3 where it is not
+    rsandbox engagement pin FILE [NAME...]
+                                 print the file again, with every name in scope pinned to
+                                 the addresses it resolves to now, and each NAME under one
     rsandbox verify FILE [--expect-last HASH] [--json]
                                  say whether a record is whole
     rsandbox digest [--key FILE] [VALUE...]
@@ -68,6 +74,12 @@ GRANTS:
                                  cell's programs find the gate in HTTP_PROXY,
                                  HTTPS_PROXY and ALL_PROXY. Not with --net, --listen
                                  or --udp
+    --engagement FILE            hold the cell to rules of engagement: who authorized the
+                                 work, until when, and what is in scope and out of it.
+                                 It grants nothing. A cell outside it is refused and
+                                 nothing runs, whoever approves; the gate refuses what
+                                 is out of scope inside --reach, and an address that a
+                                 name was not pinned to. The cell ends with it
     --profile NAME | FILE        start from a profile's grants and add the rest: a
                                  built-in one (shell, build, workspace; browser,
                                  desktop or device for the host's tools; poc or
@@ -172,5 +184,6 @@ WHAT A CELL IS:
     Exit codes: 125 when the cell could not be built, 127 when the command
     could not start, 128 plus the signal when the command was killed, 124
     when the time limit ended it, 3 when its profile or the exposure guard
-    refused it and nothing ran, 2 for a mistake in the options.
+    refused it, or it is outside its engagement, and nothing ran, 2 for a
+    mistake in the options.
 ";

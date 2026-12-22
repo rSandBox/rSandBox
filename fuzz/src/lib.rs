@@ -24,6 +24,8 @@ pub mod cell;
 pub mod check;
 #[path = "../../crates/rsandbox/src/doctor.rs"]
 pub mod doctor;
+#[path = "../../crates/rsandbox/src/engagement.rs"]
+pub mod engagement;
 #[path = "../../crates/rsandbox/src/gate.rs"]
 pub mod gate;
 #[path = "../../crates/rsandbox/src/hook.rs"]
@@ -74,9 +76,28 @@ mod declared {
         assert_eq!(
             modules,
             [
-                "apparmor", "bus", "capacity", "cell", "check", "doctor", "gate", "hook", "limits",
-                "main", "mcp", "notice", "platform", "posture", "probe", "profiles", "record",
-                "report", "tls", "usage", "verify",
+                "apparmor",
+                "bus",
+                "capacity",
+                "cell",
+                "check",
+                "doctor",
+                "engagement",
+                "gate",
+                "hook",
+                "limits",
+                "main",
+                "mcp",
+                "notice",
+                "platform",
+                "posture",
+                "probe",
+                "profiles",
+                "record",
+                "report",
+                "tls",
+                "usage",
+                "verify",
             ],
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );
@@ -100,6 +121,23 @@ mod declared {
                 "the seed of the built-in profile {name} is not its file"
             );
         }
+    }
+
+    /// Each seed of the `engagement` target is an engagement that is open:
+    /// one that is over would have the fuzzer see every answer refused.
+    #[test]
+    fn every_seed_of_an_engagement_is_one_that_is_open() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/engagement");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(dir)
+            .expect("the seeds of engagements")
+            .flatten()
+        {
+            let read = super::engagement::load(&entry.path()).unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(read.over(), None, "{}", entry.path().display());
+            seeds += 1;
+        }
+        assert!(seeds >= 3);
     }
 
     /// Each seed of the `bus` target is a message as systemd sends one, and

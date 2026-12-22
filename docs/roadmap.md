@@ -40,11 +40,13 @@ Built on the five steps agreed on 17 December 2026 and the exposure guard
 
 ## 0.3: scope and evidence
 
-* **Rules of engagement.** A file that states an engagement: who
-  authorized it, until when, the targets by name and range, the ports, what
-  is out of scope. Every cell is checked against it before it runs, names
-  are pinned to the addresses they resolved to when it was signed, and the
-  record carries its digest.
+* **Rules of engagement** (built, not yet released). A file that states an
+  engagement: who authorized it, until when, the targets by name and range,
+  the ports, what is out of scope. Every cell is checked against it before it
+  runs, names are pinned to the addresses they resolved to when it was
+  agreed, and the record carries its digest
+  ([architecture.md](architecture.md#rules-of-engagement)). A signature on
+  the file comes with the signed records below.
 * **Signed records.** Each line signed with Ed25519 by a key of the
   launcher's, in the form of in-toto attestations, so that a reader who was
   not there can check who ran what under which scope. Optionally, an RFC

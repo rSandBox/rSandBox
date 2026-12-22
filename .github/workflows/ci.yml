@@ -118,7 +118,7 @@ jobs:
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
           target/release/rsandbox run --ro /usr --ro /etc -- /usr/bin/true
           target/release/rsandbox doctor
-      - run: cargo test --locked --release --test cell --test gate --test exposure --test mcp --test hook
+      - run: cargo test --locked --release --test cell --test gate --test exposure --test engagement --test mcp --test hook
 
   doctor:
     name: What the runner allows

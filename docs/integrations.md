@@ -235,6 +235,11 @@ What the hook wraps is the cell's grants as they stand on its own command line,
 and a harness keeps what it ran in its transcript. To keep a value out of that,
 give the hook a profile by file: `--profile ~/.config/rsandbox/cell.json`.
 
+To hold every call to [rules of
+engagement](architecture.md#rules-of-engagement), add `--engagement FILE` to
+the grants of the server or the hook, with the file where the agent cannot
+write. Each call reads it again, so one that is over ends the work.
+
 ## The command line, for any harness whose tool is your own code
 
 `rsandbox run [GRANTS...] -- COMMAND` starts a cell and ends as the command

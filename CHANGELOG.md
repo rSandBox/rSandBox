@@ -6,6 +6,39 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## 0.3.0
+
+Not released yet.
+
+### Added
+
+* **Rules of engagement: `--engagement FILE`.** A JSON file says who
+  authorized the work, from when and until when, and which names, ranges and
+  ports are in scope and out of it. It grants nothing; it takes away from
+  what `--reach` grants. A cell outside it is refused before it runs, exit
+  `3`, and `--approve` does not lift that: before it begins or after it
+  ends, with a `--reach` the scope does not hold whole, with `--net`,
+  `--listen` or `--udp`, or with a writable grant through which the cell
+  could change the file itself, a link on the way to it included. A cell that
+  could also reach a socket or a device needs a person. At each connection
+  the gate refuses what is out of scope inside a wider `--reach`, and an
+  address that a name resolves to and the engagement does not know: a name in
+  scope that is pointed at somebody else's machine reaches nothing. The cell
+  is stopped at the engagement's end, and the gate carries nothing after it.
+  `rsandbox plan` answers `outside-its-engagement`; the result line and the
+  record name the engagement and its SHA-256.
+* **`rsandbox engagement pin FILE [NAME...]`** prints the file with every
+  name in scope pinned to what it resolves to now, and **`rsandbox engagement
+  check FILE`** says what a file states and whether it is open.
+
+### Fixed
+
+* **The server said a cell with `--reach` had no network.** What `rsandbox
+  mcp` tells a client of its cell said "it has no network but its own
+  loopback" where the cell reached places through the gate, and the tool
+  `run` was marked `openWorldHint: false`. The cell was held to its rules all
+  the same. It now names the places, and the mark is `true`.
+
 ## 0.2.1
 
 24 December 2026. A patch release with eight bugs of 0.2.0 fixed. Three of them
@@ -25,12 +58,6 @@ started by the host's root with `--pids` or a profile (each built-in profile
 limits processes). The entries below say why.
 
 ### Fixed
-
-* **The server said a cell with `--reach` had no network.** What `rsandbox
-  mcp` tells a client of its cell said "it has no network but its own
-  loopback" where the cell reached places through the gate, and the tool
-  `run` was marked `openWorldHint: false`. The cell was held to its rules all
-  the same. It now names the places, and the mark is `true`.
 
 * **The gate: a grant of IPv6 reached IPv4 in disguise.** A rule for an
   IPv6 range was matched against an address as it was written. So

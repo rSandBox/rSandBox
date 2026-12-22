@@ -18,6 +18,7 @@ mod capacity;
 mod cell;
 mod check;
 mod doctor;
+mod engagement;
 mod gate;
 mod hook;
 mod limits;
@@ -80,6 +81,7 @@ fn main() -> ExitCode {
         Some("__inherited") => inherited(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("plan") => posture::show(&args[1..]),
+        Some("engagement") => engagement::show(&args[1..]),
         Some("verify") => verify::show(&args[1..]),
         Some("digest") => digest(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),

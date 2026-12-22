@@ -37,6 +37,8 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
 | Reach a host or port it was not granted | A network namespace of its own; with `--reach`, the gate allows only the names and ranges its rules give |
 | Reach a private address, the loopback or a cloud metadata service through a granted public name | The gate refuses an address in those ranges unless the range itself is granted |
 | Reach the host's loopback or a cloud metadata service by writing its IPv4 address as IPv6 (`::ffff:169.254.169.254`, `64:ff9b::a9fe:a9fe`) under a grant of IPv6, as `[::/0]` | Such an address is judged as the IPv4 address it carries, and needs a rule for that |
+| Test what nobody authorized: a target out of scope, after the end, or a stranger's machine that a name in scope now points at | With `--engagement`, the launcher before the cell runs, and the gate at each connection |
+| Change the engagement it is held to | A cell with a writable grant that reaches the file, or a link on the way to it, is refused |
 | Open a tunnel to a granted name, then ask the same server for another service | The gate checks that the TLS hello names the server the tunnel was opened to |
 | Learn a hidden name, or leak data, by looking up a name no rule covers | The gate refuses such a name without looking it up |
 | See or signal the host's processes | A PID namespace of its own |
@@ -135,8 +137,22 @@ take its locks off for tests, so it prints no profile.
 
 rSandBox runs code; it does not decide whether running it is allowed. Test
 only systems you own or are authorized to test, and keep the evidence that
-you were. The gate's rules are a written statement of scope, and the record
-shows what each cell reached. Rules of engagement checked before each cell
-runs, and records signed with Ed25519, are planned for 0.3.
+you were. `--engagement FILE` holds every cell to a file that says who
+authorized the work, until when, and what is in scope and out of it
+([rules of engagement](architecture.md#rules-of-engagement)), and the record
+shows what each cell reached and under which file. What that does not do:
+
+* **It cannot tell that the file is true.** Whoever writes it can name
+  anyone. The record's digest shows which file a cell was held to; a
+  signature on the file, and records signed with Ed25519, are planned
+  for 0.3.
+* **It holds only cells that are given it.** Whoever starts cells can start
+  one without. Put it in the configuration of the harness, where the agent
+  cannot change it.
+* **It names machines, not what is on them.** An address in scope may serve
+  other people's sites too, and a request inside TLS may ask for one of them
+  (domain fronting, above).
+* **It trusts the clock of the machine.** Whoever can set that can move the
+  end.
 
 To report a weakness in rSandBox itself, see [SECURITY.md](../SECURITY.md).

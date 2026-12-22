@@ -276,6 +276,14 @@ fn described(spec: &Spec) -> String {
             }
         }
     });
+    if let Some(engagement) = &spec.engagement {
+        let engagement = engagement.stated();
+        said.push(format!(
+            "it is held to the engagement '{}', which ends at {}, and what that puts out of \
+             scope is refused",
+            engagement.name, engagement.not_after
+        ));
+    }
     said.push(format!("a command starts in {}", spec.cwd.display()));
     said.push(match spec.time_limit {
         Some(seconds) => format!("and may live {seconds} seconds at the most"),

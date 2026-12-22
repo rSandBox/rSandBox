@@ -80,6 +80,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "engagement"
+path = "fuzz_targets/engagement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bus"
 path = "fuzz_targets/bus.rs"
 test = false

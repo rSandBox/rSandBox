@@ -105,9 +105,10 @@ launcher ── stage ── init (PID 1 of the cell) ── command (PID 2)
 Where a line or a record is asked for, the launcher opens their places
 before step 2: the file of `--result`, the key of the record and its file
 (section 15), so that a line that cannot be written is known before anything
-runs. Where the profile has rules, it reads between steps 2 and 6 what the
-cell could change, and refuses the cell, with exit code `3`, where a rule
-says so (section 16).
+runs. Where the cell is held to an engagement, or the profile has rules, it
+reads between steps 2 and 6 what the cell could do, and refuses the cell, with
+exit code `3`, where it is outside the engagement or a rule says so
+(section 16).
 
 ### In the stage
 
@@ -1188,7 +1189,7 @@ source.
 
 ## 13. How it is tested
 
-342 tests, run in debug and in release builds and one at a time, on
+365 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1245,6 +1246,21 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   that is relative, or not on the host, is refused; a file of secrets in a
   writable grant lets a cell with no way out run, and is named when the
   same cell is given a socket.
+* **An engagement is held to from the outside** (11 tests, in
+  `tests/engagement.rs`). Thirteen cells outside one are each refused with
+  and without `--approve`, by `plan` too, with nothing run and a line in the
+  record; the same cell inside it runs, and its line has the digest of the
+  file. A file the cell could change is refused by each way there is to it:
+  directly, as itself, through a link it could move and through one that
+  leads there. What is out of scope inside a wider `--reach` is not reached,
+  as IPv4 or as IPv6. Names are tested in a network namespace of the test's
+  own, where two addresses of the public internet are on the loopback, the
+  target's and a stranger's: a name in scope that leads to the stranger, and
+  the pinned name once it is moved there, reach nothing, and both do without
+  the engagement. A cell ends with its engagement; a command that ignores
+  the request to stop reaches nothing after the end, and a tunnel it holds
+  open is closed at the end. A server and a hook hold
+  their cells to it.
 * **A line says `failed` when nothing ran.** A cell that fails after the
   launcher forked — at a directory of the cell that is not there, at a
   program that cannot be run — ends `125` and `127` as before, and its line
@@ -1371,6 +1387,9 @@ Around the line of `--result`, which is flattened into it:
 * `key`, by which key they were digested: the first sixteen digits of the
   digest of the key itself, which says which key to look under and nothing
   else;
+* `engagement`, what the file of `--engagement` calls itself, who it says
+  authorized it, when it ends, and its SHA-256, where the cell was held to
+  one;
 * `prev`, the digest of the line before this one, and nothing for the first
   line of a file;
 * `started` and `ended_at`, each on the kernel's monotonic clock and on the
@@ -1643,6 +1662,74 @@ after the grants are resolved, so that a grant that cannot be built is said
 first. `--approve` is the caller's word that a person approved, and the line
 of the cell says that it was given (`approved`); who that person was,
 rSandBox is not told, and does not know.
+
+### Rules of engagement
+
+A profile says what kind of cell may run. `--engagement FILE` says what the
+work may touch, as whoever authorized it put it: a JSON file with
+`engagement` (what the work is called), `authorized_by`, `not_after` and
+`in_scope`, which it must have, and `reference`, `not_before`, `out_of_scope`
+and `pins`, which it may (`engagement.rs`). It grants nothing. What a cell may
+reach is still what `--reach` gives it, and every check of the gate stands;
+the engagement only takes away.
+
+**Before anything runs.** A cell is outside its engagement, and is refused
+with exit `3` whatever `--approve` says, where
+
+* the wall clock is before `not_before`, or at `not_after` or past it;
+* it has the host's network by `--net`, `--listen` or `--udp`: Landlock's
+  rules there are of ports, at every address, and the engagement is about
+  addresses;
+* a rule of `--reach` is not held whole by one target in scope on each of its
+  ports, or is held whole by one out of scope. Where only a part of it is out
+  of scope, the gate refuses that part, connection by connection;
+* a rule of `--reach` is a name that no address is known for;
+* the cell could change the file. Every name looked up on the way to it is
+  found, links and what they lead through included, and none may lie in a
+  place granted for writing: a cell that can move a link chooses what the next
+  cell is held to.
+
+A cell that is inside and could also reach a socket or a device needs a
+person: what listens there may reach further than any engagement names, and
+neither the kernel nor the gate can say where.
+
+**At each connection** the gate asks the engagement after its own rules: is
+the name, or the address, in scope on this port and not out of it. An address
+is judged as the IPv4 one it carries, as with `--reach`, so none is out of
+scope in one spelling and in it in another.
+
+**Names are held to addresses.** What a name resolves to is up to whoever
+holds the domain, and they authorized tests of their own machines and no one
+else's. So of the addresses a name resolves to, the gate connects only to one
+that is pinned for a name under the same target, or lies in a range in scope,
+and that is not out of scope. A name found under one in scope
+(`staging.example.com`) is reached where it leads to a machine already known.
+The name is looked up each time all the same: a pinned address that it has
+left may be a stranger's by now, and is not used. `rsandbox engagement pin`
+fills in the pins from what the names resolve to now.
+
+A target without a port is one on every port, in both lists. With `--reach`
+that means ports 80 and 443; here it would have left `billing.example.com`,
+out of scope, in it on 8443.
+
+**The end.** The time limit of a cell is made no longer than what is left,
+counted from the next whole second, so that the command is asked to stop
+before the end. A command that does not stop has ten seconds more, and a
+machine that slept has a limit that slept with it; so the gate also looks at
+the wall clock whenever something is ready. After the end it closes what is
+open, with a line that says why, and refuses what is asked.
+
+**What names it.** `rsandbox plan` answers with the engagement and, for a cell
+outside it, the verdict `outside-its-engagement`. The line about the cell and
+the record hold its name, who authorized it, its end and the SHA-256 of its
+file, of a refused cell too. The file is read once, and what is digested is
+what was read. The server tells its client of it, and each cell a tool call
+starts reads the file for itself, so one that ends while a server runs is over
+for the next call.
+
+**What it does not show** is that the person named did authorize the work;
+[threat-model.md](threat-model.md#responsible-use) has that and the rest of
+its limits.
 
 ## 17. Agent harnesses: a server and two hooks
 

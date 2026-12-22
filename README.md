@@ -82,6 +82,10 @@ outside the agent.**
   and ranges you grant and nothing else, refuses private and metadata
   addresses behind a public name, and checks that a TLS tunnel goes to the
   server it was opened for.
+- **Rules of engagement the launcher enforces.** One file says who
+  authorized the work, until when, and what is in scope and out of it. A
+  cell outside it is refused before it runs, and nobody can approve it
+  ([Rules of engagement](#rules-of-engagement)).
 - **Profiles for the work.** `poc` runs a proof of concept against a lab
   target, with a person confirming the target; `package` installs a package
   and shows every host its scripts tried to reach
@@ -101,7 +105,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 342 tests; every input reader fuzzed (nine targets) on every pull
+- 365 tests; every input reader fuzzed (ten targets) on every pull
   request and nightly.
 
 Upgrade from any earlier version with `cargo install --locked rsandbox`.
@@ -405,7 +409,63 @@ are npm's, PyPI's, crates.io's, Go's and RubyGems'; add your own with
 `--reach`. [docs/threat-model.md](docs/threat-model.md) says when a cell is
 not enough and a VM is needed.
 
-A profile file:
+### Rules of engagement
+
+`--engagement FILE` holds a cell to what was authorized:
+
+```json
+{
+  "engagement": "Example Ltd, external test, December 2026",
+  "authorized_by": "A. Person, CISO, Example Ltd",
+  "reference": "SOW-2026-118",
+  "not_before": "2026-12-01T08:00:00Z",
+  "not_after": "2027-01-15T18:00:00Z",
+  "in_scope": ["example.com", "10.20.0.0/16:22,443,8000-8099"],
+  "out_of_scope": ["billing.example.com", "10.20.9.0/24"]
+}
+```
+
+```console
+$ rsandbox engagement pin engagement.json > pinned.json
+$ rsandbox run --profile poc --engagement pinned.json --reach example.com:443 \
+    --record work.jsonl --approve -- python3 check.py
+```
+
+**It grants nothing.** `--reach` still says what a cell may reach, and the
+engagement takes away from that:
+
+- **Before anything runs,** a cell is refused with exit `3` when the
+  engagement has not begun or is over, when a `--reach` is not wholly in
+  scope or is out of it, when the cell has the network by `--net`, `--listen`
+  or `--udp`, or when it could change the engagement's own file. `--approve`
+  does not lift any of these. A cell that could also reach a socket or a
+  device needs `--approve`: what is behind one may lead anywhere.
+- **At each connection,** the gate refuses what is out of scope inside a
+  wider `--reach`, however the address is written.
+- **At the end,** the cell is stopped as by `--time`, and the gate carries
+  nothing more.
+
+**A name is held to its addresses.** Permission to test `example.com` is none
+to test whoever its DNS points at tomorrow. So a name reaches only an address
+that is pinned for it in the file, or in a range that is in scope, and only
+while the name still resolves there. `rsandbox engagement pin` looks the names
+up and prints the file with `pins` filled in; read it before it is agreed. A
+name behind a service that changes its addresses often needs the service's
+ranges in `in_scope`.
+
+**A target** is a domain with everything under it, an address or a range. The
+ports follow a colon, and **without them it is every port**, in both lists. The
+two moments are in UTC. A misspelt field makes the file invalid.
+
+`rsandbox engagement check FILE` says what the file states, whether it is open
+now (exit `3` where it is not), and which names have no address yet. `rsandbox
+plan`, the result line and the record name the engagement and the SHA-256 of
+its file. rSandBox cannot know that the person named did authorize the work:
+the file is a claim, and the digest shows which one a cell was held to.
+
+### A profile of your own
+
+`--profile FILE` takes a JSON file of this shape:
 
 ```json
 {
@@ -462,6 +522,7 @@ time-limit 1
 | `build_ms`, `command_ms`, `total_ms` | how long building, the command and the whole call took |
 | `grants`, `tmpfs`, `tmpfs_size`, `max_processes`, `devices`, `network`, `gate`, `locks`, `landlock_abi` | the cell as it was actually built |
 | `profile`, `approved`, `posture`, `exposed` | the governance decision and what it was based on |
+| `engagement` | the rules of engagement the cell was held to: `name`, `authorized_by`, `reference`, `not_after`, and the `digest` of the file |
 | `memory_limit`, `cpu_limit`, `memory_peak`, `cpu_time_us` | the limits asked for, and what a limited cell used |
 | `isolation`, `host` | what held the command (`cell`), and the machine: kernel, architecture, the hypervisor or container it runs in where it says so, and the SHA-256 of the system-call filter. A reader of a record can judge how strongly each cell was held |
 | `record`, `journal` | the record digest and journald status, when asked for |
@@ -559,7 +620,7 @@ arithmetic.
 | `125` | the cell could not be built, or its gate failed; the reason is on stderr |
 | `127` | the command could not start |
 | `128 + n` | the command was killed by signal `n` |
-| `3` | a profile rule or the exposure guard refused it, or it needs `--approve`; nothing ran |
+| `3` | a profile rule or the exposure guard refused it, it is outside its engagement, or it needs `--approve`; nothing ran |
 | `2` | a mistake in the options |
 
 ## Requirements

@@ -199,6 +199,10 @@ pub struct Line {
     /// can tell.
     #[serde(default)]
     pub host: Option<Host>,
+    /// The rules of engagement the cell was held to, when it was: what the
+    /// file called itself, and its digest.
+    #[serde(default)]
+    pub engagement: Option<crate::engagement::Stated>,
 }
 
 /// The machine a cell ran on, as a process without privileges can tell it:
@@ -368,6 +372,7 @@ impl Line {
             tmpfs_size: None,
             isolation: Some("cell".to_string()),
             host: Some(Host::here()),
+            engagement: None,
         }
     }
 
@@ -513,6 +518,13 @@ mod tests {
             approved: true,
             posture: Some("file-reversible".to_string()),
             exposed: Some(false),
+            engagement: Some(crate::engagement::Stated {
+                name: "Example, December".to_string(),
+                authorized_by: "A. Person, Example Ltd".to_string(),
+                reference: None,
+                not_after: "2027-01-15T18:00:00Z".to_string(),
+                digest: "2".repeat(64),
+            }),
             memory_limit: None,
             cpu_limit: None,
             memory_peak: None,

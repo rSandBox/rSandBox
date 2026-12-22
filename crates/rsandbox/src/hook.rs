@@ -76,7 +76,7 @@ pub fn run(harness: &str, args: &[OsString]) -> ExitCode {
         Ok(cell) => cell,
         Err(said) => return usage(format!("the cell cannot be built: {said}")),
     };
-    if cell.verdict == Verdict::Deny {
+    if matches!(cell.verdict, Verdict::Deny | Verdict::OutsideItsEngagement) {
         return usage(format!("nothing is wrapped: {}", cell.said()));
     }
     let exe = match std::env::current_exe() {
@@ -165,10 +165,10 @@ pub fn answer(
         return Ok(None);
     }
     match cell.verdict {
-        // A cell its profile denies is refused for every call, whatever the
-        // harness: the answer holds to that by itself, and not by the hook
+        // A cell its profile denies, or outside its engagement, is refused
+        // for every call, whatever the harness: the answer holds to that by itself, and not by the hook
         // having looked first.
-        Verdict::Deny => return Err(cell.said()),
+        Verdict::Deny | Verdict::OutsideItsEngagement => return Err(cell.said()),
         Verdict::NeedsAPerson if !asks => {
             return Err(format!(
                 "{} Codex cannot be asked from a hook, so the call is refused; start the hook \
