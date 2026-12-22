@@ -1424,8 +1424,9 @@ credentials, and the program's name and command line, which it reads from
   many lines it dropped.
 * **The sender's command line.** Journald reads it from `/proc` when it gets
   round to the datagram, so the launcher stays five milliseconds after
-  sending, and a journald slower than that notes the sender's id and name
-  only.
+  sending, and a journald slower than that, as on a busy machine, notes only
+  what it has from the kernel: the numbers of the process, the user and the
+  group.
 
 ### The command line of the launcher
 

@@ -293,6 +293,12 @@ fn hosts_running(needle: &[u8]) -> Vec<u32> {
     found
 }
 
+/// What tells a check of this run from the same check of another run of the
+/// suite on this host: its last argument, which the check leaves alone.
+fn mark() -> String {
+    format!("mark={}", std::process::id())
+}
+
 /// The bytes of `/proc` command lines that tell the command of a cell from
 /// every other process: it carries the check and its arguments. The three
 /// processes before it say no more than `rsandbox run`, once the options are
@@ -2025,7 +2031,9 @@ fn whatever_the_command_left_behind_ends_with_it() {
     if missing(&["/bin/sh"]).is_some() {
         return;
     }
-    let mark = needle(&["sleep", "62"]);
+    // So long that no other sleep of this host is.
+    let long = format!("62.{}", std::process::id());
+    let mark = needle(&["sleep", &long]);
     let started = Instant::now();
     let ran = run(&list(&[
         "--ro",
@@ -2033,7 +2041,7 @@ fn whatever_the_command_left_behind_ends_with_it() {
         "--",
         "/bin/sh",
         "-c",
-        "sleep 62 & echo done",
+        &format!("sleep {long} & echo done"),
     ]))
     .output();
     assert_eq!(ran.out.trim_end(), "done", "{}", ran.describe());
@@ -2163,13 +2171,18 @@ fn killing_the_launcher_ends_the_cell() {
     if unavailable().is_some() {
         return;
     }
-    let mut child = checking(&[], "sleep", &["61"]).piped();
+    let mut child = checking(&[], "sleep", &["61", &mark()]).piped();
     assert!(cell_up(child.id()), "the cell never started");
     child.kill().expect("the launcher is signalled");
     child.wait().expect("the launcher is gone");
     assert!(
-        wait_until(5, || hosts_running(&needle(&["__check", "sleep", "61"]))
-            .is_empty()),
+        wait_until(5, || hosts_running(&needle(&[
+            "__check",
+            "sleep",
+            "61",
+            &mark()
+        ]))
+        .is_empty()),
         "the cell outlived its launcher"
     );
 }
@@ -2231,21 +2244,22 @@ fn old_kernel(ran: &Ran) -> Option<String> {
 
 /// What a cell could leave behind: the directory it builds its root over
 /// when no directory of the host will do, named after the launcher.
-fn left_behind() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .strip_prefix("rsandbox-")
-                        .is_some_and(|rest| rest.parse::<u32>().is_ok())
-                })
-                .count()
+fn left_behind() -> Vec<String> {
+    let mut left: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            // One whose launcher is still there is in use, by another test or
+            // by another run of the suite.
+            name.strip_prefix("rsandbox-")
+                .and_then(|rest| rest.parse::<u32>().ok())
+                .is_some_and(|launcher| !Path::new(&format!("/proc/{launcher}")).exists())
         })
-        .unwrap_or(0)
+        .collect();
+    left.sort();
+    left
 }
 
 /// The mounts of the caller's own namespace. A cell makes every mount of its
@@ -2259,7 +2273,10 @@ fn cells_leave_nothing_behind() {
     if unavailable().is_some() {
         return;
     }
-    let args = chain(&[system(), list(&["--", BIN, "__check", "exit", "0"])]);
+    let args = chain(&[
+        system(),
+        list(&["--", BIN, "__check", "exit", "0", &mark()]),
+    ]);
     let before = left_behind();
     let table = mounts();
     for _ in 0..40 {
@@ -2273,7 +2290,7 @@ fn cells_leave_nothing_behind() {
         "a cell left a mount in the caller's namespace"
     );
     assert!(
-        hosts_running(&needle(&["__check", "exit", "0"])).is_empty(),
+        hosts_running(&needle(&["__check", "exit", "0", &mark()])).is_empty(),
         "a cell outlived its run"
     );
 }
@@ -2673,8 +2690,12 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
             "{point}: {line}"
         );
         assert!(
-            wait_until(5, || hosts_running(&needle(&["__check", "write"]))
-                .is_empty()),
+            wait_until(5, || hosts_running(&needle(&[
+                "__check",
+                "write",
+                &at(&marker)
+            ]))
+            .is_empty()),
             "{point}: a process of the cell stayed"
         );
     }
@@ -2767,8 +2788,12 @@ fn killing_the_launcher_at_any_step_ends_the_cell() {
         // Let it go: whatever is held runs on, and must find no launcher.
         std::fs::write(&go, b"go").unwrap();
         assert!(
-            wait_until(10, || hosts_running(&needle(&["__check", "write"]))
-                .is_empty()),
+            wait_until(10, || hosts_running(&needle(&[
+                "__check",
+                "write",
+                &at(&marker)
+            ]))
+            .is_empty()),
             "{point}: the cell outlived its launcher"
         );
         assert!(
@@ -2806,7 +2831,8 @@ fn many_cells_run_at_once() {
             children.push(
                 run(&chain(&[
                     system(),
-                    list(&["--result", &at(&line), "--", BIN, "__check", "sleep", "1"]),
+                    list(&["--result", &at(&line), "--", BIN]),
+                    list(&["__check", "sleep", "1", &mark()]),
                 ]))
                 .detached(),
             );
@@ -2837,8 +2863,13 @@ fn many_cells_run_at_once() {
             percentile(99)
         );
         assert!(
-            wait_until(5, || hosts_running(&needle(&["__check", "sleep", "1"]))
-                .is_empty()),
+            wait_until(5, || hosts_running(&needle(&[
+                "__check",
+                "sleep",
+                "1",
+                &mark()
+            ]))
+            .is_empty()),
             "a cell of {count} outlived its run"
         );
     }
@@ -3106,10 +3137,17 @@ impl Noted {
     }
 }
 
-/// Every line `rsandbox` sent that journald holds, oldest first.
-fn journal_notes() -> Vec<Noted> {
+/// Every line that journald holds of the process `sender`, oldest first. It
+/// has the number from the kernel, however late it was in looking.
+fn journal_notes(sender: &str) -> Vec<Noted> {
     let read = Command::new("journalctl")
-        .args(["-o", "verbose", "--no-pager", "-q", "_COMM=rsandbox"])
+        .args([
+            "-o",
+            "verbose",
+            "--no-pager",
+            "-q",
+            &format!("_PID={sender}"),
+        ])
         .output()
         .expect("journalctl runs");
     let shown = String::from_utf8_lossy(&read.stdout).into_owned();
@@ -3714,7 +3752,15 @@ fn a_line_is_sent_to_journald_as_a_copy() {
     let many: Vec<String> = (0..60)
         .flat_map(|n| vec!["--env".to_string(), format!("V{n:02}={}", "v".repeat(20))])
         .collect();
-    for long in [false, true] {
+    // Journald reads of the sender in `/proc` when it gets round to the line,
+    // and a busy one does so after the launcher has gone. What it has from the
+    // kernel is always there; for the rest the line is sent again.
+    let mut in_time = [false, false];
+    for attempt in 0..20 {
+        let long = attempt % 2 == 1;
+        if in_time[usize::from(long)] {
+            continue;
+        }
         let mut args = chain(&[
             system(),
             list(&[
@@ -3750,12 +3796,12 @@ fn a_line_is_sent_to_journald_as_a_copy() {
             .unwrap()
             .to_string();
         let found = wait_until(10, || {
-            journal_notes()
+            journal_notes(&launcher)
                 .iter()
                 .any(|noted| noted.message.contains(&cell))
         });
         assert!(found, "journald holds no line about the cell {cell}");
-        let note = journal_notes()
+        let note = journal_notes(&launcher)
             .into_iter()
             .find(|noted| noted.message.contains(&cell))
             .unwrap();
@@ -3771,23 +3817,26 @@ fn a_line_is_sent_to_journald_as_a_copy() {
             assert_eq!(message, in_the_record, "the journal holds another line");
             assert_eq!(sha256(message.as_bytes()), digest);
         }
-        // What journald notes of the sender it has from the kernel and from
-        // `/proc`, and nothing here forges it: the one that sent the line is
-        // the launcher the record names, and its command line, found in the
-        // moment it stayed, says nothing of the cell.
+        // Nothing here forges what journald notes of the sender: the one that
+        // sent the line is the launcher the record names, and its command
+        // line, where it was still there to be found, says nothing of the
+        // cell.
         assert_eq!(note.field("_UID"), Some(uid().to_string()), "{note:?}");
         assert_eq!(note.field("_PID"), Some(launcher), "{note:?}");
-        assert_eq!(
-            note.field("_CMDLINE"),
-            Some("rsandbox run".to_string()),
-            "{note:?}"
-        );
-        assert!(
-            note.field("_EXE")
-                .is_some_and(|exe| exe.ends_with("/rsandbox")),
-            "{note:?}"
-        );
+        let (shown, program) = (note.field("_CMDLINE"), note.field("_EXE"));
+        if let Some(shown) = &shown {
+            assert_eq!(shown, "rsandbox run", "{note:?}");
+        }
+        if let Some(program) = &program {
+            assert!(program.ends_with("/rsandbox"), "{note:?}");
+        }
+        in_time[usize::from(long)] = shown.is_some() && program.is_some();
     }
+    assert_eq!(
+        in_time,
+        [true, true],
+        "journald never found the launcher that sent a line"
+    );
 }
 
 #[test]
@@ -3795,7 +3844,7 @@ fn no_process_shows_what_a_cell_was_given() {
     if unavailable().is_some() {
         return;
     }
-    let marker = "SWORDFISH-7f3a-given-to-no-one";
+    let marker = &format!("SWORDFISH-{}-given-to-no-one", std::process::id());
     let child = run(&chain(&[
         system(),
         list(&[

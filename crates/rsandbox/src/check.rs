@@ -28,6 +28,12 @@ pub fn run(args: &[OsString]) -> ExitCode {
         return ExitCode::from(2);
     };
     let name = name.to_string_lossy().into_owned();
+    // A last word that says whose check this is, for whoever looks for its
+    // process among all of the host's. It changes nothing.
+    let rest = match rest.split_last() {
+        Some((last, before)) if last.to_string_lossy().starts_with("mark=") => before,
+        _ => rest,
+    };
     match name.as_str() {
         "exit" => {
             return ExitCode::from(
