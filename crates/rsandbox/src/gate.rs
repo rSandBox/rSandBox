@@ -365,7 +365,7 @@ impl Rules {
                 address, prefix, ..
             } => local
                 .iter()
-                .any(|local| in_range(*address, *prefix, *local)),
+                .any(|local| range_names(*address, *prefix, *local)),
         })
     }
 
@@ -392,31 +392,9 @@ impl Rules {
     /// metadata of its cloud as `::ffff:127.0.0.1` and
     /// `::ffff:169.254.169.254`.
     pub fn names_address(&self, address: IpAddr, port: u16) -> bool {
-        let Some(four) = carried(address) else {
-            return self.names(address, port);
-        };
-        let carrier = if flattened(address) == four {
-            MAPPED
-        } else {
-            CARRIES_V4
-        };
-        self.names(four, port)
-            || self.0.iter().any(|rule| {
-                matches!(rule, Rule::Net { address: net, prefix, ports }
-                    if *prefix >= carrier.1
-                        && in_range(IpAddr::V6(carrier.0), carrier.1, *net)
-                        && in_range(*net, *prefix, address)
-                        && ports.holds(port))
-            })
-    }
-
-    /// Whether a rule of a range names `address` as it is written.
-    fn names(&self, address: IpAddr, port: u16) -> bool {
         self.0.iter().any(|rule| {
             matches!(rule, Rule::Net { address: net, prefix, ports }
-                if same_family(*net, address)
-                    && in_range(*net, *prefix, address)
-                    && ports.holds(port))
+                if ports.holds(port) && range_names(*net, *prefix, address))
         })
     }
 
@@ -453,6 +431,26 @@ fn flattened(address: IpAddr) -> IpAddr {
         IpAddr::V6(six) => six.to_ipv4_mapped().map_or(address, IpAddr::V4),
         four => four,
     }
+}
+
+/// Whether the range `net`/`prefix` of a rule names `address`, whatever the
+/// port: as [`Rules::names_address`] says. An address that carries one of the
+/// fourth version is named by a range of the fourth that holds the one it
+/// carries, or by a range of the sixth written inside the space that
+/// carries it, and by no wider range of the sixth.
+fn range_names(net: IpAddr, prefix: u8, address: IpAddr) -> bool {
+    let Some(four) = carried(address) else {
+        return same_family(net, address) && in_range(net, prefix, address);
+    };
+    let carrier = if flattened(address) == four {
+        MAPPED
+    } else {
+        CARRIES_V4
+    };
+    (same_family(net, four) && in_range(net, prefix, four))
+        || (prefix >= carrier.1
+            && in_range(IpAddr::V6(carrier.0), carrier.1, net)
+            && in_range(net, prefix, address))
 }
 
 fn same_family(one: IpAddr, other: IpAddr) -> bool {
@@ -5571,6 +5569,14 @@ mod scenes {
         assert!(rules(&["[::ffff:127.0.0.1]:8080"]).reaches_loopback());
         assert!(rules(&["[64:ff9b::7f00:1]"]).reaches_loopback());
         assert!(!rules(&["[::ffff:127.0.0.2]"]).reaches_loopback());
+        // A range of the sixth version wider than the space that carries the
+        // fourth reaches the loopback of the fourth in neither form: it is as
+        // the gate judges it.
+        assert!(!rules(&["[::ffff:0:0/95]"]).reaches_loopback());
+        assert!(!rules(&["[64:ff9b::/95]"]).reaches_loopback());
+        assert!(rules(&["[::ffff:0:0/96]"]).reaches_loopback());
+        assert!(rules(&["[64:ff9b::/96]"]).reaches_loopback());
+        assert!(rules(&["[::/0]"]).reaches_loopback());
     }
 
     #[test]

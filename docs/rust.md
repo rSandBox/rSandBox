@@ -27,7 +27,7 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,513, with 137 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox` | 21,519, with 137 unit tests | none: `#![forbid(unsafe_code)]` in every file |
 | `rsandbox-sys` | 3,938 hand-written, with 27 unit tests, and 1,394 generated | 125 blocks, each with a `// SAFETY:` comment |
 | `tests/cell.rs` | 4,134, 89 tests | none |
 | `tests/gate.rs` | 1,787, 18 tests: the gate, from the outside | none |

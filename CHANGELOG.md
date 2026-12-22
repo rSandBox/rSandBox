@@ -19,8 +19,10 @@ for macOS.
   is now named only by a rule for the IPv4 address, or by a rule written for
   the space that carries it (`[::ffff:10.0.0.0/104]`, `[64:ff9b::/96]`).
   Rules of IPv4, names, and IPv6 rules that do not cover these spaces are
-  unchanged. Found by the audit below; a live test reaches the host's
-  loopback the old way and is refused.
+  unchanged. Whether a rule reaches the host's loopback, which decides what
+  `NO_PROXY` names, is judged the same way. Found by the audit below; a live
+  test reaches the host's loopback the old way and is refused, and the gate's
+  fuzz target holds the rule over any rule it reads.
 
 ### Tested
 

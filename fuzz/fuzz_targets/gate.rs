@@ -185,12 +185,24 @@ fuzz_target!(|data: &[u8]| {
                     prefix,
                     ports: of,
                 } => {
+                    // An address of the sixth version that carries one of the
+                    // fourth, mapped or under the well-known prefix of NAT64, is
+                    // named by a range of the sixth only where the range is
+                    // written inside the space that carries it: a wider one
+                    // grants the sixth version, and the fourth in its disguise
+                    // is not in it.
+                    let disguised =
+                        |six: u128| six >> 32 == 0xffff || six >> 32 == 0x64_ff9b_u128 << 64;
+                    let wider = matches!(address, IpAddr::V6(six)
+                        if disguised(u128::from(*six)) && *prefix < 96);
                     for port in ports {
                         let holds = holds(of, port);
-                        // Its own address is in its range; no name is reached by it.
+                        // Its own address is in its range, but where the range
+                        // is wider than the space that carries it; no name is
+                        // reached by it.
                         assert_eq!(
                             rules.names_address(*address, port),
-                            holds,
+                            holds && !wider,
                             "{said} on {port}"
                         );
                         assert!(
@@ -216,21 +228,41 @@ fuzz_target!(|data: &[u8]| {
                     // As itself, and as the address of the sixth version that
                     // carries the one of the fourth: mapped, and under the
                     // well-known prefix of NAT64.
+                    // The two forms that carry it only where the range is
+                    // written inside the space that carries them.
                     let loopback = u32::from(Ipv4Addr::LOCALHOST);
                     let granted = match address {
                         IpAddr::V4(net) => in_v4(u32::from(*net), *prefix, loopback),
                         IpAddr::V6(net) => {
                             let net = u128::from(*net);
                             in_v6(net, *prefix, u128::from(Ipv6Addr::LOCALHOST))
-                                || in_v6(net, *prefix, u128::from(loopback) | (0xffff_u128 << 32))
-                                || in_v6(
-                                    net,
-                                    *prefix,
-                                    (0x64_ff9b_u128 << 96) | u128::from(loopback),
-                                )
+                                || (*prefix >= 96
+                                    && (in_v6(
+                                        net,
+                                        *prefix,
+                                        u128::from(loopback) | (0xffff_u128 << 32),
+                                    ) || in_v6(
+                                        net,
+                                        *prefix,
+                                        (0x64_ff9b_u128 << 96) | u128::from(loopback),
+                                    )))
                         }
                     };
                     assert_eq!(rules.reaches_loopback(), granted, "{said}");
+                    // What the gate was found to reach in 0.2.0: under a range
+                    // of the sixth version wider than the spaces that carry
+                    // the fourth, the metadata of a cloud in either form.
+                    if matches!(address, IpAddr::V6(_)) && *prefix < 96 {
+                        let metadata = u128::from(u32::from(Ipv4Addr::new(169, 254, 169, 254)));
+                        for six in [
+                            metadata | (0xffff_u128 << 32),
+                            metadata | (0x64_ff9b_u128 << 96),
+                        ] {
+                            let six = IpAddr::V6(Ipv6Addr::from(six));
+                            assert!(!rules.names_address(six, 80), "{said} names {six}");
+                            assert!(!rules.takes_resolved(six, 80), "{said} takes {six}");
+                        }
+                    }
                     // An address of the sixth version that carries one of the fourth is
                     // named where the one it carries is.
                     if let IpAddr::V4(four) = address {
