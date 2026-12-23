@@ -5436,12 +5436,15 @@ mod scenes {
         );
     }
 
-    #[test]
-    fn the_gate_holds_so_many_connections_at_once_and_no_more() {
+    /// More programs than there are places for connect to a gate, and every one
+    /// says half of a greeting. Then each place runs out of time in its turn.
+    /// The most that were held at once, and what the gate told at the end.
+    ///
+    /// `None` where the machine stood still for as long as a connection has: one
+    /// that was only just taken runs out of time then before it is read. It said
+    /// nothing, so it has no line, and the lines do not count the programs.
+    fn all_places_taken(asked: usize) -> Option<(usize, Told)> {
         let mut opened = opened(&["127.0.0.1:9"], false);
-        // More programs than there are places for, and every one says half
-        // of a greeting: each is refused in its turn, and has a line.
-        let asked = AT_ONCE + 40;
         let port = opened.port;
         let connected = Arc::new(AtomicBool::new(false));
         let said = Arc::clone(&connected);
@@ -5458,26 +5461,35 @@ mod scenes {
                 assert!(all(side).is_empty());
             }
         });
-        // While the programs connect, no place runs out of time: how fast
+        let mut most = 0;
+        let mut stood_still = false;
+        // One turn of the gate. No place runs out of time by itself: how fast
         // the machine is does not say how many places there are.
-        fn hold(gate: &mut Gate) {
+        let mut turn = |gate: &mut Gate| {
+            let began = Instant::now();
+            gate.wait().unwrap();
             for connection in &mut gate.open {
                 connection.deadline = u64::MAX;
             }
-        }
+            most = most.max(gate.open.len());
+            stood_still |= began.elapsed() >= Duration::from_nanos(LIMIT);
+            stood_still
+        };
         let began = Instant::now();
-        let mut most = 0;
-        while !(connected.load(Ordering::SeqCst) && opened.gate.open.len() == AT_ONCE) {
+        let full = |gate: &Gate| connected.load(Ordering::SeqCst) && gate.open.len() >= AT_ONCE;
+        while !full(&opened.gate) {
             assert!(
                 began.elapsed() < Duration::from_secs(60),
                 "{} of {asked} taken",
                 opened.gate.open.len()
             );
-            opened.gate.wait().unwrap();
-            hold(&mut opened.gate);
-            most = most.max(opened.gate.open.len());
+            if turn(&mut opened.gate) {
+                // Its programs see their other side go, each in its own way.
+                drop(opened);
+                let _ = programs.join();
+                return None;
+            }
         }
-        assert!(most <= AT_ONCE, "{most}");
         // Nothing ended while the places were taken, and nothing is taken
         // from the listener until one is free.
         assert_eq!(opened.gate.told().connections, 0);
@@ -5485,8 +5497,12 @@ mod scenes {
         // is up: the program next in line on the listener is taken to it.
         // Only one whose greeting was read is made to: one that said nothing
         // has no line, and is not what is counted here.
-        while !opened.gate.open.is_empty() {
-            assert!(began.elapsed() < Duration::from_secs(60));
+        while opened.gate.told().connections < asked as u64 {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{:?}",
+                opened.gate.told()
+            );
             if let Some(at) = opened
                 .gate
                 .open
@@ -5495,14 +5511,31 @@ mod scenes {
             {
                 opened.gate.open[at].deadline = 0;
             }
-            opened.gate.wait().unwrap();
-            hold(&mut opened.gate);
-            most = most.max(opened.gate.open.len());
+            if opened.gate.open.is_empty() {
+                // One that found the listener full is a second or more in
+                // coming. The gate waits for it; this one only wakes the gate.
+                thread::sleep(Duration::from_millis(20));
+                drop(TcpStream::connect(("127.0.0.1", port)));
+            }
+            if turn(&mut opened.gate) {
+                drop(opened);
+                let _ = programs.join();
+                return None;
+            }
         }
         programs.join().unwrap();
+        Some((most, opened.gate.told()))
+    }
+
+    #[test]
+    fn the_gate_holds_so_many_connections_at_once_and_no_more() {
+        let asked = AT_ONCE + 40;
+        let (most, told) = (0..20)
+            .find_map(|_| all_places_taken(asked))
+            .expect("the machine stood still for a second in each of twenty tries");
         assert_eq!(most, AT_ONCE);
-        assert_eq!(opened.gate.told().connections, asked as u64);
-        assert_eq!(opened.gate.told().refused, asked as u64);
+        assert_eq!(told.connections, asked as u64);
+        assert_eq!(told.refused, asked as u64);
     }
 
     #[test]
