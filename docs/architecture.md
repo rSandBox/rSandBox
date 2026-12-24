@@ -730,7 +730,10 @@ What a gate costs is in section 9.
   does, and that is the only way the gate can tell the two apart: from then
   on what the program's side lets go of is `cut` in the record, and not
   `closed`, unless the other side had ended and the program had all of it:
-  nothing was left to cut. A gate that cannot keep a line closes itself, and that ends the
+  nothing was left to cut. Where a cell ends by itself its programs have left
+  their connections, and one is `closed` too, though the other side may be far
+  away and has not ended its own yet; it is `cut` only where something the
+  program said was still on its way. A gate that cannot keep a line closes itself, and that ends the
   cell the same way: the exit is `125`.
 
 Exit codes: the command's own; `125` when the cell could not be built; `127`
@@ -1185,7 +1188,7 @@ source.
 
 ## 13. How it is tested
 
-340 tests, run in debug and in release builds and one at a time, on
+342 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1482,9 +1485,9 @@ cell's id, the digest of the line before it, and:
 * `asked`, what it asked for, as it asked: `HOST:PORT`, whatever came of it;
   and `name` and `port` by themselves, the name only where it asked by one;
 * `address`, the address that was reached, where one was;
-* `ended`: `closed`, `refused`, `failed`; `cut`, which is the cell ending
-  with the connection open, or the program letting go of it as the cell was
-  being ended, before the other side had (section 7); or `moved`, which is the program asking for
+* `ended`: `closed`, `refused`, `failed`; `cut`, which is the cell being
+  ended with the connection open, or ending by itself with something of it
+  still on its way (section 7); or `moved`, which is the program asking for
   another place on the same connection, where the gate let go of this one
   for that request, to make a connection to that place or to refuse it
   (section 6);

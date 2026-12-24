@@ -2531,24 +2531,35 @@ fn the_time_limit_gives_the_grace_period_to_a_command_that_ignores_the_request()
     }
     let dir = scratch("limit-grace");
     let log = dir.join("log");
-    let started = Instant::now();
-    let child = run(&chain(&[
-        system(),
-        list(&["--time", "1", "--rw", &at(&dir)]),
-        list(&["--", BIN, "__check", "stubborn", &at(&log)]),
-    ]))
-    .piped();
-    let status = finish(child);
-    let waited = started.elapsed();
-    assert_eq!(
-        status.code(),
-        Some(124),
-        "not the limit's exit code: {status:?}"
-    );
-    assert!(
-        waited >= Duration::from_secs(10) && waited < Duration::from_secs(25),
-        "the grace period was not given: {waited:?}"
-    );
+    // A command that the limit finds before it has come to ignore a request
+    // ends by it, and shows nothing: a machine may be that busy. It is given
+    // longer then.
+    for limit in [1, 4, 12] {
+        let started = Instant::now();
+        let child = run(&chain(&[
+            system(),
+            list(&["--time", &limit.to_string(), "--rw", &at(&dir)]),
+            list(&["--", BIN, "__check", "stubborn", &at(&log)]),
+        ]))
+        .piped();
+        let status = finish(child);
+        let waited = started.elapsed();
+        assert_eq!(
+            status.code(),
+            Some(124),
+            "not the limit's exit code: {status:?}"
+        );
+        if text(&log) != "ready\n" {
+            eprintln!("the command was not ready within {limit} s: ended after {waited:?}");
+            continue;
+        }
+        assert!(
+            waited >= Duration::from_secs(limit + 9) && waited < Duration::from_secs(limit + 24),
+            "the grace period was not given: {waited:?}"
+        );
+        return;
+    }
+    panic!("the command never came to ignore the request");
 }
 
 #[test]

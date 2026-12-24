@@ -375,6 +375,13 @@ impl Host {
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
                                 let _ = stream.read_to_end(&mut Vec::new());
                             }
+                            // One for /far is of a server far away: its end
+                            // comes long after the other side's.
+                            if came.windows(4).any(|part| part == b"/far") {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                                let _ = stream.read_to_end(&mut Vec::new());
+                                std::thread::sleep(Duration::from_secs(1));
+                            }
                             saw_end.fetch_add(1, Ordering::SeqCst);
                         });
                     }
@@ -1494,6 +1501,20 @@ fn a_program_that_takes_the_gate_from_its_environment_reaches_through_it() {
     assert_eq!(lines[0]["ended"], "closed", "{}", lines[0]);
     assert_eq!(lines[0]["via"], "http", "{}", lines[0]);
     assert_eq!(lines[0]["port"], host.port, "{}", lines[0]);
+
+    // The client has its answer, closes the connection and is gone, and the
+    // cell with it, before the server has closed its side. Nothing was cut.
+    let ran = fetch(
+        &[&format!("127.0.0.1:{port}")],
+        &format!("http://127.0.0.1:{port}/far"),
+        "far",
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.describe());
+    assert_eq!(ran.out, "from the host\n200", "{}", ran.describe());
+    let lines = kept("far");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["ended"], "closed", "{}", lines[0]);
+    let had = had + 1;
 
     // A port no rule names: refused, and the client sees what any proxy says.
     let ran = fetch(

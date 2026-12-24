@@ -77,10 +77,13 @@ limits processes). The entries below say why.
   kernel may end the process the launcher waits for before the others, and
   they can take longer to go than the 0.2 seconds the launcher gave them. It
   now waits up to three.
-* **A connection that was over could be recorded as `cut`.** Where a cell ended
-  before the launcher had seen the program close a connection that the other
-  side had already ended, the line about it said `cut`, as if the cell had cut
-  it. It says `closed` now. The bytes counted were right.
+* **A connection that was over was often recorded as `cut`.** A program that
+  has its answer, closes the connection and ends, as `curl` does, is gone
+  before a server that is far away has closed its own side. The line about the
+  connection then said `cut`, as if the cell had been ended in the middle of
+  it. It says `closed` now, and `cut` only where a cell was stopped or ran out
+  of its time with the connection open, or where something the program said was
+  still on its way. The bytes counted were right.
 * **A cell that could not be built was recorded as a command that exited.**
   When the building failed after the launcher had forked (a grant that is to
   be where a file is in the way, say), the line of `--result` and the entry in

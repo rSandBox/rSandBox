@@ -1357,8 +1357,8 @@ pub enum End {
     /// It was allowed, and did not come to anything.
     Failed(String),
     /// The cell was being ended, and the program's side let go of it: a
-    /// stop was asked for, or the time ran out. Or the cell had ended, and
-    /// the other side had not.
+    /// stop was asked for, or the time ran out. Or the cell ended by itself
+    /// with something of it still on its way.
     Cut,
     /// The program asked for another place on the connection, and the gate
     /// let go of this one for that request: to make a connection to that
@@ -1515,6 +1515,23 @@ impl Connection {
     /// the gate refused what it said.
     fn is_told(&self) -> bool {
         self.asked.is_some() || matches!(self.end, Some(End::Refused(_)))
+    }
+
+    /// Whether the program has left it, with all it said given to the other
+    /// side: nothing is lost where the gate lets go of it too. The gate may
+    /// not have come to read that the program's side ended, and looks here.
+    fn is_left(&self) -> bool {
+        let ended = self.cell_done
+            || match self.cell.peek(&mut [0]) {
+                Ok(waiting) => waiting == 0,
+                Err(error) => !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ),
+            };
+        // What a tunnel holds until its hello is whole waits here as well.
+        let all_given = self.to_remote.is_empty() && self.after.is_empty() && self.moving.is_none();
+        ended && all_given && self.remote.is_some()
     }
 
     /// Whether it is over and nothing waits to be said.
@@ -1806,7 +1823,19 @@ impl Gate {
 
     /// The cell ended. What is still open ends with it: their lines are told
     /// first, and every socket is closed.
+    ///
+    /// Where the cell ended by itself, its programs had left their connections
+    /// by then, as `curl` does that has its answer and is done. The other side
+    /// may be far away and take a while to end its own: such a connection is
+    /// closed, and not cut, whichever the gate comes to see first.
     pub fn the_cell_ended(&mut self) {
+        if !self.ending {
+            for connection in &mut self.open {
+                if connection.is_left() {
+                    connection.end.get_or_insert(End::Done);
+                }
+            }
+        }
         self.ending = true;
         for at in 0..self.open.len() {
             let _ = self.cut(at);
@@ -5244,6 +5273,98 @@ mod scenes {
         assert_eq!(line.received, 9);
     }
 
+    /// A connection whose program was answered, said `last` and closed its
+    /// side, and that the gate has not come to look at since: what its line
+    /// says when the cell ends then, by itself. The other side stays.
+    fn left_by_the_program(last: &'static [u8]) -> &'static str {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (port, server) = served(move |stream| {
+            let _request = head(stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            wait.recv().unwrap();
+        });
+        let mut opened = opened(&[&format!("127.0.0.1:{port}")], false);
+        let ask =
+            format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let (answered, leave) = std::sync::mpsc::channel::<()>();
+        let program = program(opened.port, move |stream| {
+            stream.write_all(ask.as_bytes()).unwrap();
+            assert!(head(stream).starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(take(stream, 2), b"ok");
+            leave.recv().unwrap();
+            stream.write_all(last).unwrap();
+        });
+        drive(
+            &mut opened.gate,
+            |gate| {
+                gate.open
+                    .iter()
+                    .any(|connection| connection.received == 40 && connection.to_cell.is_empty())
+            },
+            "the program answered",
+        );
+        answered.send(()).unwrap();
+        program.join().unwrap();
+        opened.gate.the_cell_ended();
+        done.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(opened.gate.told().connections, 1);
+        line(&opened, 0).ended
+    }
+
+    #[test]
+    fn a_connection_the_program_had_closed_is_closed_when_the_cell_ends() {
+        // As `curl` does: it has its answer, closes, and is gone before the
+        // server, which is far away, has closed its own side.
+        assert_eq!(left_by_the_program(b""), "closed");
+        // What it said last never went on: that is cut.
+        assert_eq!(
+            left_by_the_program(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            "cut"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_the_program_left_without_a_word_is_closed_when_the_cell_ends() {
+        let (done, wait) = mpsc::channel::<()>();
+        let (port, server) = served(move |_| wait.recv().unwrap());
+        let mut opened = opened(
+            &[&format!("tls.test:{port}"), &format!("127.0.0.0/8:{port}")],
+            false,
+        );
+        remembered(
+            &mut opened,
+            "tls.test",
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
+        let (told, leave) = mpsc::channel::<()>();
+        let asking = program(opened.port, move |stream| {
+            stream.write_all(&by_name(b"tls.test", port)).unwrap();
+            assert_eq!(take(stream, 2), [5, 0]);
+            assert_eq!(take(stream, 10), made([127, 0, 0, 1], port));
+            leave.recv().unwrap();
+        });
+        drive(
+            &mut opened.gate,
+            |gate| {
+                gate.open.iter().any(|connection| {
+                    connection.step == Step::Relaying && connection.to_cell.is_empty()
+                })
+            },
+            "the tunnel made",
+        );
+        // Its hello is still waited for, and none will come.
+        assert!(opened.gate.open[0].hello.is_some());
+        told.send(()).unwrap();
+        asking.join().unwrap();
+        opened.gate.the_cell_ended();
+        done.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(line(&opened, 0).ended, "closed");
+    }
+
     #[test]
     fn a_stop_cuts_what_the_program_lets_go_of_as_the_cell_is_ended() {
         // The other side goes as soon as the gate lets go of its side, as a
@@ -5500,7 +5621,11 @@ mod scenes {
         let mut stood_still = false;
         // One turn of the gate. No place runs out of time by itself: how fast
         // the machine is does not say how many places there are.
+        // Waiting for the programs to come is no standing still, and is done
+        // before the turn is timed: what is there then is there in the turn.
         let mut turn = |gate: &mut Gate| {
+            let until = gate.until();
+            sys::signal::wait_with(&mut gate.wanted().0, until).unwrap();
             let began = Instant::now();
             gate.wait().unwrap();
             for connection in &mut gate.open {

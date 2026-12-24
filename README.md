@@ -101,7 +101,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 340 tests; every input reader fuzzed (nine targets) on every pull
+- 342 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
 Upgrade from any earlier version with `cargo install --locked rsandbox`.
