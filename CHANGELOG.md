@@ -8,7 +8,7 @@ for macOS.
 
 ## 0.2.1
 
-24 December 2026. A patch release with five bugs of 0.2.0 fixed. Three of them
+24 December 2026. A patch release with six bugs of 0.2.0 fixed. Three of them
 let a cell reach or do more than the documents say: a rule for an IPv6 range
 reached the host's own IPv4 services, a command started by root kept its
 capabilities, and a limit of processes did nothing for root. They were found
@@ -54,6 +54,13 @@ limits processes). The entries below say why.
   are the host's. A cell with a limit of processes, `--pids` or a profile's, is
   now refused there, with a sentence, as it was already on a kernel too old for
   the limit. Before, it ran with no limit and its line said it had one.
+* **A request to stop could be forgotten while a cell was built.** One that
+  came before the command had started (`SIGTERM`, `Ctrl-C`, a call that an MCP
+  client cancelled) could reach the command's process while it was still a copy
+  of the cell's `init`, and its `exec` forgot it. The command started all the
+  same, was never asked to stop, and was killed ten seconds later. In a test
+  that asks 161 cells to stop at moments of their first 16 milliseconds, 36
+  requests were lost. None is now: the command ends at once, or never starts.
 * **The cgroup of a cell that ran out of memory could be left behind.** The
   kernel may end the process the launcher waits for before the others, and
   they can take longer to go than the 0.2 seconds the launcher gave them. It

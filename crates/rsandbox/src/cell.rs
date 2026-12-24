@@ -284,14 +284,13 @@ pub enum Point {
     Capabilities,
     ProcessLimit,
     CloseInherited,
-    Dumpable,
     Signals,
     Find,
 }
 
 impl Point {
     /// Every step, in the order a cell is built in.
-    pub const ALL: [Point; 27] = [
+    pub const ALL: [Point; 26] = [
         Point::Namespaces,
         Point::MapIds,
         Point::Hostname,
@@ -316,7 +315,6 @@ impl Point {
         Point::Capabilities,
         Point::ProcessLimit,
         Point::CloseInherited,
-        Point::Dumpable,
         Point::Signals,
         Point::Find,
     ];
@@ -348,7 +346,6 @@ impl Point {
             Point::Capabilities => "capabilities",
             Point::ProcessLimit => "process-limit",
             Point::CloseInherited => "close-inherited",
-            Point::Dumpable => "dumpable",
             Point::Signals => "signals",
             Point::Find => "find",
         }
@@ -1559,6 +1556,19 @@ fn init(
     let mut started = [STARTED; 9];
     started[1..].copy_from_slice(&now().to_le_bytes());
     let _ = news.write_all(&started);
+    // A request to stop may come at any moment, and one that came while the
+    // cell was built is passed on right after the fork. Until its `exec` the
+    // command is a copy of this process, with this process's handlers: a
+    // request would end in one of them, and the `exec` would forget it. So
+    // requests are held back over the fork, and the copy lets them through
+    // once it has let go of the handlers.
+    if let Err(error) = sys::signal::block(&sys::STOP_SIGNALS) {
+        fail(
+            news,
+            BUILD_FAILED,
+            &format!("cannot start the command: {error}"),
+        );
+    }
     let payload = match sys::fork() {
         Ok(sys::Fork::Child) => payload(plan, command, news),
         Ok(sys::Fork::Parent(payload)) => payload,
@@ -1568,6 +1578,13 @@ fn init(
             &format!("cannot start the command: {}", said_fork(error)),
         ),
     };
+    if let Err(error) = sys::signal::unblock(&sys::STOP_SIGNALS) {
+        fail(
+            news,
+            BUILD_FAILED,
+            &format!("cannot wait for the command: {error}"),
+        );
+    }
     let mut report = std::fs::File::from(report);
     let stop = Cell::new(None::<i32>);
     let end = match supervise(
@@ -1910,15 +1927,20 @@ fn payload(plan: &Plan, command: &[OsString], news: &mut std::fs::File) -> ! {
         // Close everything but the standard streams: nothing of the launcher's
         // crosses into the cell.
         .and_then(|()| close_inherited(news))
-        // What a shell hands a program: every signal let through, and a pipe
-        // that is broken ending the write instead of the program.
-        // An ordinary program again, not one hidden from its own kind: a crash
-        // dumps core, and what it starts may look at it.
-        .and_then(|()| test_point(Point::Dumpable))
-        .and_then(|()| sys::set_dumpable())
+        // What a shell hands a program: no signal handled or held back, and a
+        // pipe that is broken ending the write instead of the program. A
+        // request to stop that waited since the fork ends this process here,
+        // and the command never starts. This process stays hidden, as `init`
+        // is: such an end dumps no core, which would hold what the launcher
+        // held. The `exec` makes an ordinary process of it.
         .and_then(|()| test_point(Point::Signals))
-        .and_then(|()| sys::signal::unblock_all())
-        .and_then(|()| sys::signal::set_default(sys::SIGPIPE));
+        .and_then(|()| {
+            sys::SUPERVISOR_SIGNALS
+                .iter()
+                .chain(&[sys::SIGPIPE])
+                .try_for_each(|signal| sys::signal::set_default(*signal))
+        })
+        .and_then(|()| sys::signal::unblock_all());
     if let Err(error) = ready {
         fail(
             news,

@@ -788,9 +788,8 @@ pub fn exit_now(code: i32) -> ! {
 /// look into. Nothing of it under `/proc` is opened by another process of the
 /// same user then: neither its descriptors, nor its program, nor its memory.
 ///
-/// The mark is carried over `fork` and `exec`: a program started by such a
-/// process has to be given back its own with [`set_dumpable`], or it could
-/// not dump core.
+/// The mark is carried over a `fork`. An `exec` takes it off: the program is
+/// an ordinary one again, as [`set_dumpable`] makes a process that runs on.
 pub fn set_undumpable() -> io::Result<()> {
     // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } < 0 {

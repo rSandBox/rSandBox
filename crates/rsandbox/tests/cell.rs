@@ -31,6 +31,7 @@ const EXE: &str = env!("CARGO_BIN_EXE_rsandbox");
 const BIN: &str = "/rsandbox/rsandbox";
 const UNLOCK: &str = "RSANDBOX_TEST_UNLOCK";
 const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
 const SIGSEGV: i32 = 11;
 const SIGSYS: i32 = 31;
 
@@ -2141,6 +2142,43 @@ fn every_way_of_asking_to_stop_reaches_the_command() {
             "{name}: the launcher must end the way the command did"
         );
     }
+}
+
+#[test]
+fn a_request_to_stop_is_kept_whenever_it_comes() {
+    if unavailable().is_some() {
+        return;
+    }
+    // From before the launcher listens until the command has run a while: a
+    // cell takes milliseconds to build, and more on a busy machine. One that
+    // was forgotten would show as a command killed at the end of the grace.
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let ended = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                loop {
+                    let after = 100 * next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if after > 16_000 {
+                        return;
+                    }
+                    let child = checking(&[], "sleep", &["74"]).piped();
+                    std::thread::sleep(Duration::from_micros(after));
+                    stop(child.id(), "TERM");
+                    let status = finish(child);
+                    ended.lock().unwrap().push((after, status.signal()));
+                }
+            });
+        }
+    });
+    let mut others = ended.into_inner().unwrap();
+    assert_eq!(others.len(), 161);
+    others.retain(|(_, signal)| *signal != Some(SIGTERM));
+    others.sort_unstable();
+    assert!(
+        others.is_empty(),
+        "asked to stop so many microseconds after the start, and ended by: {others:?}"
+    );
 }
 
 #[test]

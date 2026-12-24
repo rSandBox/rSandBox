@@ -183,12 +183,15 @@ connects for it and carries the bytes (section 6).
 
 25. **Change to the directory given**, empty the set of capabilities that an
     `exec` may take from, close everything but the standard streams, set the
-    process limit, and be an ordinary process again: dumpable,
-    so that a crash dumps core and what it starts may look at it; every signal
+    process limit, and let go of the handlers it has from `init`: every signal
     let through, as a shell hands a program; a broken pipe ends the write, not
-    the program.
+    the program. `init` holds requests to stop back over the fork, so one that
+    came by now, or while the cell was built, ends the process here, and the
+    command never starts. An `exec` would have forgotten it.
 26. **Look the program up in the cell's PATH**, and exec it with the environment
-    given and nothing more. The exec takes the capabilities a process has in
+    given and nothing more. The exec makes it an ordinary process again, so
+    that a crash dumps core and what it starts may look at it. It takes the
+    capabilities a process has in
     the cell's user namespace from any user but root. To root the kernel gives
     them anew, from the set that step 25 has emptied: so the command has none,
     in a container where everything is root's too.
@@ -1173,7 +1176,7 @@ source.
 
 ## 13. How it is tested
 
-335 tests, run in debug and in release builds and one at a time, on
+336 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1189,7 +1192,7 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   the exception that proves the rule: with either Landlock or the filter off,
   the network is not shared at all, and a test shows it.
 * **Every step of a cell is broken in turn**, and **the launcher is killed at
-  every step in turn** (section 4, "What a test can do to any step"): 26
+  every step in turn** (section 4, "What a test can do to any step"): 25
   steps to stop at, 18 to hold at and then kill the launcher during. In each
   the command never runs, nothing stays on the host, and no directory is
   left behind.
