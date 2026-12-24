@@ -1109,8 +1109,12 @@ pub fn other_end_gone(reader: &impl AsFd) -> io::Result<bool> {
     };
     // SAFETY: `poller` is one valid pollfd, as the count says, and the
     // timeout is zero, so nothing waits.
-    if unsafe { libc::poll(&mut poller, 1, 0) } < 0 {
-        return Err(last_error());
+    while unsafe { libc::poll(&mut poller, 1, 0) } < 0 {
+        let error = last_error();
+        // Even a poll that does not wait is given up for a signal.
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     Ok(poller.revents & libc::POLLHUP != 0)
 }

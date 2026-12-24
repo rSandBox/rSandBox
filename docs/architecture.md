@@ -185,9 +185,10 @@ connects for it and carries the bytes (section 6).
     `exec` may take from, close everything but the standard streams, set the
     process limit, and let go of the handlers it has from `init`: every signal
     let through, as a shell hands a program; a broken pipe ends the write, not
-    the program. `init` holds requests to stop back over the fork, so one that
-    came by now, or while the cell was built, ends the process here, and the
-    command never starts. An `exec` would have forgotten it.
+    the program. Requests to stop are held back from the stage's first step
+    on, so that none cuts short a call of the building, which would then have
+    failed. One that came by now ends the process here, and the command never
+    starts. An `exec` would have forgotten it.
 26. **Look the program up in the cell's PATH**, and exec it with the environment
     given and nothing more. The exec makes it an ordinary process again, so
     that a crash dumps core and what it starts may look at it. It takes the
@@ -704,6 +705,13 @@ What a gate costs is in section 9.
   is sent `SIGKILL`. The launcher then dies by the signal the command died of,
   so that whatever started the cell sees what it would have seen had it started
   the command itself.
+* **One request may come more than once, and is one.** A terminal sends its
+  `Ctrl-C` to every process of the group in front, the launcher and the stage
+  alike; `timeout` signals the program it started and then that program's
+  group; a script may pass on what its child was sent too. So the launcher
+  alone counts requests, and what comes within a quarter of a second of the
+  first is the first again. The stage and `init` pass on one request, and
+  whatever the launcher makes final reaches them as `SIGKILL`.
 * **The launcher is killed.** The stage dies with it, `init` dies with the
   stage, and the kernel ends the cell. Nothing is written: neither the line
   of `--result` nor the record (section 15).
@@ -721,7 +729,8 @@ What a gate costs is in section 9.
   program that is killed lets go of its sockets as one that closes them
   does, and that is the only way the gate can tell the two apart: from then
   on what the program's side lets go of is `cut` in the record, and not
-  `closed`. A gate that cannot keep a line closes itself, and that ends the
+  `closed`, unless the other side had ended and the program had all of it:
+  nothing was left to cut. A gate that cannot keep a line closes itself, and that ends the
   cell the same way: the exit is `125`.
 
 Exit codes: the command's own; `125` when the cell could not be built; `127`
@@ -1176,7 +1185,7 @@ source.
 
 ## 13. How it is tested
 
-336 tests, run in debug and in release builds and one at a time, on
+340 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1195,7 +1204,8 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   every step in turn** (section 4, "What a test can do to any step"): 25
   steps to stop at, 18 to hold at and then kill the launcher during. In each
   the command never runs, nothing stays on the host, and no directory is
-  left behind.
+  left behind. A cell held at each of the 18 is also asked to stop, and ends
+  as a command does that was asked, and never as a cell that failed.
 * **A time limit ends a cell** with `124`, after the grace period where the
   command ignores the request; **a line about the cell** is checked field by
   field, for a cell that ran, one that could not be built, and one whose line
@@ -1474,7 +1484,7 @@ cell's id, the digest of the line before it, and:
 * `address`, the address that was reached, where one was;
 * `ended`: `closed`, `refused`, `failed`; `cut`, which is the cell ending
   with the connection open, or the program letting go of it as the cell was
-  being ended (section 7); or `moved`, which is the program asking for
+  being ended, before the other side had (section 7); or `moved`, which is the program asking for
   another place on the same connection, where the gate let go of this one
   for that request, to make a connection to that place or to refuse it
   (section 6);

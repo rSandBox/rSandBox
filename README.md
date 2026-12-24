@@ -101,7 +101,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 336 tests; every input reader fuzzed (nine targets) on every pull
+- 340 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
 Upgrade from any earlier version with `cargo install --locked rsandbox`.
@@ -529,8 +529,9 @@ checked, is in [docs/integrations.md](docs/integrations.md).
   neither can be had, a cell that asks for a limit is refused, and `rsandbox
   doctor` says why.
 - **Stopping:** `TERM`, `INT`, `HUP` or `QUIT` to the launcher reaches the
-  command first. A second request, or ten seconds, ends it for good. Killing the
-  launcher ends the cell at once.
+  command first. A second request, a quarter of a second or more after the
+  first, or ten seconds, ends it for good. Killing the launcher ends the cell at
+  once.
 
 **`rsandbox doctor`** reports what the kernel allows and how many cells fit.
 Each cell costs four tasks and one namespace of each kind:

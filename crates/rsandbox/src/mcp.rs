@@ -507,7 +507,7 @@ fn serve(server: &Arc<Server>) -> ExitCode {
     // The client closed its end, or can no longer be read. Every cell is
     // ended, as two requests to stop a launcher end one, and nothing more is
     // said; the server ends once no job is left.
-    let running: Vec<i32> = {
+    let running: Vec<(String, i32)> = {
         let mut state = held(&shared.state);
         state.stopping = true;
         state.pending.clear();
@@ -517,12 +517,12 @@ fn serve(server: &Arc<Server>) -> ExitCode {
             .active
             .iter()
             .filter(|(_, process)| *process != 0)
-            .map(|(_, process)| *process)
+            .cloned()
             .collect()
     };
     shared.woke.notify_all();
-    for process in &running {
-        end(*process);
+    for (key, process) in running {
+        end(&shared, key, process);
     }
     let deadline = Instant::now() + GIVEN_TO_END;
     loop {
@@ -890,7 +890,7 @@ fn quiet(shared: &Shared, id: &Value) -> bool {
 
 /// A request asked to stop: its cell is asked to stop, if it has one, and
 /// nothing more is said of it.
-fn cancel(shared: &Shared, request: Option<&Value>) {
+fn cancel(shared: &Arc<Shared>, request: Option<&Value>) {
     let Some(request) = request else {
         return;
     };
@@ -909,25 +909,37 @@ fn cancel(shared: &Shared, request: Option<&Value>) {
             .map(|(_, process)| *process)
             .filter(|process| *process != 0)
             .collect();
-        state.cancelled.insert(key);
+        state.cancelled.insert(key.clone());
         state.pending.retain(|job| job.id() != request);
         running
     };
     for process in running {
-        end(process);
+        end(shared, key.clone(), process);
     }
 }
 
-/// Ask a launcher to end its cell, and to end it now: two requests to stop,
-/// as the second of them makes the first final.
-fn end(process: i32) {
-    for _ in 0..2 {
-        let _ = sys::signal::send_to(process, sys::SIGTERM);
-    }
+/// How long a command has to end by itself once its call is asked to stop:
+/// long enough for the launcher to tell the second request from the first.
+const TO_END_BY_ITSELF: Duration = crate::cell::SAME_REQUEST.saturating_mul(2);
+
+/// Ask a launcher to end its cell, and to end it now where the command has
+/// not ended a moment later: a second request makes the first final. The
+/// server does not wait for that moment, and nothing is asked of a launcher
+/// that is no longer there, whose number another process may have. Where no
+/// thread can be had for it, the command has the launcher's own grace.
+fn end(shared: &Arc<Shared>, key: String, process: i32) {
+    let _ = sys::signal::send_to(process, sys::SIGTERM);
+    let shared = Arc::clone(shared);
+    let _ = thread::Builder::new().spawn(move || {
+        thread::sleep(TO_END_BY_ITSELF);
+        if held(&shared.state).active.contains(&(key, process)) {
+            let _ = sys::signal::send_to(process, sys::SIGTERM);
+        }
+    });
 }
 
 /// One thread's work: cells and reports, until the client is gone.
-fn work(server: &Server, shared: &Shared) {
+fn work(server: &Server, shared: &Arc<Shared>) {
     while let Some(job) = take_job(shared) {
         match &job {
             Job::Cell(run) => {
@@ -976,7 +988,7 @@ fn doctor(server: &Server) -> (String, bool) {
 
 /// Run the cell of one `run` call, and answer it: nothing, where its request
 /// was asked to stop meanwhile, or the client is gone.
-fn one_cell(server: &Server, shared: &Shared, run: &Run) -> Option<Value> {
+fn one_cell(server: &Server, shared: &Arc<Shared>, run: &Run) -> Option<Value> {
     let key = run.id.to_string();
     if quiet(shared, &run.id) {
         return None;
@@ -1028,7 +1040,7 @@ fn one_cell(server: &Server, shared: &Shared, run: &Run) -> Option<Value> {
         }
     }
     if quiet(shared, &run.id) {
-        end(process);
+        end(shared, key.clone(), process);
     }
     let out = child
         .stdout
@@ -1039,6 +1051,15 @@ fn one_cell(server: &Server, shared: &Shared, run: &Run) -> Option<Value> {
         .take()
         .map(|mut stream| thread::spawn(move || tail_of(&mut stream)));
     let ended = child.wait();
+    // Its number may be another process's from here on: nothing more is sent
+    // to it.
+    if let Some((_, there)) = held(&shared.state)
+        .active
+        .iter_mut()
+        .find(|(id, _)| id == &key)
+    {
+        *there = 0;
+    }
     let stdout = joined(out);
     let stderr = joined(err);
     let mut line = String::new();

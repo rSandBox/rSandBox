@@ -18,7 +18,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -238,6 +238,28 @@ fn stop(process: u32, name: &str) {
         "could not signal {process}: {}",
         ran.describe()
     );
+}
+
+/// Whether `process` holds back every signal that asks it to stop: `HUP`,
+/// `INT`, `QUIT` and `TERM`, as the kernel shows its mask.
+fn holds_back(process: u32) -> bool {
+    text(Path::new(&format!("/proc/{process}/status")))
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & 0x4007 == 0x4007)
+}
+
+/// Ask a launcher that leads a process group to stop as `timeout` does: the
+/// launcher, and at once its group, where the stage is too. A terminal's
+/// `Ctrl-C` is the second of the two.
+fn stop_with_its_group(process: u32, name: &str) {
+    let asked = Command::new("/bin/sh")
+        .args(["-c", "kill -s $0 $1; kill -s $0 -- -$1"])
+        .args([name, &process.to_string()])
+        .status()
+        .expect("a shell on the host");
+    assert!(asked.success(), "could not signal the group of {process}");
 }
 
 /// A fresh directory of this user on the host, for grants that are written to.
@@ -2092,14 +2114,61 @@ fn a_second_request_ends_the_command_at_once() {
     let dir = scratch("second");
     let log = dir.join("log");
     let child = waiting("stubborn", &log);
+    let asked = Instant::now();
     stop(child.id(), "TERM");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_secs(1));
     stop(child.id(), "TERM");
     let status = finish(child);
     assert_eq!(
         status.signal(),
         Some(SIGKILL),
         "the command ignored two requests"
+    );
+    // Not by the end of the grace, which ends it in the same way.
+    assert!(asked.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn one_request_that_comes_by_two_ways_is_one() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/bin/sh", "/usr/bin/sleep"]).is_some() {
+        return;
+    }
+    // A command that cleans up when it is asked to stop, and needs a while
+    // for it. Taken for two, the request would kill it before it is done.
+    let cleans_up = "trap '/usr/bin/sleep 0.3; echo cleaned; exit 5' INT TERM
+        echo up; while :; do /usr/bin/sleep 0.05; done";
+    let one = |name: &str| {
+        let mut launch = run(&list(&["--ro", "/usr", "--", "/bin/sh", "-c", cleans_up]));
+        launch.0.process_group(0);
+        let mut child = launch.piped();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut said = String::new();
+        out.read_line(&mut said).unwrap();
+        assert_eq!(said, "up\n", "the command never started");
+        stop_with_its_group(child.id(), name);
+        let status = finish(child);
+        out.read_to_string(&mut said).unwrap();
+        (said, status.code(), status.signal())
+    };
+    let ended: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| ["INT", "TERM"].repeat(3).into_iter().map(one).collect()))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| -> Vec<_> { thread.join().unwrap() })
+            .collect()
+    });
+    let well = ("up\ncleaned\n".to_string(), Some(5), None);
+    let others: Vec<_> = ended.iter().filter(|end| **end != well).collect();
+    assert!(
+        others.is_empty(),
+        "{} of {} were not let to clean up: {others:?}",
+        others.len(),
+        ended.len()
     );
 }
 
@@ -2162,18 +2231,29 @@ fn a_request_to_stop_is_kept_whenever_it_comes() {
                     if after > 16_000 {
                         return;
                     }
-                    let child = checking(&[], "sleep", &["74"]).piped();
+                    let mut launch = checking(&[], "sleep", &["74"]);
+                    launch.0.process_group(0);
+                    let mut child = launch.piped();
+                    let mut err = child.stderr.take().unwrap();
                     std::thread::sleep(Duration::from_micros(after.into()));
-                    stop(child.id(), "TERM");
+                    // Every other one is asked with the processes that build
+                    // the cell, as a terminal asks them all.
+                    if after % 200 == 0 {
+                        stop(child.id(), "TERM");
+                    } else {
+                        stop_with_its_group(child.id(), "TERM");
+                    }
                     let status = finish(child);
-                    ended.lock().unwrap().push((after, status.signal()));
+                    let mut said = String::new();
+                    err.read_to_string(&mut said).unwrap();
+                    ended.lock().unwrap().push((after, status.signal(), said));
                 }
             });
         }
     });
     let mut others = ended.into_inner().unwrap();
     assert_eq!(others.len(), 161);
-    others.retain(|(_, signal)| *signal != Some(SIGTERM));
+    others.retain(|(_, signal, _)| *signal != Some(SIGTERM));
     others.sort_unstable();
     assert!(
         others.is_empty(),
@@ -2809,6 +2889,55 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
         left_behind(),
         "a broken cell left a directory behind"
     );
+}
+
+#[test]
+fn a_request_to_stop_waits_at_every_step_and_is_never_a_failure() {
+    if unavailable().is_some() {
+        return;
+    }
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: only a build with debug assertions can hold a cell at a step");
+        return;
+    }
+    let dir = scratch("waits");
+    let points = points();
+    let held: Vec<&String> = points
+        .iter()
+        .filter_map(|(point, hold)| hold.then_some(point))
+        .collect();
+    assert!(held.len() >= 18, "{points:?}");
+    let one = |point: &String| {
+        let hold = dir.join(point.replace('/', "-"));
+        std::fs::create_dir(&hold).unwrap();
+        let go = hold.join("go");
+        let mut launch = checking(&[], "sleep", &["76"])
+            .with_env("RSANDBOX_TEST_HOLD", point)
+            .with_env("RSANDBOX_TEST_HOLD_FILE", &at(&go));
+        launch.0.process_group(0);
+        let mut child = launch.piped();
+        let mut err = child.stderr.take().unwrap();
+        // A request cuts short the call it comes in, so the process that
+        // builds has it wait: the kernel says so of it, whatever the call.
+        let waits = wait_until(10, || family(child.id()).iter().any(|at| holds_back(*at)));
+        stop_with_its_group(child.id(), "TERM");
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = Instant::now();
+        std::fs::write(&go, b"go").unwrap();
+        let status = finish(child);
+        let took = asked.elapsed();
+        let mut said = String::new();
+        err.read_to_string(&mut said).unwrap();
+        assert!(waits, "{point}: a request would not wait");
+        assert_eq!(status.signal(), Some(SIGTERM), "{point}: {status}: {said}");
+        assert!(took < Duration::from_secs(8), "{point}: {took:?}");
+        assert!(said.is_empty(), "{point}: {said}");
+    };
+    std::thread::scope(|scope| {
+        for some in held.chunks(held.len().div_ceil(4)) {
+            scope.spawn(move || some.iter().for_each(|point| one(point)));
+        }
+    });
 }
 
 #[test]

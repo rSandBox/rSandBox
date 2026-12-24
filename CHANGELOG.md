@@ -8,7 +8,7 @@ for macOS.
 
 ## 0.2.1
 
-24 December 2026. A patch release with six bugs of 0.2.0 fixed. Three of them
+24 December 2026. A patch release with eight bugs of 0.2.0 fixed. Three of them
 let a cell reach or do more than the documents say: a rule for an IPv6 range
 reached the host's own IPv4 services, a command started by root kept its
 capabilities, and a limit of processes did nothing for root. They were found
@@ -61,10 +61,26 @@ limits processes). The entries below say why.
   same, was never asked to stop, and was killed ten seconds later. In a test
   that asks 161 cells to stop at moments of their first 16 milliseconds, 36
   requests were lost. None is now: the command ends at once, or never starts.
+  A request could also end a system call of the building, and the cell then said
+  that it could not be built (exit 125). Requests now wait until it is built.
+* **One request to stop could be taken for two, and a second one kills.** A
+  terminal sends `Ctrl-C` to every process of the group in front, and `timeout`
+  signals its child and then the child's group, so one request came to a cell
+  by two ways. Of 180 cells ended by `timeout`, 86 had their command killed
+  with no time to clean up. The launcher alone counts requests now, and what
+  comes within a quarter of a second of the first is the first again. A program
+  that sent two requests at once to end a cell has to send `SIGKILL`, or wait
+  that long between them. `rsandbox mcp` was one: a call that its client
+  cancelled could go on for ten seconds where the command ignored the request,
+  and is now ended after half a second.
 * **The cgroup of a cell that ran out of memory could be left behind.** The
   kernel may end the process the launcher waits for before the others, and
   they can take longer to go than the 0.2 seconds the launcher gave them. It
   now waits up to three.
+* **A connection that was over could be recorded as `cut`.** Where a cell ended
+  before the launcher had seen the program close a connection that the other
+  side had already ended, the line about it said `cut`, as if the cell had cut
+  it. It says `closed` now. The bytes counted were right.
 * **A cell that could not be built was recorded as a command that exited.**
   When the building failed after the launcher had forked (a grant that is to
   be where a file is in the way, say), the line of `--result` and the entry in

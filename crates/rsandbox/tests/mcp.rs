@@ -653,6 +653,40 @@ fn a_request_asked_to_stop_is_answered_by_nothing() {
 }
 
 #[test]
+fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
+    if unavailable().is_some() {
+        return;
+    }
+    let mut client = Client::start(&A_CELL);
+    client.tell(&call_of(
+        "stubborn",
+        "run",
+        json!({ "command": ["sh", "-c", "trap '' TERM; sleep 30"] }),
+    ));
+    let server = client.child.id();
+    assert!(
+        wait_until(5, || children_of(server).len() == 1),
+        "the launcher of the cell never started: {:?}",
+        children_of(server)
+    );
+    // Let the shell come to its trap.
+    std::thread::sleep(Duration::from_secs(1));
+    client.tell(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": "stubborn" }
+    }));
+    // The server is still there: what it makes to end when its client goes
+    // is not what is looked at here, and neither is the end of the grace.
+    assert!(
+        wait_until(6, || children_of(server).is_empty()),
+        "the cell of a cancelled call went on"
+    );
+    let (status, _, err, answers) = client.end();
+    assert!(status.success(), "{status}: {err}");
+    assert!(answers.is_empty(), "{answers:?}");
+}
+
+#[test]
 fn a_client_that_goes_away_ends_every_cell() {
     if unavailable().is_some() {
         return;
