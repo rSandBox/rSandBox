@@ -6,7 +6,23 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
-## Unreleased
+## 0.2.1
+
+24 December 2026. A patch release with eight bugs of 0.2.0 fixed. Three of them
+let a cell reach or do more than the documents say: a rule for an IPv6 range
+reached the host's own IPv4 services, a command started by root kept its
+capabilities, and a limit of processes did nothing for root. They were found
+by testing what the documents claim in real cells. **0.2.0 is superseded:
+upgrade.**
+
+```console
+$ cargo install --locked rsandbox
+```
+
+Two command lines that ran under 0.2.0 may be refused something now: one with
+`--reach` for a range of IPv6 that relied on it for an IPv4 address, and one
+started by the host's root with `--pids` or a profile (each built-in profile
+limits processes). The entries below say why.
 
 ### Fixed
 
@@ -38,6 +54,36 @@ for macOS.
   are the host's. A cell with a limit of processes, `--pids` or a profile's, is
   now refused there, with a sentence, as it was already on a kernel too old for
   the limit. Before, it ran with no limit and its line said it had one.
+* **A request to stop could be forgotten while a cell was built.** One that
+  came before the command had started (`SIGTERM`, `Ctrl-C`, a call that an MCP
+  client cancelled) could reach the command's process while it was still a copy
+  of the cell's `init`, and its `exec` forgot it. The command started all the
+  same, was never asked to stop, and was killed ten seconds later. In a test
+  that asks 161 cells to stop at moments of their first 16 milliseconds, 36
+  requests were lost. None is now: the command ends at once, or never starts.
+  A request could also end a system call of the building, and the cell then said
+  that it could not be built (exit 125). Requests now wait until it is built.
+* **One request to stop could be taken for two, and a second one kills.** A
+  terminal sends `Ctrl-C` to every process of the group in front, and `timeout`
+  signals its child and then the child's group, so one request came to a cell
+  by two ways. Of 180 cells ended by `timeout`, 86 had their command killed
+  with no time to clean up. The launcher alone counts requests now, and what
+  comes within a quarter of a second of the first is the first again. A program
+  that sent two requests at once to end a cell has to send `SIGKILL`, or wait
+  that long between them. `rsandbox mcp` was one: a call that its client
+  cancelled could go on for ten seconds where the command ignored the request,
+  and is now ended after half a second.
+* **The cgroup of a cell that ran out of memory could be left behind.** The
+  kernel may end the process the launcher waits for before the others, and
+  they can take longer to go than the 0.2 seconds the launcher gave them. It
+  now waits up to three.
+* **A connection that was over was often recorded as `cut`.** A program that
+  has its answer, closes the connection and ends, as `curl` does, is gone
+  before a server that is far away has closed its own side. The line about the
+  connection then said `cut`, as if the cell had been ended in the middle of
+  it. It says `closed` now, and `cut` only where a cell was stopped or ran out
+  of its time with the connection open, or where something the program said was
+  still on its way. The bytes counted were right.
 * **A cell that could not be built was recorded as a command that exited.**
   When the building failed after the launcher had forked (a grant that is to
   be where a file is in the way, say), the line of `--result` and the entry in

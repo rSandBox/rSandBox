@@ -47,9 +47,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 // For waiting at a held step, which only a debug build can.
 #[cfg(debug_assertions)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// One host path attached to a cell.
 #[derive(Debug, Clone)]
@@ -253,6 +254,12 @@ const TIMED_OUT: u8 = 124;
 /// How long a command that was asked to stop gets before it is made to.
 const GRACE_SECONDS: u32 = 10;
 
+/// What asks to stop again within this time of the first request is the same
+/// request, sent twice, and not a second one. `timeout` signals its child and
+/// then the child's group, and a program that passes a `Ctrl-C` on does so
+/// after the terminal has sent it to every process there.
+pub const SAME_REQUEST: Duration = Duration::from_millis(250);
+
 /// A step of a cell's construction, from the namespaces to the command.
 ///
 /// Only a build with debug assertions can be made to fail at one, or to wait
@@ -284,14 +291,13 @@ pub enum Point {
     Capabilities,
     ProcessLimit,
     CloseInherited,
-    Dumpable,
     Signals,
     Find,
 }
 
 impl Point {
     /// Every step, in the order a cell is built in.
-    pub const ALL: [Point; 27] = [
+    pub const ALL: [Point; 26] = [
         Point::Namespaces,
         Point::MapIds,
         Point::Hostname,
@@ -316,7 +322,6 @@ impl Point {
         Point::Capabilities,
         Point::ProcessLimit,
         Point::CloseInherited,
-        Point::Dumpable,
         Point::Signals,
         Point::Find,
     ];
@@ -348,7 +353,6 @@ impl Point {
             Point::Capabilities => "capabilities",
             Point::ProcessLimit => "process-limit",
             Point::CloseInherited => "close-inherited",
-            Point::Dumpable => "dumpable",
             Point::Signals => "signals",
             Point::Find => "find",
         }
@@ -1161,6 +1165,7 @@ fn launch(plan: &mut Plan, command: &[OsString], line: &mut Line, began: u64) ->
     let waiting = Cell::new(plan.time_limit.is_some());
     let timed_out = Cell::new(false);
     let watched = supervise(
+        Counted::Here,
         |signal| {
             let _ = sys::signal::send_to(stage, signal);
             // After a request comes the grace period, at the end of which the
@@ -1285,6 +1290,19 @@ const FAILED: u8 = b'F';
 /// The most of a sentence that is carried: a line stays a line.
 const SAID_AT_MOST: usize = 4096;
 
+/// Which process counts the requests to stop, a second one being final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    /// This one: it is the launcher, which callers ask.
+    Here,
+    /// The launcher. What it makes final comes as the end of the stage, which
+    /// nothing in the cell outlives, so whatever else comes after the first
+    /// request is that one again, by another way: a terminal sends its
+    /// `Ctrl-C` to the stage as well as to the launcher, and a fork copies a
+    /// request that the parent has yet to pass on.
+    ByTheLauncher,
+}
+
 /// What became of a wait.
 #[derive(Debug)]
 struct Watched {
@@ -1300,7 +1318,10 @@ struct Watched {
 /// Wait for the child and pass on what comes. A first request to stop is
 /// passed on as it came, a second one is not asked twice, and one that the
 /// child ignored for the grace period is made final. The wait is interrupted
-/// by a signal, never lost.
+/// by a signal, never lost. `counted` says whether a second request is this
+/// process's to tell from the first one sent twice (`SAME_REQUEST`): it is
+/// the launcher's alone, or one `Ctrl-C` would be two by the time it came to
+/// the command, which would be killed where it was to be asked.
 ///
 /// Where the cell reaches through a gate, the gate is seen to in the same
 /// wait: a program of the cell asking for a connection wakes the launcher as
@@ -1317,12 +1338,14 @@ struct Watched {
 /// That is asked only when no grace period runs, so that a caller's request
 /// is never taken for the limit, and the limit never outlives a request.
 fn supervise(
+    counted: Counted,
     mut forward: impl FnMut(i32) -> bool,
     mut ended: impl FnMut() -> io::Result<Option<sys::Exit>>,
     mut limit_rang: impl FnMut() -> bool,
     mut gate: Option<&mut crate::gate::Gate>,
 ) -> io::Result<Watched> {
     let mut asked = false;
+    let mut asked_at = 0;
     let mut made_final = false;
     let mut armed = false;
     loop {
@@ -1340,6 +1363,14 @@ fn supervise(
             .iter()
             .find(|signal| received & sys::signal::bit(**signal) != 0)
             .copied();
+        // The first request again is no second one.
+        let the_same = || {
+            counted == Counted::ByTheLauncher
+                || u128::from(now().saturating_sub(asked_at)) < SAME_REQUEST.as_nanos()
+        };
+        if request.is_some() && asked && the_same() {
+            request = None;
+        }
         // A request to stop from rSandBox itself: the limit ran out.
         if request.is_none() && !armed && alarm && limit_rang() {
             request = Some(sys::SIGTERM);
@@ -1359,7 +1390,10 @@ fn supervise(
             }
             armed = forward(if final_request { sys::SIGKILL } else { signal });
             made_final |= final_request;
-            asked = true;
+            if !asked {
+                asked = true;
+                asked_at = now();
+            }
         }
         if let Some(end) = ended()? {
             return Ok(Watched {
@@ -1402,9 +1436,18 @@ fn stage(
     // must end when the launcher does, and with nothing else.
     drop(life_write);
     let mut news = std::fs::File::from(news);
-    // First thing: on the launcher's pipe, this process would drain the bytes
-    // that wake the launcher, and the launcher those that wake this process.
-    if let Err(error) = sys::signal::renew() {
+    // A request to stop may come at any moment, and it ends the call it comes
+    // in: a cell that was asked to stop while it was built would say that it
+    // could not be. And until its `exec` the command is a copy of `init`, with
+    // the handlers of `init`: a request would end in one of them, and the
+    // `exec` would forget it. So requests are held back from here on, by this
+    // process and by those that come from it. Each lets them through once it
+    // has a child to pass them on to, and the command's once it has let go of
+    // the handlers.
+    //
+    // Then: on the launcher's pipe, this process would drain the bytes that
+    // wake the launcher, and the launcher those that wake this process.
+    if let Err(error) = sys::signal::block(&sys::STOP_SIGNALS).and_then(|()| sys::signal::renew()) {
         fail(
             &mut news,
             BUILD_FAILED,
@@ -1464,8 +1507,16 @@ fn stage(
     // `init` whether it still has a stage process.
     drop(alive_read);
     drop(report_write);
+    if let Err(error) = sys::signal::unblock(&sys::STOP_SIGNALS) {
+        fail(
+            &mut news,
+            BUILD_FAILED,
+            &format!("cannot wait for the cell: {error}"),
+        );
+    }
     let mut report_read = std::fs::File::from(report_read);
     let end = match supervise(
+        Counted::ByTheLauncher,
         |signal| {
             let _ = sys::signal::send_to(init, signal);
             false
@@ -1559,6 +1610,8 @@ fn init(
     let mut started = [STARTED; 9];
     started[1..].copy_from_slice(&now().to_le_bytes());
     let _ = news.write_all(&started);
+    // Requests to stop are held back since the stage began, and over this
+    // fork: the command's process lets them through by itself.
     let payload = match sys::fork() {
         Ok(sys::Fork::Child) => payload(plan, command, news),
         Ok(sys::Fork::Parent(payload)) => payload,
@@ -1568,9 +1621,17 @@ fn init(
             &format!("cannot start the command: {}", said_fork(error)),
         ),
     };
+    if let Err(error) = sys::signal::unblock(&sys::STOP_SIGNALS) {
+        fail(
+            news,
+            BUILD_FAILED,
+            &format!("cannot wait for the command: {error}"),
+        );
+    }
     let mut report = std::fs::File::from(report);
     let stop = Cell::new(None::<i32>);
     let end = match supervise(
+        Counted::ByTheLauncher,
         |signal| {
             let graceful = signal != sys::SIGKILL;
             if graceful {
@@ -1910,15 +1971,20 @@ fn payload(plan: &Plan, command: &[OsString], news: &mut std::fs::File) -> ! {
         // Close everything but the standard streams: nothing of the launcher's
         // crosses into the cell.
         .and_then(|()| close_inherited(news))
-        // What a shell hands a program: every signal let through, and a pipe
-        // that is broken ending the write instead of the program.
-        // An ordinary program again, not one hidden from its own kind: a crash
-        // dumps core, and what it starts may look at it.
-        .and_then(|()| test_point(Point::Dumpable))
-        .and_then(|()| sys::set_dumpable())
+        // What a shell hands a program: no signal handled or held back, and a
+        // pipe that is broken ending the write instead of the program. A
+        // request to stop that waited since the fork ends this process here,
+        // and the command never starts. This process stays hidden, as `init`
+        // is: such an end dumps no core, which would hold what the launcher
+        // held. The `exec` makes an ordinary process of it.
         .and_then(|()| test_point(Point::Signals))
-        .and_then(|()| sys::signal::unblock_all())
-        .and_then(|()| sys::signal::set_default(sys::SIGPIPE));
+        .and_then(|()| {
+            sys::SUPERVISOR_SIGNALS
+                .iter()
+                .chain(&[sys::SIGPIPE])
+                .try_for_each(|signal| sys::signal::set_default(*signal))
+        })
+        .and_then(|()| sys::signal::unblock_all());
     if let Err(error) = ready {
         fail(
             news,

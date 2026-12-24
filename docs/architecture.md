@@ -183,12 +183,16 @@ connects for it and carries the bytes (section 6).
 
 25. **Change to the directory given**, empty the set of capabilities that an
     `exec` may take from, close everything but the standard streams, set the
-    process limit, and be an ordinary process again: dumpable,
-    so that a crash dumps core and what it starts may look at it; every signal
+    process limit, and let go of the handlers it has from `init`: every signal
     let through, as a shell hands a program; a broken pipe ends the write, not
-    the program.
+    the program. Requests to stop are held back from the stage's first step
+    on, so that none cuts short a call of the building, which would then have
+    failed. One that came by now ends the process here, and the command never
+    starts. An `exec` would have forgotten it.
 26. **Look the program up in the cell's PATH**, and exec it with the environment
-    given and nothing more. The exec takes the capabilities a process has in
+    given and nothing more. The exec makes it an ordinary process again, so
+    that a crash dumps core and what it starts may look at it. It takes the
+    capabilities a process has in
     the cell's user namespace from any user but root. To root the kernel gives
     them anew, from the set that step 25 has emptied: so the command has none,
     in a container where everything is root's too.
@@ -701,6 +705,13 @@ What a gate costs is in section 9.
   is sent `SIGKILL`. The launcher then dies by the signal the command died of,
   so that whatever started the cell sees what it would have seen had it started
   the command itself.
+* **One request may come more than once, and is one.** A terminal sends its
+  `Ctrl-C` to every process of the group in front, the launcher and the stage
+  alike; `timeout` signals the program it started and then that program's
+  group; a script may pass on what its child was sent too. So the launcher
+  alone counts requests, and what comes within a quarter of a second of the
+  first is the first again. The stage and `init` pass on one request, and
+  whatever the launcher makes final reaches them as `SIGKILL`.
 * **The launcher is killed.** The stage dies with it, `init` dies with the
   stage, and the kernel ends the cell. Nothing is written: neither the line
   of `--result` nor the record (section 15).
@@ -718,7 +729,11 @@ What a gate costs is in section 9.
   program that is killed lets go of its sockets as one that closes them
   does, and that is the only way the gate can tell the two apart: from then
   on what the program's side lets go of is `cut` in the record, and not
-  `closed`. A gate that cannot keep a line closes itself, and that ends the
+  `closed`, unless the other side had ended and the program had all of it:
+  nothing was left to cut. Where a cell ends by itself its programs have left
+  their connections, and one is `closed` too, though the other side may be far
+  away and has not ended its own yet; it is `cut` only where something the
+  program said was still on its way. A gate that cannot keep a line closes itself, and that ends the
   cell the same way: the exit is `125`.
 
 Exit codes: the command's own; `125` when the cell could not be built; `127`
@@ -797,7 +812,9 @@ makes any namespace, so the cell's cgroup namespace is rooted there: inside,
 When the cell has ended the launcher reads `memory.events`, `memory.peak` and
 `cpu.stat`: an out-of-memory kill makes the result line say `memory-limit`,
 and `memory_peak` and `cpu_time_us` say what the cell used. The cgroup is
-then removed.
+then removed, once the last process is out of it: an out-of-memory kill may end
+the stage first, so the launcher waits for the others, three seconds at the
+most.
 
 Where no cgroup can be had, a cell that asks for a limit is refused with the
 reason, and `rsandbox doctor` says which way applies here (probe `cell
@@ -1171,7 +1188,7 @@ source.
 
 ## 13. How it is tested
 
-334 tests, run in debug and in release builds and one at a time, on
+342 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1187,10 +1204,11 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   the exception that proves the rule: with either Landlock or the filter off,
   the network is not shared at all, and a test shows it.
 * **Every step of a cell is broken in turn**, and **the launcher is killed at
-  every step in turn** (section 4, "What a test can do to any step"): 26
+  every step in turn** (section 4, "What a test can do to any step"): 25
   steps to stop at, 18 to hold at and then kill the launcher during. In each
   the command never runs, nothing stays on the host, and no directory is
-  left behind.
+  left behind. A cell held at each of the 18 is also asked to stop, and ends
+  as a command does that was asked, and never as a cell that failed.
 * **A time limit ends a cell** with `124`, after the grace period where the
   command ignores the request; **a line about the cell** is checked field by
   field, for a cell that ran, one that could not be built, and one whose line
@@ -1467,9 +1485,9 @@ cell's id, the digest of the line before it, and:
 * `asked`, what it asked for, as it asked: `HOST:PORT`, whatever came of it;
   and `name` and `port` by themselves, the name only where it asked by one;
 * `address`, the address that was reached, where one was;
-* `ended`: `closed`, `refused`, `failed`; `cut`, which is the cell ending
-  with the connection open, or the program letting go of it as the cell was
-  being ended (section 7); or `moved`, which is the program asking for
+* `ended`: `closed`, `refused`, `failed`; `cut`, which is the cell being
+  ended with the connection open, or ending by itself with something of it
+  still on its way (section 7); or `moved`, which is the program asking for
   another place on the same connection, where the gate let go of this one
   for that request, to make a connection to that place or to refuse it
   (section 6);

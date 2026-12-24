@@ -52,6 +52,10 @@ pub const CPU_AT_MOST: u32 = 1_024_000;
 /// it asked for.
 const MOVED_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long the last processes of a cell are waited for, before its cgroup is
+/// left for whoever ends the cgroup it is in.
+const GONE_WITHIN: Duration = Duration::from_secs(3);
+
 /// What a cell may use of the machine, beyond how many processes it runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Limits {
@@ -368,14 +372,16 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         // The cell's processes are gone when its stage has been waited for,
-        // but the kernel may take a moment to say so.
-        for _ in 0..100 {
-            match std::fs::remove_dir(&self.dir) {
-                Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                _ => return,
+        // but the kernel may take a moment to say so. It takes longer where
+        // the cell ran out of memory: the kernel ends the stage with the
+        // rest then, and it may be gone first, while they still give back
+        // what they held.
+        let began = Instant::now();
+        while let Err(error) = std::fs::remove_dir(&self.dir) {
+            if error.kind() != io::ErrorKind::ResourceBusy || began.elapsed() > GONE_WITHIN {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }

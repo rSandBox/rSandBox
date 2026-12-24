@@ -255,7 +255,9 @@ the grants, and [architecture.md](architecture.md) the cell.
   wait. A call that cannot wait is answered at once, as an error, saying so.
 - When the harness closes the server's input, every cell is ended, and the
   server ends once none is left. A request asked to stop
-  (`notifications/cancelled`) ends its cell and is answered by nothing.
+  (`notifications/cancelled`) ends its cell and is answered by nothing: the
+  command is asked to stop, and killed when it has not ended half a second
+  later.
 - The answer to `run` is the line about the cell ([what it holds is in
   architecture.md](architecture.md)) with `stdout`, `stderr`, and how many
   bytes of each were cut: the end of each stream is kept, to 64 KiB. A call

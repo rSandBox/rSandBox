@@ -129,8 +129,8 @@ surprising:
 - The suite has run on two kernels, both x86-64 in virtual machines: 6.18 in
   WSL2, and 7.0 on GitHub's runners. Other kernels and machines have been
   compiled for, not run. Continuous integration runs the whole suite on 7.0
-  for every push and pull request, and 0.2.0 was released only after it
-  passed there.
+  for every push and pull request, and 0.2.0 and 0.2.1 were released only
+  after it passed there.
 - **No agent harness was run against `rsandbox mcp` or the hooks.** They
   were tested with a client of rSandBox's own that speaks each revision of
   the Model Context Protocol, and with requests shaped as Claude Code and
@@ -178,7 +178,8 @@ release, and there are no branches per release.
 | Version | A fix reaches it |
 |---|---|
 | `main` | when it is committed |
-| the latest release (now 0.2.0) | with the next release |
+| the latest release (now 0.2.1) | with the next release |
+| 0.2.0 | never: it is superseded, and 0.2.1 fixes bugs in it that weakened a cell ([changelog](CHANGELOG.md)) |
 | 0.1.0 and 0.1.1 | never: they are superseded, and 0.1.1 is yanked on crates.io |
 
 Until that is cut, a fix is had by building `main`:

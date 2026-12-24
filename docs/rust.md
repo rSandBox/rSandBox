@@ -27,14 +27,14 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,653, with 139 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,959 hand-written, with 27 unit tests, and 1,394 generated | 126 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 4,363, 92 tests | none |
-| `tests/gate.rs` | 1,823, 18 tests: the gate, from the outside | none |
-| `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
+| `rsandbox` | 21,906, with 142 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 3,962 hand-written, with 27 unit tests, and 1,394 generated | 126 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 4,541, 95 tests | none |
+| `tests/gate.rs` | 1,844, 18 tests: the gate, from the outside | none |
+| `tests/mcp.rs`, `tests/hook.rs` | 973 and 458, 16 and 10 tests | none |
 | `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
 | `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
-| `tests/limits.rs` | 212, 7 tests: memory and processor limits, through the binary | none |
+| `tests/limits.rs` | 271, 8 tests: memory and processor limits, through the binary | none |
 | `fuzz/` | 1,233, nine targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
