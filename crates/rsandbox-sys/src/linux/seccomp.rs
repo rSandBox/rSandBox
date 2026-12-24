@@ -488,6 +488,45 @@ mod tests {
         program[1].k
     }
 
+    #[test]
+    fn every_call_made_to_show_a_refusal_is_refused_with_its_answer() {
+        // The calls a test makes in a cell must be refused by the filter as
+        // they are made, or the test would show nothing; and no call the
+        // filter refuses may be left out of them.
+        for program in [own(), cell_program(CLOSED).unwrap()] {
+            let arch = arch_of(&program);
+            for refused in crate::linux::REFUSED {
+                let number = refused.call.number();
+                if number < 0 {
+                    continue;
+                }
+                let mut words = [0u32; 4];
+                for (word, argument) in words.iter_mut().zip(refused.arguments) {
+                    *word = *argument as u32;
+                }
+                assert_eq!(
+                    run_arguments(&program, arch, number as u32, words),
+                    errno(refused.filter),
+                    "{}",
+                    refused.name
+                );
+                if let Some(refusal) = refused.call.refusal() {
+                    assert_eq!(refusal, refused.filter, "{}", refused.name);
+                }
+            }
+        }
+        for call in Call::ALL {
+            if call.refusal().is_some() || call == Call::Clone {
+                assert!(
+                    crate::linux::REFUSED
+                        .iter()
+                        .any(|refused| refused.call == call),
+                    "{call:?} is refused, and no call shows it in a cell"
+                );
+            }
+        }
+    }
+
     fn own() -> Vec<libc::sock_filter> {
         cell_program(Network::Own).unwrap()
     }

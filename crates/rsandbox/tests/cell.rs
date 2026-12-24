@@ -31,6 +31,7 @@ const EXE: &str = env!("CARGO_BIN_EXE_rsandbox");
 const BIN: &str = "/rsandbox/rsandbox";
 const UNLOCK: &str = "RSANDBOX_TEST_UNLOCK";
 const SIGKILL: i32 = 9;
+const SIGSEGV: i32 = 11;
 const SIGSYS: i32 = 31;
 
 // ---- the helpers ----------------------------------------------------------------------------
@@ -292,6 +293,12 @@ fn hosts_running(needle: &[u8]) -> Vec<u32> {
     found
 }
 
+/// What tells a check of this run from the same check of another run of the
+/// suite on this host: its last argument, which the check leaves alone.
+fn mark() -> String {
+    format!("mark={}", std::process::id())
+}
+
 /// The bytes of `/proc` command lines that tell the command of a cell from
 /// every other process: it carries the check and its arguments. The three
 /// processes before it say no more than `rsandbox run`, once the options are
@@ -437,6 +444,18 @@ fn capability(probe: &str) -> bool {
 /// Whether the kernel has Landlock, from the doctor's own report.
 fn landlock() -> bool {
     capability("Landlock")
+}
+
+/// The version of the kernel's Landlock, from the doctor's report: 0 where
+/// it has none.
+fn landlock_abi() -> u32 {
+    doctor_report()["probes"]
+        .as_array()
+        .and_then(|probes| probes.iter().find(|probe| probe["name"] == "Landlock"))
+        .and_then(|probe| probe["detail"].as_str())
+        .and_then(|detail| detail.strip_prefix("ABI version "))
+        .and_then(|version| version.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Whether the kernel closes the sockets of a read-only grant by itself.
@@ -871,6 +890,148 @@ fn landlock_alone_refuses_writes_to_a_read_only_grant() {
     assert_eq!(text(&dir.join("file.txt")), "as it was\n");
 }
 
+/// A directory to try every change in: two files, an empty directory, and a
+/// directory with a file to remove.
+fn to_alter(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    fill_to_alter(&dir);
+    dir
+}
+
+fn fill_to_alter(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    std::fs::write(dir.join("rename-me.txt"), "named so\n").unwrap();
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/remove-me.txt"), "kept\n").unwrap();
+}
+
+/// Whether `dir` is as [`to_alter`] made it.
+fn as_made(dir: &Path) -> bool {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names == ["empty", "file.txt", "rename-me.txt", "sub"]
+        && std::fs::read_dir(dir.join("sub")).unwrap().count() == 1
+        && std::fs::read_dir(dir.join("empty")).unwrap().count() == 0
+        && text(&dir.join("file.txt")) == "as it was\n"
+}
+
+#[test]
+fn nothing_in_a_read_only_grant_can_be_changed_by_either_lock_alone() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Every change a file or a directory can take, each tried in the cell:
+    // written, cut by its path, opened again for writing through
+    // /proc/self/fd, made, linked beside it and under another directory,
+    // made a symbolic link to, moved, named again, removed.
+    let dir = to_alter("alter-locked");
+    let ran = cell(&["--ro", &at(&dir)], "noalter", &[&at(&dir)]);
+    assert!(ran.passed(), "{}", ran.describe());
+    assert!(as_made(&dir), "the host's directory was changed");
+    if !can_unlock() {
+        return;
+    }
+    // Each of the two locks alone refuses every one. The filter has no rule
+    // for files, and is off with the other lock.
+    for (alone, off, says) in [
+        (
+            "the read-only mount",
+            [LANDLOCK, SECCOMP],
+            "Read-only file system",
+        ),
+        ("Landlock", [MOUNTS, SECCOMP], "Permission denied"),
+    ] {
+        if alone == "Landlock" && !landlock() {
+            eprintln!("skipped: this kernel has no Landlock");
+            continue;
+        }
+        let dir = to_alter("alter-alone");
+        let ran = checking(&["--ro", &at(&dir)], "noalter", &[&at(&dir)])
+            .unlocking(&off)
+            .output();
+        if alone == "Landlock" && landlock_abi() < 3 {
+            // Below its third version, Landlock has no right to cut a file
+            // by its path: the read-only mount alone holds that.
+            assert_eq!(
+                ran.out.trim(),
+                "FAILED noalter: changed: truncated by its path",
+                "{}",
+                ran.describe()
+            );
+        } else {
+            assert!(ran.passed(), "{alone} alone: {}", ran.describe());
+            assert!(ran.out.contains(says), "{alone} alone: {}", ran.describe());
+        }
+        assert!(
+            as_made(&dir),
+            "{alone} alone: the host's directory was changed"
+        );
+    }
+    // With neither, every change is made: the check sees each.
+    let dir = to_alter("alter-open");
+    let ran = checking(&["--ro", &at(&dir)], "noalter", &[&at(&dir)])
+        .unlocking(&[MOUNTS, LANDLOCK])
+        .output();
+    assert!(!ran.passed(), "{}", ran.describe());
+    for change in [
+        "written",
+        "truncated by its path",
+        "opened again for writing through /proc/self/fd",
+        "a file made",
+        "a directory made",
+        "a link made under another directory",
+        "a link made beside it",
+        "a symbolic link made",
+        "moved to another directory",
+        "named again",
+        "removed",
+        "a directory removed",
+    ] {
+        assert!(ran.out.contains(change), "{change}: {}", ran.describe());
+    }
+    assert!(!as_made(&dir));
+}
+
+#[test]
+fn a_read_only_grant_inside_a_writable_one_is_held_by_the_mount_alone() {
+    if unavailable().is_some() || !can_unlock() || !landlock() {
+        return;
+    }
+    // Landlock gives a path the rights of every rule above it as well, and
+    // cannot make a directory stricter than one it is in: a read-only grant
+    // inside a writable one, as `--rw . --ro ./.git`, is writable as far as
+    // Landlock knows. The read-only mount holds it, with Landlock off too.
+    let parent = scratch("alter-nested");
+    let inner = parent.join("inner");
+    let grants = ["--rw", &at(&parent), "--ro", &at(&inner)];
+    for off in [vec![], vec![LANDLOCK, SECCOMP]] {
+        fill_to_alter(&inner);
+        let ran = checking(&grants, "noalter", &[&at(&inner)])
+            .unlocking(&off)
+            .output();
+        assert!(ran.passed(), "{off:?} off: {}", ran.describe());
+        assert!(
+            as_made(&inner),
+            "{off:?} off: the host's directory was changed"
+        );
+    }
+    // With the mounts off, it can be changed. The README says so; this fails
+    // when Landlock comes to hold it too, and the README should change with
+    // it.
+    let _ = std::fs::remove_dir_all(&inner);
+    fill_to_alter(&inner);
+    let ran = checking(&grants, "noalter", &[&at(&inner)])
+        .unlocking(&[MOUNTS, SECCOMP])
+        .output();
+    assert!(!ran.passed(), "{}", ran.describe());
+    assert!(ran.out.contains("written"), "{}", ran.describe());
+}
+
 #[test]
 fn a_socket_file_and_a_named_pipe_are_made_only_where_the_cell_may_write() {
     if unavailable().is_some() {
@@ -1030,6 +1191,109 @@ fn a_call_in_the_x32_table_does_not_get_past_the_filter() {
         assert!(ran.out.is_empty(), "{}", ran.describe());
     } else {
         assert!(ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn every_call_the_filter_refuses_is_refused_in_a_cell_before_the_kernel_looks() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Every call the filter refuses is made for real in a cell, with
+    // arguments that make nothing whoever answers, and each gets the
+    // filter's answer. io_uring is among them: its operations run without
+    // system calls, so no filter sees them, and the ring is what is refused.
+    let ran = cell(&[], "norefused", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // With the filter off and the other two locks on, the kernel answers
+    // each that it does not refuse for want of a capability, and not as the
+    // filter does: the refusals were the filter's.
+    if can_unlock() {
+        let ran = checking(&[], "refused-kernel", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        assert!(ran.passed(), "{}", ran.describe());
+        for answered in [
+            "mount of nothing: Bad address",
+            "setns to no descriptor: Bad file descriptor",
+            "clone asking for a user namespace: Invalid argument",
+            "clone3 of nothing: Invalid argument",
+            "io_uring_enter on no ring: Bad file descriptor",
+            "keyctl with no such command: Operation not supported",
+        ] {
+            assert!(ran.out.contains(answered), "{answered}: {}", ran.describe());
+        }
+        // And the check of the refusals fails there: it tells a filter from none.
+        let ran = checking(&[], "norefused", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn a_call_in_the_32_bit_table_does_not_get_past_the_filter() {
+    if unavailable().is_some() || !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    // A 64-bit program can make a call through the 32-bit table with
+    // `int 0x80`, where the numbers name other calls. A filter that read the
+    // number alone would be passed so; this one kills the process first.
+    // Where no filter is, the call goes through, unless this kernel runs no
+    // 32-bit calls at all.
+    let mut runs_32_bit_calls = None;
+    if can_unlock() {
+        let open = checking(&[], "i386-open", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        runs_32_bit_calls = Some(open.out.contains("through the 32-bit table answered"));
+        if runs_32_bit_calls == Some(true) {
+            assert!(open.passed(), "{}", open.describe());
+        }
+    }
+    let ran = cell(&[], "i386", &[]);
+    match runs_32_bit_calls {
+        Some(true) => assert_eq!(
+            ran.code(),
+            128 + SIGSYS,
+            "expected death by SIGSYS: {}",
+            ran.describe()
+        ),
+        // A kernel without 32-bit calls refuses them before any filter: the
+        // instruction faults, or the call is answered ENOSYS.
+        _ => assert!(
+            ran.code() == 128 + SIGSYS || ran.code() == 128 + SIGSEGV || ran.passed(),
+            "{}",
+            ran.describe()
+        ),
+    }
+}
+
+#[test]
+fn what_a_file_says_of_itself_is_held_by_the_read_only_mount() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("metadata");
+    std::fs::write(dir.join("file.txt"), "as it was\n").unwrap();
+    let file = at(&dir.join("file.txt"));
+    // Its mode, its owner and its times, each set to what it is: refused.
+    let ran = cell(&["--ro", &at(&dir)], "nometa", &[&file]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // Landlock has no rule for what a file says of itself, so of a
+    // read-only grant this alone is held by one lock: with the mounts off,
+    // it can be changed. The README says so; this fails when Landlock comes
+    // to hold it too, and the README should change with it.
+    if can_unlock() {
+        let ran = checking(&["--ro", &at(&dir)], "nometa", &[&file])
+            .unlocking(&[MOUNTS])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
+        assert!(
+            ran.out.contains("its mode, its owner, its times"),
+            "{}",
+            ran.describe()
+        );
     }
 }
 
@@ -1556,6 +1820,72 @@ fn nothing_of_the_launcher_is_inherited_but_the_streams() {
 }
 
 #[test]
+fn the_command_holds_no_capability_even_where_root_started_the_cell() {
+    if unavailable().is_some() {
+        return;
+    }
+    if missing(&["/usr/bin/unshare", "/usr/bin/cat", "/usr/bin/sh"]).is_some() {
+        return;
+    }
+    // Root of a user namespace, as in a container. Where the system lets only
+    // programs with a profile have capabilities in one, there is none to be.
+    let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    let root_is_there = !std::fs::read_to_string(restricted).is_ok_and(|text| text.trim() == "1");
+    if !root_is_there {
+        eprintln!("skipped in part: this system lets `unshare` have no capability");
+    }
+    for as_root in [false, true] {
+        if as_root && !root_is_there {
+            continue;
+        }
+        for extra in [&[][..], &["--net"], &["--pids", "50"]] {
+            let args = chain(&[
+                list(&["run"]),
+                system(),
+                list(&["--env", "PATH=/usr/bin:/bin"]),
+                list(extra),
+                // Of the command, and of what it starts.
+                list(&[
+                    "--",
+                    "sh",
+                    "-c",
+                    "cat /proc/$$/status; cat /proc/self/status",
+                ]),
+            ]);
+            let mut command = if as_root {
+                let mut command = Command::new("unshare");
+                command.args(["-Ur", "--", EXE]);
+                command
+            } else {
+                Command::new(EXE)
+            };
+            command.args(args).env_remove(UNLOCK);
+            let ran = Launch(command).output();
+            assert_eq!(ran.code(), 0, "root: {as_root}: {}", ran.describe());
+            let every = |field: &str| -> Vec<String> {
+                ran.out
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+                    .map(|said| said.split_whitespace().next().unwrap().to_string())
+                    .collect()
+            };
+            // Root of its namespace is what it is meant to be.
+            let is_root = every("Uid").iter().all(|uid| uid == "0");
+            assert_eq!(is_root, as_root, "{}", ran.describe());
+            for set in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+                assert_eq!(
+                    every(set),
+                    ["0000000000000000"; 2],
+                    "root: {as_root}, {extra:?}, {set}"
+                );
+            }
+            assert_eq!(every("NoNewPrivs"), ["1"; 2]);
+            assert_eq!(every("Seccomp"), ["2"; 2]);
+        }
+    }
+}
+
+#[test]
 fn a_program_is_found_through_the_path_of_the_cell_only() {
     if unavailable().is_some() {
         return;
@@ -1701,7 +2031,9 @@ fn whatever_the_command_left_behind_ends_with_it() {
     if missing(&["/bin/sh"]).is_some() {
         return;
     }
-    let mark = needle(&["sleep", "62"]);
+    // So long that no other sleep of this host is.
+    let long = format!("62.{}", std::process::id());
+    let mark = needle(&["sleep", &long]);
     let started = Instant::now();
     let ran = run(&list(&[
         "--ro",
@@ -1709,7 +2041,7 @@ fn whatever_the_command_left_behind_ends_with_it() {
         "--",
         "/bin/sh",
         "-c",
-        "sleep 62 & echo done",
+        &format!("sleep {long} & echo done"),
     ]))
     .output();
     assert_eq!(ran.out.trim_end(), "done", "{}", ran.describe());
@@ -1839,13 +2171,18 @@ fn killing_the_launcher_ends_the_cell() {
     if unavailable().is_some() {
         return;
     }
-    let mut child = checking(&[], "sleep", &["61"]).piped();
+    let mut child = checking(&[], "sleep", &["61", &mark()]).piped();
     assert!(cell_up(child.id()), "the cell never started");
     child.kill().expect("the launcher is signalled");
     child.wait().expect("the launcher is gone");
     assert!(
-        wait_until(5, || hosts_running(&needle(&["__check", "sleep", "61"]))
-            .is_empty()),
+        wait_until(5, || hosts_running(&needle(&[
+            "__check",
+            "sleep",
+            "61",
+            &mark()
+        ]))
+        .is_empty()),
         "the cell outlived its launcher"
     );
 }
@@ -1900,6 +2237,73 @@ fn a_cell_can_be_told_how_many_processes_it_may_run() {
     }
 }
 
+#[test]
+fn a_limit_of_processes_is_refused_to_who_may_be_the_hosts_root() {
+    if unavailable().is_some() {
+        return;
+    }
+    let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    if missing(&["/usr/bin/unshare"]).is_some()
+        || std::fs::read_to_string(restricted).is_ok_and(|text| text.trim() == "1")
+    {
+        eprintln!("skipped: `unshare` makes no root of a namespace here");
+        return;
+    }
+    // Root of a namespace in another whose root it is: seen from in there it
+    // is mapped to 0, as the host's own root is.
+    let within = |deep: usize, verb: &str, extra: &[&str]| {
+        let mut command = Command::new("unshare");
+        for _ in 1..deep {
+            command.args(["-Ur", "--", "unshare"]);
+        }
+        command
+            .args(["-Ur", "--", EXE, verb])
+            .args(chain(&[
+                system(),
+                list(extra),
+                list(&["--", BIN, "__check", "pids", "20"]),
+            ]))
+            .env_remove(UNLOCK);
+        Launch(command).output()
+    };
+    let ran = within(2, "run", &["--pids", "2"]);
+    if old_kernel(&ran).is_some() {
+        return;
+    }
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    assert!(
+        ran.err.contains("is not kept for root") && ran.out.is_empty(),
+        "{}",
+        ran.describe()
+    );
+    // What it would do is asked the same way, and a profile's limit is one.
+    let ran = within(2, "plan", &["--pids", "2"]);
+    assert!(
+        ran.code() == 1 && ran.out.contains("is not kept for root"),
+        "{}",
+        ran.describe()
+    );
+    let ran = within(2, "run", &["--profile", "shell"]);
+    assert!(
+        ran.code() == 125 && ran.err.contains("is not kept for root"),
+        "{}",
+        ran.describe()
+    );
+    // Without the limit it runs; and who is somebody else outside is held.
+    let ran = within(2, "run", &[]);
+    assert!(
+        ran.out.contains("all 20 processes started"),
+        "{}",
+        ran.describe()
+    );
+    let ran = within(1, "run", &["--pids", "2"]);
+    assert!(
+        ran.passed() && ran.out.contains("only 1 of 20"),
+        "{}",
+        ran.describe()
+    );
+}
+
 /// Why `--pids` cannot work on this kernel, if it cannot.
 fn old_kernel(ran: &Ran) -> Option<String> {
     (ran.code() == 125 && ran.err.contains("5.14")).then(|| ran.err.trim().to_string())
@@ -1907,21 +2311,22 @@ fn old_kernel(ran: &Ran) -> Option<String> {
 
 /// What a cell could leave behind: the directory it builds its root over
 /// when no directory of the host will do, named after the launcher.
-fn left_behind() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .strip_prefix("rsandbox-")
-                        .is_some_and(|rest| rest.parse::<u32>().is_ok())
-                })
-                .count()
+fn left_behind() -> Vec<String> {
+    let mut left: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            // One whose launcher is still there is in use, by another test or
+            // by another run of the suite.
+            name.strip_prefix("rsandbox-")
+                .and_then(|rest| rest.parse::<u32>().ok())
+                .is_some_and(|launcher| !Path::new(&format!("/proc/{launcher}")).exists())
         })
-        .unwrap_or(0)
+        .collect();
+    left.sort();
+    left
 }
 
 /// The mounts of the caller's own namespace. A cell makes every mount of its
@@ -1935,7 +2340,10 @@ fn cells_leave_nothing_behind() {
     if unavailable().is_some() {
         return;
     }
-    let args = chain(&[system(), list(&["--", BIN, "__check", "exit", "0"])]);
+    let args = chain(&[
+        system(),
+        list(&["--", BIN, "__check", "exit", "0", &mark()]),
+    ]);
     let before = left_behind();
     let table = mounts();
     for _ in 0..40 {
@@ -1949,7 +2357,7 @@ fn cells_leave_nothing_behind() {
         "a cell left a mount in the caller's namespace"
     );
     assert!(
-        hosts_running(&needle(&["__check", "exit", "0"])).is_empty(),
+        hosts_running(&needle(&["__check", "exit", "0", &mark()])).is_empty(),
         "a cell outlived its run"
     );
 }
@@ -2319,11 +2727,13 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
     let before = left_behind();
     let points = points();
     assert!(points.len() >= 25, "{points:?}");
+    let result = dir.join("line.json");
     for (point, _) in &points {
         let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&result);
         let ran = run(&chain(&[
             system(),
-            list(&["--rw", &at(&dir)]),
+            list(&["--rw", &at(&dir), "--result", &at(&result)]),
             list(&["--", BIN, "__check", "write", &at(&marker), "ran"]),
         ]))
         .with_env("RSANDBOX_TEST_FAIL", point)
@@ -2336,9 +2746,23 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
             ran.describe()
         );
         assert!(!marker.exists(), "{point}: the command ran");
+        // The line says the same, and nothing of a command: none ran.
+        let line: serde_json::Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(line["ended"], "failed", "{point}: {line}");
+        assert_eq!(line["code"], serde_json::Value::Null, "{point}: {line}");
         assert!(
-            wait_until(5, || hosts_running(&needle(&["__check", "write"]))
-                .is_empty()),
+            line["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(&format!("stopped on purpose at '{point}'"))),
+            "{point}: {line}"
+        );
+        assert!(
+            wait_until(5, || hosts_running(&needle(&[
+                "__check",
+                "write",
+                &at(&marker)
+            ]))
+            .is_empty()),
             "{point}: a process of the cell stayed"
         );
     }
@@ -2347,6 +2771,41 @@ fn every_step_of_a_cell_can_be_broken_and_nothing_runs_or_stays() {
         left_behind(),
         "a broken cell left a directory behind"
     );
+}
+
+#[test]
+fn a_cell_that_cannot_be_built_is_no_command_that_exited() {
+    if unavailable().is_some() {
+        return;
+    }
+    // As a caller meets it: a grant that is to be where a file is in the way.
+    // The line and the record both say that nothing ran, and why.
+    let dir = scratch("unbuilt");
+    let (result, record) = (dir.join("line.json"), dir.join("record"));
+    std::fs::create_dir(dir.join("given")).unwrap();
+    std::fs::write(dir.join("given/file"), "").unwrap();
+    let ran = run(&chain(&[
+        system(),
+        list(&["--ro", &format!("{}=/given", at(&dir.join("given")))]),
+        list(&["--ro", &format!("{}=/given/file/x", at(&dir))]),
+        list(&["--result", &at(&result), "--record", &at(&record)]),
+        list(&["--", BIN, "__check", "exit", "0"]),
+    ]))
+    .output();
+    assert_eq!(ran.code(), 125, "{}", ran.describe());
+    for said in [text(&result), text(&record)] {
+        let said: serde_json::Value = serde_json::from_str(said.trim()).unwrap();
+        assert_eq!(said["ended"], "failed", "{said}");
+        for nothing in ["code", "signal", "build_ms"] {
+            assert_eq!(said[nothing], serde_json::Value::Null, "{nothing}: {said}");
+        }
+        assert!(
+            said["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("a file is in the way")),
+            "{said}"
+        );
+    }
 }
 
 #[test]
@@ -2396,8 +2855,12 @@ fn killing_the_launcher_at_any_step_ends_the_cell() {
         // Let it go: whatever is held runs on, and must find no launcher.
         std::fs::write(&go, b"go").unwrap();
         assert!(
-            wait_until(10, || hosts_running(&needle(&["__check", "write"]))
-                .is_empty()),
+            wait_until(10, || hosts_running(&needle(&[
+                "__check",
+                "write",
+                &at(&marker)
+            ]))
+            .is_empty()),
             "{point}: the cell outlived its launcher"
         );
         assert!(
@@ -2435,7 +2898,8 @@ fn many_cells_run_at_once() {
             children.push(
                 run(&chain(&[
                     system(),
-                    list(&["--result", &at(&line), "--", BIN, "__check", "sleep", "1"]),
+                    list(&["--result", &at(&line), "--", BIN]),
+                    list(&["__check", "sleep", "1", &mark()]),
                 ]))
                 .detached(),
             );
@@ -2466,8 +2930,13 @@ fn many_cells_run_at_once() {
             percentile(99)
         );
         assert!(
-            wait_until(5, || hosts_running(&needle(&["__check", "sleep", "1"]))
-                .is_empty()),
+            wait_until(5, || hosts_running(&needle(&[
+                "__check",
+                "sleep",
+                "1",
+                &mark()
+            ]))
+            .is_empty()),
             "a cell of {count} outlived its run"
         );
     }
@@ -2735,10 +3204,17 @@ impl Noted {
     }
 }
 
-/// Every line `rsandbox` sent that journald holds, oldest first.
-fn journal_notes() -> Vec<Noted> {
+/// Every line that journald holds of the process `sender`, oldest first. It
+/// has the number from the kernel, however late it was in looking.
+fn journal_notes(sender: &str) -> Vec<Noted> {
     let read = Command::new("journalctl")
-        .args(["-o", "verbose", "--no-pager", "-q", "_COMM=rsandbox"])
+        .args([
+            "-o",
+            "verbose",
+            "--no-pager",
+            "-q",
+            &format!("_PID={sender}"),
+        ])
         .output()
         .expect("journalctl runs");
     let shown = String::from_utf8_lossy(&read.stdout).into_owned();
@@ -3343,7 +3819,15 @@ fn a_line_is_sent_to_journald_as_a_copy() {
     let many: Vec<String> = (0..60)
         .flat_map(|n| vec!["--env".to_string(), format!("V{n:02}={}", "v".repeat(20))])
         .collect();
-    for long in [false, true] {
+    // Journald reads of the sender in `/proc` when it gets round to the line,
+    // and a busy one does so after the launcher has gone. What it has from the
+    // kernel is always there; for the rest the line is sent again.
+    let mut in_time = [false, false];
+    for attempt in 0..20 {
+        let long = attempt % 2 == 1;
+        if in_time[usize::from(long)] {
+            continue;
+        }
         let mut args = chain(&[
             system(),
             list(&[
@@ -3379,12 +3863,12 @@ fn a_line_is_sent_to_journald_as_a_copy() {
             .unwrap()
             .to_string();
         let found = wait_until(10, || {
-            journal_notes()
+            journal_notes(&launcher)
                 .iter()
                 .any(|noted| noted.message.contains(&cell))
         });
         assert!(found, "journald holds no line about the cell {cell}");
-        let note = journal_notes()
+        let note = journal_notes(&launcher)
             .into_iter()
             .find(|noted| noted.message.contains(&cell))
             .unwrap();
@@ -3400,23 +3884,26 @@ fn a_line_is_sent_to_journald_as_a_copy() {
             assert_eq!(message, in_the_record, "the journal holds another line");
             assert_eq!(sha256(message.as_bytes()), digest);
         }
-        // What journald notes of the sender it has from the kernel and from
-        // `/proc`, and nothing here forges it: the one that sent the line is
-        // the launcher the record names, and its command line, found in the
-        // moment it stayed, says nothing of the cell.
+        // Nothing here forges what journald notes of the sender: the one that
+        // sent the line is the launcher the record names, and its command
+        // line, where it was still there to be found, says nothing of the
+        // cell.
         assert_eq!(note.field("_UID"), Some(uid().to_string()), "{note:?}");
         assert_eq!(note.field("_PID"), Some(launcher), "{note:?}");
-        assert_eq!(
-            note.field("_CMDLINE"),
-            Some("rsandbox run".to_string()),
-            "{note:?}"
-        );
-        assert!(
-            note.field("_EXE")
-                .is_some_and(|exe| exe.ends_with("/rsandbox")),
-            "{note:?}"
-        );
+        let (shown, program) = (note.field("_CMDLINE"), note.field("_EXE"));
+        if let Some(shown) = &shown {
+            assert_eq!(shown, "rsandbox run", "{note:?}");
+        }
+        if let Some(program) = &program {
+            assert!(program.ends_with("/rsandbox"), "{note:?}");
+        }
+        in_time[usize::from(long)] = shown.is_some() && program.is_some();
     }
+    assert_eq!(
+        in_time,
+        [true, true],
+        "journald never found the launcher that sent a line"
+    );
 }
 
 #[test]
@@ -3424,7 +3911,7 @@ fn no_process_shows_what_a_cell_was_given() {
     if unavailable().is_some() {
         return;
     }
-    let marker = "SWORDFISH-7f3a-given-to-no-one";
+    let marker = &format!("SWORDFISH-{}-given-to-no-one", std::process::id());
     let child = run(&chain(&[
         system(),
         list(&[

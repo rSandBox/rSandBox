@@ -58,7 +58,11 @@ What it gives an agent platform:
 - **Containment by default.** A cell sees an empty root plus its grants.
   No network unless granted. Nothing inherited except the standard streams.
 - **Two independent locks and a filter.** Read-only mounts *and* Landlock
-  enforce every grant, so a bug in one still leaves the other. A seccomp
+  enforce every grant, so a bug in one still leaves the other. Two
+  exceptions, where the read-only mount alone holds a grant: Landlock has no
+  rule for a file's mode, owner, times or extended attributes; and it cannot
+  make a directory stricter than one it is in, so a read-only grant inside a
+  writable one (`--rw . --ro ./.git`) is writable as far as Landlock knows. A seccomp
   filter refuses the calls that could change the view (mount, new namespaces,
   kernel modules, `io_uring`, `bpf` and others), and the two `ioctl` requests
   that type into a terminal (`TIOCSTI`, `TIOCLINUX`), so a cell cannot put a
@@ -97,7 +101,7 @@ graphical interface.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 321 tests; every input reader fuzzed (nine targets) on every pull
+- 334 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
 Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on crates.io.
@@ -195,7 +199,8 @@ Rules that keep a grant meaning one thing:
 - **Nothing is mounted through a host symlink.** On merged-`/usr` systems the
   `/bin → usr/bin` link is kept.
 - **Read-only means read-only for everything.** Files cannot be written,
-  created, removed or renamed. Device files inside a granted directory are
+  created, removed or renamed, and their mode, owner, times and extended
+  attributes cannot be changed. Device files inside a granted directory are
   inert; a device works only when granted by itself (`--rw /dev/ttyUSB0`).
   Sockets inside a read-only grant are closed: by the kernel on Landlock ABI 9
   and later (Linux 7.1), and on every kernel for well-known sockets by name
@@ -248,6 +253,8 @@ Before connecting, the gate checks that:
 - a name no rule covers is refused **without** being looked up, so no resolver
   learns what the cell asked for;
 - an address needs a rule for its range, and a name rule grants no address;
+  an IPv4 address written as IPv6 (`::ffff:169.254.169.254`, `64:ff9b::…`)
+  needs a rule for the IPv4 address, so `[::/0]` grants no IPv4 address;
 - a granted public name that resolves to a private, loopback or metadata
   address is refused, unless that range is granted too;
 - over plain HTTP, `Host` matches the destination requested;
@@ -506,7 +513,8 @@ checked, is in [docs/integrations.md](docs/integrations.md).
 
 - **`--time SECONDS`** is the longest a cell may live. At the end the command
   gets `TERM`, then `KILL` ten seconds later; the exit is `124`.
-- **`--pids N`** bounds processes and threads (Linux 5.14+).
+- **`--pids N`** bounds processes and threads (Linux 5.14+). The kernel holds
+  no such limit against the host's root, so it is refused to root.
 - **`--memory SIZE`** bounds what the cell may hold in memory: what its
   processes allocate, the files of its tmpfs and its page cache, with no swap
   beyond it. A cell that needs more is ended, all of it, and its result line

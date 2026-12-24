@@ -281,6 +281,7 @@ pub enum Point {
     Landlock,
     Seccomp,
     CommandDirectory,
+    Capabilities,
     ProcessLimit,
     CloseInherited,
     Dumpable,
@@ -290,7 +291,7 @@ pub enum Point {
 
 impl Point {
     /// Every step, in the order a cell is built in.
-    pub const ALL: [Point; 26] = [
+    pub const ALL: [Point; 27] = [
         Point::Namespaces,
         Point::MapIds,
         Point::Hostname,
@@ -312,6 +313,7 @@ impl Point {
         Point::Landlock,
         Point::Seccomp,
         Point::CommandDirectory,
+        Point::Capabilities,
         Point::ProcessLimit,
         Point::CloseInherited,
         Point::Dumpable,
@@ -343,6 +345,7 @@ impl Point {
             Point::Landlock => "landlock",
             Point::Seccomp => "seccomp",
             Point::CommandDirectory => "command-directory",
+            Point::Capabilities => "capabilities",
             Point::ProcessLimit => "process-limit",
             Point::CloseInherited => "close-inherited",
             Point::Dumpable => "dumpable",
@@ -1254,13 +1257,29 @@ fn read_news(news: OwnedFd) -> io::Result<(Option<u64>, Option<String>)> {
     let mut news = std::fs::File::from(news);
     let mut said = Vec::new();
     news.read_to_end(&mut said)?;
-    let started =
-        (said.len() >= 8).then(|| u64::from_le_bytes(said[..8].try_into().unwrap_or([0; 8])));
-    let failure = (said.len() > 8 && said[8] == FAILED)
-        .then(|| String::from_utf8_lossy(&said[9..]).into_owned());
-    Ok((started, failure))
+    Ok(understood(&said))
 }
 
+/// The two parts of the news, each behind its mark: a cell that could not be
+/// built says the second and never the first.
+fn understood(said: &[u8]) -> (Option<u64>, Option<String>) {
+    let (started, rest) = match said.split_first() {
+        Some((&STARTED, rest)) => match rest.split_first_chunk::<8>() {
+            Some((at, rest)) => (Some(u64::from_le_bytes(*at)), rest),
+            None => (None, &[][..]),
+        },
+        _ => (None, said),
+    };
+    let failure = match rest.split_first() {
+        Some((&FAILED, why)) => Some(String::from_utf8_lossy(why).into_owned()),
+        _ => None,
+    };
+    (started, failure)
+}
+
+/// The mark of the moment the command starts on the launcher's pipe, before
+/// that moment.
+const STARTED: u8 = b'S';
 /// The mark of a failure on the launcher's pipe, before the sentence of it.
 const FAILED: u8 = b'F';
 /// The most of a sentence that is carried: a line stays a line.
@@ -1537,8 +1556,9 @@ fn init(
     // Said before the fork. The pipe closes itself when the command is run:
     // the command inherits nothing of it, while the process about to run it
     // can still say why it could not.
-    let started = now();
-    let _ = news.write_all(&started.to_le_bytes());
+    let mut started = [STARTED; 9];
+    started[1..].copy_from_slice(&now().to_le_bytes());
+    let _ = news.write_all(&started);
     let payload = match sys::fork() {
         Ok(sys::Fork::Child) => payload(plan, command, news),
         Ok(sys::Fork::Parent(payload)) => payload,
@@ -1880,7 +1900,11 @@ fn payload(plan: &Plan, command: &[OsString], news: &mut std::fs::File) -> ! {
             ),
         );
     }
-    let ready = test_point(Point::ProcessLimit)
+    // Nobody has a capability in a cell. The `exec` below takes them from
+    // anyone but root, and from root too with none left to give.
+    let ready = test_point(Point::Capabilities)
+        .and_then(|()| sys::drop_capability_bounds())
+        .and_then(|()| test_point(Point::ProcessLimit))
         .and_then(|()| limit_processes(plan))
         .and_then(|()| test_point(Point::CloseInherited))
         // Close everything but the standard streams: nothing of the launcher's
@@ -2860,12 +2884,41 @@ fn lowest_listenable_port() -> u16 {
         .unwrap_or(0)
 }
 
+/// Whether the kernel may know `uid` as the root of the host, by the `map` of
+/// this user namespace (`/proc/self/uid_map`): it is mapped to 0 outside. In a
+/// namespace inside another that 0 may be somebody else further out, which
+/// cannot be seen from here.
+fn may_be_the_hosts_root(uid: u32, map: &str) -> bool {
+    map.lines().any(|line| {
+        let mut numbers = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) =
+            (numbers.next(), numbers.next(), numbers.next())
+        else {
+            return false;
+        };
+        inside == uid && outside == 0 && count > 0
+    })
+}
+
 impl Plan {
     pub(crate) fn resolve(spec: &Spec) -> io::Result<Plan> {
         if spec.max_processes > 0 && !sys::kernel_version().is_some_and(|v| v >= (5, 14)) {
             return Err(io::Error::other(
                 "--pids needs Linux 5.14 or later: older kernels count every \
                  process this user runs on the whole system, not only the cell's",
+            ));
+        }
+        // The kernel lets the host's root start as many as it likes, whatever
+        // the limit and whatever capabilities are left to it.
+        if spec.max_processes > 0
+            && std::fs::read_to_string("/proc/self/uid_map").map_or(sys::real_uid() == 0, |map| {
+                may_be_the_hosts_root(sys::real_uid(), &map)
+            })
+        {
+            return Err(io::Error::other(
+                "a limit of processes (--pids, or a profile's) is not kept for root: the \
+                 kernel holds every user to it but the host's root. Start rsandbox as \
+                 another user, or a cell without that limit",
             ));
         }
         let mut grants = Vec::new();
@@ -3391,6 +3444,48 @@ mod tests {
 
     fn words(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_hosts_root_is_known_by_the_map_of_ids() {
+        for (uid, map, root) in [
+            // The host's own namespace, and a container that shares it.
+            (0, "         0          0 4294967295\n", true),
+            (1000, "         0          0 4294967295\n", false),
+            // Root of a namespace a user made, or of a container whose ids
+            // are another range of the host's.
+            (0, "0 1000 1\n", false),
+            (0, "0 100000 65536\n", false),
+            // Root under another name, and one among several ranges.
+            (1000, "1000 0 1\n", true),
+            (1, "0 1000 1\n1 0 1\n2 100000 65536\n", true),
+            (0, "0 1000 1\n1 0 1\n", false),
+            // Nothing that names it.
+            (0, "", false),
+            (0, "0 0\n", false),
+            (0, "0 0 0\n", false),
+        ] {
+            assert_eq!(may_be_the_hosts_root(uid, map), root, "{uid} in {map:?}");
+        }
+    }
+
+    #[test]
+    fn the_news_of_a_cell_is_what_was_said() {
+        let at = 123_456_789u64;
+        let started = [&[STARTED][..], &at.to_le_bytes()].concat();
+        let failed = |why: &str| [&[FAILED][..], why.as_bytes()].concat();
+        // Longer than a moment, and a second mark where one would end.
+        let why = "Fannot Fuild FFFF: attaching the grants";
+        assert_eq!(understood(&[]), (None, None));
+        assert_eq!(understood(&started), (Some(at), None));
+        assert_eq!(understood(&failed(why)), (None, Some(why.to_string())));
+        assert_eq!(understood(&failed("")), (None, Some(String::new())));
+        assert_eq!(
+            understood(&[&started[..], &failed(why)].concat()),
+            (Some(at), Some(why.to_string()))
+        );
+        // Cut short, it says nothing that was not said.
+        assert_eq!(understood(&started[..5]), (None, None));
     }
 
     #[test]

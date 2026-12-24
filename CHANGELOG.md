@@ -6,6 +6,80 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## Unreleased
+
+### Fixed
+
+* **The gate: a grant of IPv6 reached IPv4 in disguise.** A rule for an
+  IPv6 range was matched against an address as it was written. So
+  `--reach '[::/0]'` also matched `::ffff:127.0.0.1` and
+  `::ffff:169.254.169.254`, and a socket made to either goes to the IPv4
+  address: the host's loopback, or a cloud's metadata on the web ports. An
+  address that carries an IPv4 one (mapped, or under NAT64's `64:ff9b::/96`)
+  is now named only by a rule for the IPv4 address, or by a rule written for
+  the space that carries it (`[::ffff:10.0.0.0/104]`, `[64:ff9b::/96]`).
+  Rules of IPv4, names, and IPv6 rules that do not cover these spaces are
+  unchanged. Whether a rule reaches the host's loopback, which decides what
+  `NO_PROXY` names, is judged the same way. Found by the audit below; a live
+  test reaches the host's loopback the old way and is refused, and the gate's
+  fuzz target holds the rule over any rule it reads.
+* **A command started by root kept its capabilities.** Where `rsandbox run`
+  was itself started by root, as in a container, the kernel gave the command
+  every capability back at its `exec`, over the namespaces of its own cell.
+  The documents say it has none. The mounts, Landlock and the system-call
+  filter held all the same: it could not mount, change a read-only grant or
+  make a namespace. It could change the network and the hostname of the cell,
+  and so reach code of the kernel that a cell is there to keep out of reach.
+  The command now has none, whoever starts it, and can gain none. A cell
+  started by any other user never had them. rSandBox is still not meant to be
+  run as root.
+* **`--pids` did nothing where root started the cell.** The kernel holds every
+  user to that limit but the host's root, a container's included where its ids
+  are the host's. A cell with a limit of processes, `--pids` or a profile's, is
+  now refused there, with a sentence, as it was already on a kernel too old for
+  the limit. Before, it ran with no limit and its line said it had one.
+* **A cell that could not be built was recorded as a command that exited.**
+  When the building failed after the launcher had forked (a grant that is to
+  be where a file is in the way, say), the line of `--result` and the entry in
+  the record said `exit` with code 125, no `error`, and a `build_ms` of 74
+  years. Nothing had run, and both now say so: `failed`, with the
+  sentence, and no code. What came on the error output, and the exit code of
+  `rsandbox run`, were right and are unchanged. Records written before keep
+  what they say: an entry of 0.2.0 or earlier that `ended` with `exit` and
+  `code` 125, and whose `build_ms` is above 2,000,000,000,000, is of a cell that
+  was never built.
+
+### Tested
+
+* **Every call the filter refuses, from inside a cell.** Before, the filter's
+  refusals (but for `unshare`, x32, unused numbers, `TIOCSTI` and the
+  socket rules) were tested on its program alone. Now each of the 47 refused
+  calls is made for real in a cell, with arguments that make nothing, and
+  gets the filter's answer. With only the filter off they are made again
+  and the kernel answers each itself, and not as the filter does, so the
+  refusals are shown to be the filter's. Among them: the mount family, a
+  `clone` asking for each namespace, `clone3`, `setns`, `bpf`,
+  `perf_event_open`, `userfaultfd`, the keyring and `io_uring`. A unit test
+  fails if a call the filter refuses is left out of the list.
+* **A 32-bit call from a 64-bit cell.** `getpid` made by `int 0x80` kills the
+  cell with `SIGSYS`; with only the filter off it answers.
+* **Every change to a read-only grant, one lock at a time.** A write,
+  cutting a file by its path, opening it again for writing through
+  `/proc/self/fd`, making a file, a directory, a hard link (beside it and
+  under another directory) or a symbolic link, moving, renaming, removing:
+  each is refused with every lock on, with the mounts alone and with
+  Landlock alone, and each goes through with neither, so the test sees it.
+* **Where only one lock holds a read-only grant.** The audit found two
+  places, and the README said "a bug in one still leaves the other" of
+  every grant. In a read-only grant, a file's mode, owner, times and
+  extended attributes are held by the read-only mount alone: Landlock has no
+  rule for them. And a read-only grant inside a writable one
+  (`--rw . --ro ./.git`) is held by the mount alone: Landlock gives a path
+  the rights of every rule above it, and cannot make a directory stricter
+  than one it is in. Both are now said in the README, the threat model and
+  the architecture, and tested. Each test fails if Landlock comes to hold
+  them, so that the documents change with it.
+
 ## 0.2.0
 
 21 December 2026. The release that turns rSandBox from a cell launcher into

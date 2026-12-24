@@ -365,7 +365,7 @@ impl Rules {
                 address, prefix, ..
             } => local
                 .iter()
-                .any(|local| in_range(*address, *prefix, *local)),
+                .any(|local| range_names(*address, *prefix, *local)),
         })
     }
 
@@ -381,21 +381,20 @@ impl Rules {
     /// cell that may reach a name would reach every address there is by
     /// asking for one of them.
     ///
-    /// An address that carries one of the fourth version is named by a rule
-    /// for the range it is written in, or for the range of the one it
-    /// carries: the connection goes to that address in the end.
+    /// An address that carries one of the fourth version, mapped or under
+    /// the well-known prefix of NAT64, is named by a rule for the one it
+    /// carries: the connection goes to that address in the end. A rule of the
+    /// sixth version names it only where the rule is written for the space
+    /// that carries it, as `[::ffff:10.0.0.0/104]` or `[64:ff9b::/96]` is. A
+    /// wider range, as `[::/0]`, grants addresses of the sixth version, and
+    /// the fourth's in their disguise are not among them: else a rule for
+    /// every address of the sixth would reach the host's loopback and the
+    /// metadata of its cloud as `::ffff:127.0.0.1` and
+    /// `::ffff:169.254.169.254`.
     pub fn names_address(&self, address: IpAddr, port: u16) -> bool {
-        self.names(address, port)
-            || carried(address).is_some_and(|carried| self.names(carried, port))
-    }
-
-    /// Whether a rule of a range names `address` as it is written.
-    fn names(&self, address: IpAddr, port: u16) -> bool {
         self.0.iter().any(|rule| {
             matches!(rule, Rule::Net { address: net, prefix, ports }
-                if same_family(*net, address)
-                    && in_range(*net, *prefix, address)
-                    && ports.holds(port))
+                if ports.holds(port) && range_names(*net, *prefix, address))
         })
     }
 
@@ -432,6 +431,26 @@ fn flattened(address: IpAddr) -> IpAddr {
         IpAddr::V6(six) => six.to_ipv4_mapped().map_or(address, IpAddr::V4),
         four => four,
     }
+}
+
+/// Whether the range `net`/`prefix` of a rule names `address`, whatever the
+/// port: as [`Rules::names_address`] says. An address that carries one of the
+/// fourth version is named by a range of the fourth that holds the one it
+/// carries, or by a range of the sixth written inside the space that
+/// carries it, and by no wider range of the sixth.
+fn range_names(net: IpAddr, prefix: u8, address: IpAddr) -> bool {
+    let Some(four) = carried(address) else {
+        return same_family(net, address) && in_range(net, prefix, address);
+    };
+    let carrier = if flattened(address) == four {
+        MAPPED
+    } else {
+        CARRIES_V4
+    };
+    (same_family(net, four) && in_range(net, prefix, four))
+        || (prefix >= carrier.1
+            && in_range(IpAddr::V6(carrier.0), carrier.1, net)
+            && in_range(net, prefix, address))
 }
 
 fn same_family(one: IpAddr, other: IpAddr) -> bool {
@@ -505,6 +524,10 @@ const NOT_PUBLIC_V6: [(Ipv6Addr, u8); 14] = [
     (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
     (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
 ];
+
+/// The addresses of the sixth version mapped to those of the fourth,
+/// ::ffff:0:0/96: a socket made to one is made to the one it carries.
+const MAPPED: (Ipv6Addr, u8) = (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96);
 
 /// The well-known prefix of NAT64, 64:ff9b::/96: an address under it carries
 /// an address of the fourth version in its last four bytes, and a translator
@@ -3849,6 +3872,49 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_of_the_sixth_version_holds_none_of_the_fourth_in_its_disguise() {
+        // Every address of the sixth version, on the web's ports: those of
+        // the sixth, the loopback among them, as asked.
+        let six = rules(&["[::/0]"]);
+        assert!(six.names_address(address("2606:4700:4700::1111"), 443));
+        assert!(six.names_address(address("::1"), 80));
+        // And not the fourth, however it is put in the sixth: the host's
+        // loopback, its network and the metadata of its cloud are each
+        // reached by a socket made to one of these. A rule of the fourth
+        // version names them, or one written for the space that carries them.
+        for disguised in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(!six.names_address(address(disguised), 80), "{disguised}");
+            assert!(!six.takes_resolved(address(disguised), 80), "{disguised}");
+        }
+        // A public one is not named either; a name may still resolve to it.
+        assert!(!six.names_address(address("::ffff:8.8.8.8"), 80));
+        assert!(six.takes_resolved(address("::ffff:8.8.8.8"), 80));
+        assert!(!rules(&["[::/1]:80"]).names_address(address("::ffff:127.0.0.1"), 80));
+        assert!(!rules(&["[::/64]:80"]).names_address(address("::ffff:127.0.0.1"), 80));
+        assert!(!rules(&["[64:ff9b::/32]"]).names_address(address("64:ff9b::a9fe:a9fe"), 80));
+        // Written for the space that carries them, a rule names them there.
+        let mapped = rules(&["[::ffff:10.0.0.0/104]:5432"]);
+        assert!(mapped.names_address(address("::ffff:10.1.2.3"), 5432));
+        assert!(!mapped.names_address(address("::ffff:11.1.2.3"), 5432));
+        assert!(!mapped.names_address(address("64:ff9b::a01:203"), 5432));
+        let translated = rules(&["[64:ff9b::/96]"]);
+        assert!(translated.names_address(address("64:ff9b::808:808"), 443));
+        assert!(!translated.names_address(address("::ffff:8.8.8.8"), 443));
+        // And a rule of the fourth names each that carries an address of its own.
+        let four = rules(&["127.0.0.1:8080"]);
+        assert_eq!(address("::ffff:0:0"), IpAddr::V6(MAPPED.0));
+        assert!(four.names_address(address("::ffff:127.0.0.1"), 8080));
+        assert!(four.names_address(address("64:ff9b::7f00:1"), 8080));
+        assert!(!four.names_address(address("::ffff:127.0.0.2"), 8080));
+    }
+
+    #[test]
     fn what_a_granted_name_resolves_to_is_taken_only_where_public_or_granted() {
         let none = Rules::default();
         assert!(none.takes_resolved(address("8.8.8.8"), 443));
@@ -5370,12 +5436,15 @@ mod scenes {
         );
     }
 
-    #[test]
-    fn the_gate_holds_so_many_connections_at_once_and_no_more() {
+    /// More programs than there are places for connect to a gate, and every one
+    /// says half of a greeting. Then each place runs out of time in its turn.
+    /// The most that were held at once, and what the gate told at the end.
+    ///
+    /// `None` where the machine stood still for as long as a connection has: one
+    /// that was only just taken runs out of time then before it is read. It said
+    /// nothing, so it has no line, and the lines do not count the programs.
+    fn all_places_taken(asked: usize) -> Option<(usize, Told)> {
         let mut opened = opened(&["127.0.0.1:9"], false);
-        // More programs than there are places for, and every one says half
-        // of a greeting: each is refused in its turn, and has a line.
-        let asked = AT_ONCE + 40;
         let port = opened.port;
         let connected = Arc::new(AtomicBool::new(false));
         let said = Arc::clone(&connected);
@@ -5392,26 +5461,35 @@ mod scenes {
                 assert!(all(side).is_empty());
             }
         });
-        // While the programs connect, no place runs out of time: how fast
+        let mut most = 0;
+        let mut stood_still = false;
+        // One turn of the gate. No place runs out of time by itself: how fast
         // the machine is does not say how many places there are.
-        fn hold(gate: &mut Gate) {
+        let mut turn = |gate: &mut Gate| {
+            let began = Instant::now();
+            gate.wait().unwrap();
             for connection in &mut gate.open {
                 connection.deadline = u64::MAX;
             }
-        }
+            most = most.max(gate.open.len());
+            stood_still |= began.elapsed() >= Duration::from_nanos(LIMIT);
+            stood_still
+        };
         let began = Instant::now();
-        let mut most = 0;
-        while !(connected.load(Ordering::SeqCst) && opened.gate.open.len() == AT_ONCE) {
+        let full = |gate: &Gate| connected.load(Ordering::SeqCst) && gate.open.len() >= AT_ONCE;
+        while !full(&opened.gate) {
             assert!(
                 began.elapsed() < Duration::from_secs(60),
                 "{} of {asked} taken",
                 opened.gate.open.len()
             );
-            opened.gate.wait().unwrap();
-            hold(&mut opened.gate);
-            most = most.max(opened.gate.open.len());
+            if turn(&mut opened.gate) {
+                // Its programs see their other side go, each in its own way.
+                drop(opened);
+                let _ = programs.join();
+                return None;
+            }
         }
-        assert!(most <= AT_ONCE, "{most}");
         // Nothing ended while the places were taken, and nothing is taken
         // from the listener until one is free.
         assert_eq!(opened.gate.told().connections, 0);
@@ -5419,8 +5497,12 @@ mod scenes {
         // is up: the program next in line on the listener is taken to it.
         // Only one whose greeting was read is made to: one that said nothing
         // has no line, and is not what is counted here.
-        while !opened.gate.open.is_empty() {
-            assert!(began.elapsed() < Duration::from_secs(60));
+        while opened.gate.told().connections < asked as u64 {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{:?}",
+                opened.gate.told()
+            );
             if let Some(at) = opened
                 .gate
                 .open
@@ -5429,14 +5511,31 @@ mod scenes {
             {
                 opened.gate.open[at].deadline = 0;
             }
-            opened.gate.wait().unwrap();
-            hold(&mut opened.gate);
-            most = most.max(opened.gate.open.len());
+            if opened.gate.open.is_empty() {
+                // One that found the listener full is a second or more in
+                // coming. The gate waits for it; this one only wakes the gate.
+                thread::sleep(Duration::from_millis(20));
+                drop(TcpStream::connect(("127.0.0.1", port)));
+            }
+            if turn(&mut opened.gate) {
+                drop(opened);
+                let _ = programs.join();
+                return None;
+            }
         }
         programs.join().unwrap();
+        Some((most, opened.gate.told()))
+    }
+
+    #[test]
+    fn the_gate_holds_so_many_connections_at_once_and_no_more() {
+        let asked = AT_ONCE + 40;
+        let (most, told) = (0..20)
+            .find_map(|_| all_places_taken(asked))
+            .expect("the machine stood still for a second in each of twenty tries");
         assert_eq!(most, AT_ONCE);
-        assert_eq!(opened.gate.told().connections, asked as u64);
-        assert_eq!(opened.gate.told().refused, asked as u64);
+        assert_eq!(told.connections, asked as u64);
+        assert_eq!(told.refused, asked as u64);
     }
 
     #[test]
@@ -5503,6 +5602,14 @@ mod scenes {
         assert!(rules(&["[::ffff:127.0.0.1]:8080"]).reaches_loopback());
         assert!(rules(&["[64:ff9b::7f00:1]"]).reaches_loopback());
         assert!(!rules(&["[::ffff:127.0.0.2]"]).reaches_loopback());
+        // A range of the sixth version wider than the space that carries the
+        // fourth reaches the loopback of the fourth in neither form: it is as
+        // the gate judges it.
+        assert!(!rules(&["[::ffff:0:0/95]"]).reaches_loopback());
+        assert!(!rules(&["[64:ff9b::/95]"]).reaches_loopback());
+        assert!(rules(&["[::ffff:0:0/96]"]).reaches_loopback());
+        assert!(rules(&["[64:ff9b::/96]"]).reaches_loopback());
+        assert!(rules(&["[::/0]"]).reaches_loopback());
     }
 
     #[test]

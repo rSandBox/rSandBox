@@ -203,6 +203,32 @@ fn hosts_running(needle: &[u8]) -> Vec<u32> {
     found
 }
 
+/// What tells a check of this run from the same check of another run of the
+/// suite on this host: its last argument, which the check leaves alone.
+fn mark() -> String {
+    format!("mark={}", std::process::id())
+}
+
+/// The programs that resolve a name and have no launcher any more. Those of
+/// another test, or of another run of the suite, have theirs.
+fn resolvers_left_alone() -> Vec<u32> {
+    let shown = |process: u32| std::fs::read(format!("/proc/{process}/cmdline"));
+    hosts_running(&needle(&["__resolve"]))
+        .into_iter()
+        .filter(|resolver| {
+            std::fs::read_to_string(format!("/proc/{resolver}/status"))
+                .ok()
+                .and_then(|status| {
+                    let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+                    parent.trim().parse::<u32>().ok()
+                })
+                .is_some_and(|parent| {
+                    !shown(parent).is_ok_and(|line| line.starts_with(b"rsandbox run\0"))
+                })
+        })
+        .collect()
+}
+
 /// The bytes of a `/proc` command line that tell a process from every other.
 fn needle(parts: &[&str]) -> Vec<u8> {
     let mut needle = Vec::new();
@@ -687,6 +713,63 @@ fn a_name_is_looked_up_only_where_a_rule_names_it_and_reached_only_where_granted
 }
 
 #[test]
+fn a_grant_of_every_address_of_the_sixth_version_does_not_reach_the_fourth_in_disguise() {
+    if unavailable().is_some() {
+        return;
+    }
+    let host = Host::start();
+    let port = host.port.to_string();
+    let had = host.taken();
+    // Every address of the sixth version, on the host's port. A socket made
+    // to `::ffff:127.0.0.1` is made to 127.0.0.1, so a rule judged by how
+    // the address is written would reach the host's loopback through it.
+    for disguised in ["::ffff:127.0.0.1", "::ffff:7f00:1"] {
+        let ran = checking(
+            &["--reach", &format!("[::/0]:{port}")],
+            "gate-connect",
+            &[&format!("[{disguised}]:{port}")],
+        )
+        .output();
+        let said = note(&ran, "gate-connect");
+        assert!(
+            said.starts_with("status=HTTP/1.1 403 Forbidden"),
+            "{disguised}: {said}"
+        );
+    }
+    // Nor the metadata of a cloud, on the web's ports: refused before any
+    // connection is tried.
+    let ran = checking(
+        &["--reach", "[::/0]"],
+        "gate-connect",
+        &["[::ffff:169.254.169.254]:80"],
+    )
+    .output();
+    let said = note(&ran, "gate-connect");
+    assert!(said.starts_with("status=HTTP/1.1 403 Forbidden"), "{said}");
+    assert_eq!(host.taken(), had, "the loopback was reached in disguise");
+    // Granted as the address of the fourth version it is, it is reached in
+    // either form; and so where a rule is written for the mapped space.
+    for rule in [
+        format!("127.0.0.1:{port}"),
+        format!("[::ffff:127.0.0.0/104]:{port}"),
+    ] {
+        let ran = checking(
+            &["--reach", &rule],
+            "gate-connect",
+            &[&format!("[::ffff:127.0.0.1]:{port}")],
+        )
+        .output();
+        let said = note(&ran, "gate-connect");
+        assert!(
+            said.starts_with("status=HTTP/1.1 200 Connection established"),
+            "{rule}: {said}"
+        );
+        assert!(said.ends_with("from the host"), "{rule}: {said}");
+    }
+    assert_eq!(host.taken() - had, 2);
+}
+
+#[test]
 fn a_line_is_kept_for_each_connection_and_the_chain_is_whole() {
     if unavailable().is_some() {
         return;
@@ -859,15 +942,14 @@ fn the_lines_of_connections_go_to_journald_as_well() {
         .map(str::to_string)
         .collect();
     assert_eq!(lines.len(), 5, "{lines:?}");
-    let cell = serde_json::from_str::<serde_json::Value>(&lines[4]).expect("a line of the record")
-        ["cell"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let last: serde_json::Value = serde_json::from_str(&lines[4]).expect("a line of the record");
+    let cell = last["cell"].as_str().unwrap().to_string();
+    // It has the sender's number from the kernel, however busy it is.
+    let sender = format!("_PID={}", last["launcher"]["pid"]);
     assert!(
         wait_until(10, || {
             let read = Command::new("journalctl")
-                .args(["-o", "cat", "--no-pager", "-q", "_COMM=rsandbox"])
+                .args(["-o", "cat", "--no-pager", "-q", &sender])
                 .output()
                 .expect("journalctl runs");
             let shown = String::from_utf8_lossy(&read.stdout);
@@ -945,11 +1027,12 @@ fn the_cell_sees_none_of_the_host_s_sockets() {
         listens >= 2,
         "the gate's listeners are not both in the cell's table: {line}"
     );
-    assert!(wait_until(10, || hosts_running(&needle(&[
+    let held = needle(&[
         "__check",
-        "gate-hold"
-    ]))
-    .is_empty()));
+        "gate-hold",
+        &format!("http://127.0.0.1:{port}/hold"),
+    ]);
+    assert!(wait_until(10, || hosts_running(&held).is_empty()));
 }
 
 #[test]
@@ -985,8 +1068,10 @@ fn a_line_that_cannot_be_kept_ends_the_cell() {
         ]),
     ]))
     .piped();
+    let asks = needle(&[&format!("http://127.0.0.1:{port}/")]);
     let mut err = child.stderr.take().expect("the launcher's stderr");
     assert!(cell_up(child.id()), "the cell did not come up");
+    assert_eq!(hosts_running(&asks).len(), 1, "the command is not found");
     std::fs::remove_file(&record).expect("the record was made");
     std::fs::create_dir(&record).expect("a directory in its place");
     let mut said = String::new();
@@ -1012,8 +1097,7 @@ fn a_line_that_cannot_be_kept_ends_the_cell() {
         ran.describe()
     );
     assert!(
-        wait_until(5, || hosts_running(&needle(&["__check", "gate-http"]))
-            .is_empty()),
+        wait_until(5, || hosts_running(&asks).is_empty()),
         "the cell outlived its gate"
     );
     std::fs::remove_dir(&record).expect("the place of the record is free again");
@@ -1107,12 +1191,16 @@ fn killing_the_launcher_ends_the_connections_of_the_gate_and_leaves_nothing() {
         "the other side was held after the launcher was killed"
     );
     assert!(
-        wait_until(5, || hosts_running(&needle(&["__check", "gate-hold"]))
-            .is_empty()),
+        wait_until(5, || hosts_running(&needle(&[
+            "__check",
+            "gate-hold",
+            &format!("http://127.0.0.1:{port}/hold")
+        ]))
+        .is_empty()),
         "the cell outlived its launcher"
     );
     assert!(
-        hosts_running(&needle(&["__resolve"])).is_empty(),
+        resolvers_left_alone().is_empty(),
         "a program that resolves a name outlived the launcher"
     );
 }
@@ -1478,7 +1566,7 @@ fn every_step_of_a_cell_with_a_gate_can_be_broken_and_nothing_stays() {
         let ran = run(&chain(&[
             system(),
             list(&["--reach", "127.0.0.1:9"]),
-            list(&["--", BIN, "__check", "exit", "7"]),
+            list(&["--", BIN, "__check", "exit", "7", &mark()]),
         ]))
         .with_env("RSANDBOX_TEST_FAIL", point)
         .output();
@@ -1490,8 +1578,13 @@ fn every_step_of_a_cell_with_a_gate_can_be_broken_and_nothing_stays() {
             ran.describe()
         );
         assert!(
-            wait_until(5, || hosts_running(&needle(&["__check", "exit"]))
-                .is_empty()),
+            wait_until(5, || hosts_running(&needle(&[
+                "__check",
+                "exit",
+                "7",
+                &mark()
+            ]))
+            .is_empty()),
             "{point}: a process of the cell stayed"
         );
     }

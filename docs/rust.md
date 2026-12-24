@@ -27,15 +27,15 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,221, with 136 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,519 hand-written, with 26 unit tests, and 1,394 generated | 122 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 3,876, 84 tests | none |
-| `tests/gate.rs` | 1,730, 17 tests: the gate, from the outside | none |
+| `rsandbox` | 21,653, with 139 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 3,959 hand-written, with 27 unit tests, and 1,394 generated | 126 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 4,363, 92 tests | none |
+| `tests/gate.rs` | 1,823, 18 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 932 and 458, 15 and 10 tests | none |
 | `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
 | `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
 | `tests/limits.rs` | 212, 7 tests: memory and processor limits, through the binary | none |
-| `fuzz/` | 1,201, nine targets | none |
+| `fuzz/` | 1,233, nine targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
@@ -138,6 +138,23 @@ call. A unit test hands two listeners over a pair and reads their ports at
 the other end; the scenes drive the gate itself, which is where every one of
 these calls is made from, with nothing unsafe in it.
 
+**Three blocks for the tests of the locks.** `call_in_i386_getpid` makes
+`getpid` by `int 0x80`, the instruction of the 32-bit table, in inline
+assembly: no function of the C library makes a call through another table,
+and the test that the filter kills such a call needs one made.
+`set_attribute` is `setxattr`, which the standard library does not have: the
+test that a read-only grant holds a file's extended attributes needs one
+set. `truncate_to` is `truncate`, which cuts a file by its path with no
+descriptor opened for writing, a change that Landlock has a right of its own
+for: the standard library cuts a file only through a descriptor. The
+launcher makes none of the three; `rsandbox __check` makes them in a cell.
+The table says 125.
+
+**The block that takes root's capabilities.** `drop_capability_bounds` empties
+the set of capabilities that an `exec` may take from, one `prctl` with
+`PR_CAPBSET_DROP` for each, in one block. Without it a command started by root,
+as in a container, had every capability over the namespaces of its own cell.
+
 **The lints that hold it.** Workspace-wide: `unsafe_code = "forbid"`,
 `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`,
 `unwrap_used = "warn"`, `expect_used = "warn"`; in the crate of raw calls,
@@ -234,7 +251,9 @@ are for, and the table says 121.
     sentence goes back to the launcher on a pipe of the cell's own, and the
     line of `--result` says `failed`, with it. Until 2026-12-18 the launcher
     could only see the exit code, and wrote `exit` with 125 or 127 as if the
-    command had run.
+    command had run. Until 2026-12-22 it still did where the cell could not
+    be built, for it read the sentence as the moment the command started:
+    the two now come each behind a mark of its own.
 
 ## 4. The generated table
 
