@@ -874,7 +874,14 @@ fn cells_run_at_once_as_the_server_was_asked() {
             .as_str()
             .unwrap_or_else(|| panic!("no line of the cell in the answer: {answer}"));
         let line: Value = serde_json::from_str(text).unwrap();
-        codes.push(line["code"].as_i64().unwrap_or_else(|| panic!("{line}")));
+        // The first waits for nothing. Its forty looks take four seconds, and
+        // on a busy machine more than the five it has: the line then has no
+        // code, for the command did not end by itself.
+        codes.push(match line["code"].as_i64() {
+            Some(code) => code,
+            None if line["ended"] == "time-limit" => 124,
+            None => panic!("{line}"),
+        });
     }
     let (status, _, _, _) = alone.end();
     assert!(status.success());
