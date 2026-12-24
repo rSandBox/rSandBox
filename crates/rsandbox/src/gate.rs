@@ -1357,7 +1357,8 @@ pub enum End {
     /// It was allowed, and did not come to anything.
     Failed(String),
     /// The cell was being ended, and the program's side let go of it: a
-    /// stop was asked for, or the time ran out.
+    /// stop was asked for, or the time ran out. Or the cell had ended, and
+    /// the other side had not.
     Cut,
     /// The program asked for another place on the connection, and the gate
     /// let go of this one for that request: to make a connection to that
@@ -1783,15 +1784,18 @@ impl Gate {
 
     /// End the connection with the cell: the other side is let go of at once,
     /// nothing more is carried, and its line, where one is kept, says the
-    /// cell ended with it open.
+    /// cell ended with it open. Where the other side had ended it already and
+    /// the program was given all of it, there was nothing left to cut: it is
+    /// closed, whether or not the program was seen to close its side.
     fn cut(&mut self, at: usize) -> io::Result<()> {
         let connection = &mut self.open[at];
         stop_working(connection, &mut self.dying);
+        let was_open = !(connection.told_cell && connection.moving.is_none());
         connection.remote = None;
         connection.to_remote.clear();
         connection.to_cell.clear();
         if connection.end.is_none() {
-            connection.end = Some(if connection.is_told() {
+            connection.end = Some(if was_open && connection.is_told() {
                 End::Cut
             } else {
                 End::Done
@@ -5207,6 +5211,37 @@ mod scenes {
         assert_eq!(opened.gate.told().connections, 1);
         // What is ended stays ended: nothing more is taken.
         assert!(TcpStream::connect(("127.0.0.1", opened.port)).is_err());
+    }
+
+    #[test]
+    fn the_cell_ending_cuts_nothing_that_the_other_side_had_ended() {
+        let (port, server) = served(|stream| {
+            let _request = head(stream);
+            stream.write_all(b"all of it").unwrap();
+        });
+        let mut opened = opened(&[&format!("127.0.0.1:{port}")], false);
+        let ask =
+            format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        // It keeps its side open until the line is there, as a program does
+        // whose close the launcher has not come to see when the cell ends.
+        let (written, wait) = std::sync::mpsc::channel::<()>();
+        let program = program(opened.port, move |stream| {
+            stream.write_all(ask.as_bytes()).unwrap();
+            assert_eq!(all(stream), b"all of it");
+            wait.recv().unwrap();
+        });
+        drive(
+            &mut opened.gate,
+            |gate| gate.open.iter().any(|connection| connection.told_cell),
+            "the program told that nothing more comes",
+        );
+        opened.gate.the_cell_ended();
+        let line = line(&opened, 0);
+        written.send(()).unwrap();
+        program.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(line.ended, "closed");
+        assert_eq!(line.received, 9);
     }
 
     #[test]
