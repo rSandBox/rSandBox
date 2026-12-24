@@ -166,6 +166,65 @@ fn the_cells_cgroup_is_gone_when_it_has_ended() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// What `sh` runs in a scope of its own for the test below: `$1` is the
+/// launcher, `$2` a path for a FIFO. It divides the scope, puts a launcher
+/// alone in one half, and gives the cell's cgroup a process that stays a
+/// second longer than the cell, whose command ends when the FIFO is closed.
+const A_PROCESS_THAT_STAYS: &str = r#"
+set -eu
+here=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
+mkdir "$here/us" "$here/them"
+echo $$ > "$here/us/cgroup.procs"
+echo +memory > "$here/cgroup.subtree_control"
+mkfifo "$2"
+sh -c 'echo $$ > "$0/cgroup.procs"; exec "$@"' "$here/them" \
+    "$1" run --ro /usr --memory 64M -- /bin/cat < "$2" &
+launcher=$!
+exec 9> "$2"
+cell=
+tries=0
+while [ -z "$cell" ] && [ $tries -lt 1000 ]; do
+    for found in "$here"/them/cell-*; do [ -d "$found" ] && cell=$found; done
+    tries=$((tries + 1))
+    sleep 0.01
+done
+[ -n "$cell" ] || { echo "no cell"; exit 1; }
+sleep 1 9>&- &
+echo $! > "$cell/cgroup.procs"
+exec 9>&-
+wait $launcher
+[ -d "$cell" ] && echo left || echo gone
+"#;
+
+#[test]
+fn the_cells_cgroup_goes_where_its_last_process_takes_its_time() {
+    if !available() {
+        return;
+    }
+    if !Path::new("/usr/bin/systemd-run").exists() {
+        eprintln!("skipped: no systemd-run here, to have a cgroup that outlives a launcher");
+        return;
+    }
+    // The kernel removes no cgroup with a process in it. One that it ended,
+    // for memory say, is in it until it has given back what it held.
+    let scratch = Scratch::new("stays");
+    // In a file: systemd-run would read a `$$` among its arguments as a `$`.
+    std::fs::write(scratch.path("script"), A_PROCESS_THAT_STAYS).unwrap();
+    let out = Command::new("/usr/bin/systemd-run")
+        .args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"])
+        .arg("/bin/sh")
+        .args([&scratch.path("script"), &PathBuf::from(EXE)])
+        .arg(scratch.path("fifo"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "gone\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Every directory called `name` under `dir`, a few levels down.
 fn find(dir: &Path, name: &str, depth: usize, found: &mut Vec<PathBuf>) {
     if depth > 8 {

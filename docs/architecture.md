@@ -797,7 +797,9 @@ makes any namespace, so the cell's cgroup namespace is rooted there: inside,
 When the cell has ended the launcher reads `memory.events`, `memory.peak` and
 `cpu.stat`: an out-of-memory kill makes the result line say `memory-limit`,
 and `memory_peak` and `cpu_time_us` say what the cell used. The cgroup is
-then removed.
+then removed, once the last process is out of it: an out-of-memory kill may end
+the stage first, so the launcher waits for the others, three seconds at the
+most.
 
 Where no cgroup can be had, a cell that asks for a limit is refused with the
 reason, and `rsandbox doctor` says which way applies here (probe `cell
@@ -1171,7 +1173,7 @@ source.
 
 ## 13. How it is tested
 
-334 tests, run in debug and in release builds and one at a time, on
+335 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
