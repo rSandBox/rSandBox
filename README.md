@@ -97,15 +97,17 @@ graphical interface.
 
 ## Status
 
-**Version 0.2.0.** A working prototype, not yet independently audited.
+**Version 0.2.1.** A working prototype, not yet independently audited.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 334 tests; every input reader fuzzed (nine targets) on every pull
+- 335 tests; every input reader fuzzed (nine targets) on every pull
   request and nightly.
 
-Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on crates.io.
-Upgrade with `cargo install --locked rsandbox`. One change needs attention:
+Upgrade from any earlier version with `cargo install --locked rsandbox`.
+0.2.1 fixes bugs of 0.2.0 that let a cell reach or do more than it was
+granted. Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on
+crates.io. From 0.1.x one change needs attention:
 a cell that could reach secrets and also has a way out is now refused unless
 a person approves it ([the exposure guard](#the-exposure-guard)). The
 [changelog](CHANGELOG.md) has the details. Where the project is going, and
@@ -118,14 +120,14 @@ why it does not embed a BSD, is in [docs/direction.md](docs/direction.md).
 ```console
 $ cargo install --locked rsandbox
 $ rsandbox --version
-rsandbox 0.2.0
+rsandbox 0.2.1
 ```
 
 **As a static binary** for x86-64 Linux. Every release is built from its tag
 by the release workflow and attested by GitHub:
 
 ```console
-$ V=0.2.0
+$ V=0.2.1
 $ curl -LO https://github.com/rSandBox/rSandBox/releases/download/v$V/rsandbox-$V-x86_64-unknown-linux-musl.tar.gz
 $ curl -LO https://github.com/rSandBox/rSandBox/releases/download/v$V/SHA256SUMS
 $ sha256sum -c SHA256SUMS

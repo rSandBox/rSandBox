@@ -3,7 +3,7 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-**Status on 21 December 2026: version 0.2.0.** rSandBox is the Research
+**Status on 24 December 2026: version 0.2.1.** rSandBox is the Research
 SandBox: a local layer that runs AI agents, proofs of concept and untrusted
 packages in cells whose reach is set outside the model, and leaves a record
 of every run that someone else can check. In short: **scope outside the
@@ -362,7 +362,9 @@ static binary for x86-64 Linux, built from the tag by the release workflow
 ([changelog](../CHANGELOG.md)). Version 0.1.1 followed the same day, with no
 change to the program. Version 0.2.0 was released on 21 December 2026, with
 the five steps above, the exposure guard and the foundation for security
-research; 0.1.1 was yanked on crates.io the same day. From 0.2.0 on, the release workflow publishes both crates to
+research; 0.1.1 was yanked on crates.io the same day. Version 0.2.1 followed on
+24 December 2026, with the bugs of 0.2.0 that testing its claims in real cells
+found. From 0.2.0 on, the release workflow publishes both crates to
 crates.io from the tag, so a GitHub release and a crates.io version are one
 tree. The suite has not run on machines that are not virtual. Until the bare
 metal, everything here is a prototype, and the documents say so.

@@ -6,7 +6,23 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
-## Unreleased
+## 0.2.1
+
+24 December 2026. A patch release with five bugs of 0.2.0 fixed. Three of them
+let a cell reach or do more than the documents say: a rule for an IPv6 range
+reached the host's own IPv4 services, a command started by root kept its
+capabilities, and a limit of processes did nothing for root. They were found
+by testing what the documents claim in real cells. **0.2.0 is superseded:
+upgrade.**
+
+```console
+$ cargo install --locked rsandbox
+```
+
+Two command lines that ran under 0.2.0 may be refused something now: one with
+`--reach` for a range of IPv6 that relied on it for an IPv4 address, and one
+started by the host's root with `--pids` or a profile (each built-in profile
+limits processes). The entries below say why.
 
 ### Fixed
 
@@ -38,6 +54,10 @@ for macOS.
   are the host's. A cell with a limit of processes, `--pids` or a profile's, is
   now refused there, with a sentence, as it was already on a kernel too old for
   the limit. Before, it ran with no limit and its line said it had one.
+* **The cgroup of a cell that ran out of memory could be left behind.** The
+  kernel may end the process the launcher waits for before the others, and
+  they can take longer to go than the 0.2 seconds the launcher gave them. It
+  now waits up to three.
 * **A cell that could not be built was recorded as a command that exited.**
   When the building failed after the launcher had forked (a grant that is to
   be where a file is in the way, say), the line of `--result` and the entry in
