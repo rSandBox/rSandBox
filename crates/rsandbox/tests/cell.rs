@@ -2152,7 +2152,7 @@ fn a_request_to_stop_is_kept_whenever_it_comes() {
     // From before the launcher listens until the command has run a while: a
     // cell takes milliseconds to build, and more on a busy machine. One that
     // was forgotten would show as a command killed at the end of the grace.
-    let next = std::sync::atomic::AtomicU64::new(0);
+    let next = std::sync::atomic::AtomicU32::new(0);
     let ended = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -2163,7 +2163,7 @@ fn a_request_to_stop_is_kept_whenever_it_comes() {
                         return;
                     }
                     let child = checking(&[], "sleep", &["74"]).piped();
-                    std::thread::sleep(Duration::from_micros(after));
+                    std::thread::sleep(Duration::from_micros(after.into()));
                     stop(child.id(), "TERM");
                     let status = finish(child);
                     ended.lock().unwrap().push((after, status.signal()));
