@@ -2191,6 +2191,38 @@ fn a_command_that_dies_by_signal_is_reported_as_such() {
     }
     let ran = cell(&[], "sigterm", &[]);
     assert_eq!(ran.code(), 128 + 15, "{}", ran.describe());
+    if missing(&["/bin/sh"]).is_some() {
+        return;
+    }
+    // The line about it tells a signal from the number that a command can
+    // give by itself: the exit of the launcher is the same for both.
+    for (script, code, ended_by) in [
+        ("kill -ABRT $$", 134, Some(6)),
+        ("exit 134", 134, None),
+        ("kill -SEGV $$", 139, Some(11)),
+        ("exit 139", 139, None),
+        ("kill -KILL $$", 137, Some(9)),
+        ("exit 137", 137, None),
+        // One that something else died of is not the command's.
+        ("sh -c 'kill -ABRT $$'; exit 134", 134, None),
+    ] {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--result", "2", "--", "/bin/sh", "-c", script]),
+        ]))
+        .output();
+        assert_eq!(ran.code(), code, "{script}: {}", ran.describe());
+        let line = line_of_last(&ran);
+        let said = (
+            &line["ended"],
+            line["code"].as_i64(),
+            line["signal"].as_i64(),
+        );
+        match ended_by {
+            Some(signal) => assert_eq!(said, (&"signal".into(), None, Some(signal)), "{script}"),
+            None => assert_eq!(said, (&"exit".into(), Some(code.into()), None), "{script}"),
+        }
+    }
 }
 
 #[test]

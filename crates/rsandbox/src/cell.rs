@@ -1561,6 +1561,7 @@ fn watch(
         started: command_at,
         failure,
         found,
+        signal: ended_by,
     } = news?;
     line.timed(began, command_at, ended);
     if timed_out.get() {
@@ -1594,16 +1595,21 @@ fn watch(
             Ok((End::BySignal(signal), found))
         }
         sys::Exit::Code(code) => {
+            // The number alone does not say whether the command gave it or a
+            // signal ended the command: `exit 134` and an abort are one there.
+            let ended_by = ended_by.filter(|signal| code == 128 + signal);
             line.ended_in(
                 if watched.made_final {
                     "killed"
                 } else if watched.asked {
                     "stopped"
+                } else if ended_by.is_some() {
+                    "signal"
                 } else {
                     "exit"
                 },
-                Some(code),
-                None,
+                ended_by.is_none().then_some(code),
+                ended_by,
             );
             Ok((End::Code(code as u8), found))
         }
@@ -1620,6 +1626,8 @@ struct News {
     failure: Option<String>,
     /// What was found, where the walls were tried in place of a command.
     found: Option<Vec<u8>>,
+    /// The signal that ended the command, where one did.
+    signal: Option<i32>,
 }
 
 /// What the chain said on the launcher's pipe, which has ended.
@@ -1631,8 +1639,8 @@ fn read_news(news: OwnedFd) -> io::Result<News> {
 }
 
 /// The parts of the news, each behind its mark: a cell that could not be built
-/// says why and never when it started, and what was found of the walls comes
-/// alone after the start.
+/// says why and never when it started, and what was found of the walls, or the
+/// signal that ended the command, comes alone after the start.
 fn understood(said: &[u8]) -> News {
     let (started, rest) = match said.split_first() {
         Some((&STARTED, rest)) => match rest.split_first_chunk::<8>() {
@@ -1641,16 +1649,19 @@ fn understood(said: &[u8]) -> News {
         },
         _ => (None, said),
     };
-    let (failure, found) = match rest.split_first() {
-        Some((&FAILED, why)) => (Some(String::from_utf8_lossy(why).into_owned()), None),
-        Some((&FOUND, found)) if started.is_some() => (None, Some(found.to_vec())),
-        _ => (None, None),
-    };
-    News {
+    let mut news = News {
         started,
-        failure,
-        found,
+        failure: None,
+        found: None,
+        signal: None,
+    };
+    match rest.split_first() {
+        Some((&FAILED, why)) => news.failure = Some(String::from_utf8_lossy(why).into_owned()),
+        Some((&FOUND, found)) if started.is_some() => news.found = Some(found.to_vec()),
+        Some((&ENDED_BY, [signal])) if started.is_some() => news.signal = Some((*signal).into()),
+        _ => {}
     }
+    news
 }
 
 /// The mark of the moment the command starts on the launcher's pipe, before
@@ -1658,6 +1669,8 @@ fn understood(said: &[u8]) -> News {
 const STARTED: u8 = b'S';
 /// The mark of what was found of the walls, before it.
 const FOUND: u8 = b'W';
+/// The mark of the signal that ended the command, before its number.
+const ENDED_BY: u8 = b'K';
 /// The mark of a failure on the launcher's pipe, before the sentence of it.
 const FAILED: u8 = b'F';
 /// The most of a sentence that is carried: a line stays a line.
@@ -2020,6 +2033,7 @@ fn init(
     let mut started = [STARTED; 9];
     started[1..].copy_from_slice(&now().to_le_bytes());
     let _ = news.write_all(&started);
+    let a_command = matches!(does, Does::Run(_));
     // Requests to stop are held back over this fork, as they were for the
     // building: the command's process lets them through by itself.
     let payload = match sys::fork() {
@@ -2077,8 +2091,15 @@ fn init(
             &format!("cannot wait for the command: {error}"),
         ),
     };
-    if let (sys::Exit::Signal(signal), Some(_)) = (end, stop.get()) {
-        let _ = report.write_all(&[signal as u8]);
+    if let sys::Exit::Signal(signal) = end {
+        // This process ends by a code, whatever ended the command. Which
+        // signal it was is said to the launcher, for the line.
+        if a_command {
+            let _ = news.write_all(&[ENDED_BY, signal as u8]);
+        }
+        if stop.get().is_some() {
+            let _ = report.write_all(&[signal as u8]);
+        }
     }
     // Ending this process makes the kernel end whatever the command left behind.
     sys::exit_now(end.to_code())
@@ -4114,6 +4135,7 @@ mod tests {
             started,
             failure: failure.map(str::to_string),
             found: found.map(<[u8]>::to_vec),
+            signal: None,
         };
         assert_eq!(understood(&[]), news(None, None, None));
         assert_eq!(understood(&started), news(Some(at), None, None));
@@ -4132,6 +4154,12 @@ mod tests {
             news(Some(at), None, Some(b"[{}]"))
         );
         assert_eq!(understood(&found), news(None, None, None));
+        // So does the signal that ended the command, which is one byte.
+        let ended = |rest: &[u8]| understood(&[&started[..], rest].concat());
+        assert_eq!(ended(&[ENDED_BY, 6]).signal, Some(6));
+        assert_eq!(ended(&[ENDED_BY]), news(Some(at), None, None));
+        assert_eq!(ended(&[ENDED_BY, 6, 6]), news(Some(at), None, None));
+        assert_eq!(understood(&[ENDED_BY, 6]), news(None, None, None));
     }
 
     #[test]

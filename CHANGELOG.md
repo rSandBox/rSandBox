@@ -141,6 +141,10 @@ the guard used to miss. The entries below say why, and what to do.
   first. Where many cells keep one record, a signal that came while a launcher
   waited for its turn lost the line of a connection, and ended the cell with
   it; now it goes on waiting.
+* **A command that a signal ended was written down as one that exited.** The
+  result line and the record said `exit` with the code `134` for an abort,
+  which a program can also give by itself. They now say `signal`, with the
+  signal and no code. The exit of `rsandbox run` is what it was, `128 + n`.
 * **A cancelled call could take ten seconds to end on a busy machine**, and not
   half a second: the server asks its launcher twice, and the kernel makes one
   request of two that come before the launcher runs again. It is now asked
