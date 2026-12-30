@@ -27,15 +27,20 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 21,906, with 142 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,962 hand-written, with 27 unit tests, and 1,394 generated | 126 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 4,541, 95 tests | none |
-| `tests/gate.rs` | 1,844, 18 tests: the gate, from the outside | none |
-| `tests/mcp.rs`, `tests/hook.rs` | 973 and 458, 16 and 10 tests | none |
-| `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
-| `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
+| `rsandbox` | 27,762, with 178 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 4,286 hand-written, with 29 unit tests, and 3,035 generated | 128 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 4,826, 99 tests | none |
+| `tests/gate.rs` | 1,915, 19 tests: the gate, from the outside | none |
+| `tests/mcp.rs`, `tests/hook.rs` | 849 and 458, 17 and 10 tests | none |
+| `tests/ready.rs` | 1,281, 21 tests: cells built before the call, through the server | none |
+| `tests/client/` | 226: the client of the server that both use | none |
+| `tests/tools.rs` | 1,604, 12 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
+| `tests/exposure.rs` | 718, 20 tests: the exposure guard, through the binary | none |
+| `tests/engagement.rs` | 1,083, 11 tests: rules of engagement, through the binary | none |
 | `tests/limits.rs` | 271, 8 tests: memory and processor limits, through the binary | none |
-| `fuzz/` | 1,233, nine targets | none |
+| `tests/sign.rs` | 1,172, 11 tests: the signatures of records and engagements, checked with other tools | none |
+| `tests/walls.rs` | 384, 8 tests: `rsandbox plan --probe`, with each wall whole and with locks taken off | none |
+| `fuzz/` | 1,443, ten targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
@@ -113,6 +118,20 @@ moved with them. With them, a launcher ends with the server however the
 server went, killed included, and its cell with it; a test kills the server
 with `SIGKILL` and finds none of its cells left.
 
+**The block a cell that waits needed.** A launcher that waits, and the cell it
+built, may be gone at the moment they are called, and a write to nobody ends
+the process that makes it: the program leaves `SIGPIPE` at its default, as a
+command of a pipeline should. `say` writes to a socket with `MSG_NOSIGNAL`, so
+that the answer is an error and the server or the launcher goes on, and with
+`MSG_DONTWAIT` where the caller must not wait: `send`, one block. That is 127.
+
+**The block the guard against exposure needed.** The guard asks where a path
+leads and what is there, and compares that with where credentials are kept.
+`open_place` opens the path with `O_PATH`: links are followed, nothing can be
+read through the descriptor, and neither a socket nor a device is told of it.
+The standard library opens nothing without asking to read or to write, and
+some of these places refuse both: `open`, one block. That is 128.
+
 **The fourteen blocks the gate needed, and why each call is made.** The gate
 of a cell (`--reach`) listens in the cell's network namespace and connects
 from the launcher's, and three things are done there that the standard
@@ -172,7 +191,7 @@ sources had 89, two blocks on one line having been counted once by hand. On
 and on 2026-12-18, after the server was built, six short. This is why the
 table said 107. On 2026-12-19, after the gate was built, it said fourteen
 more than that, each with its reason: the paragraph above says what they
-are for, and the table says 121.
+are for, and the table says how many there are.
 
 ## 3. The playbook, as practised
 
@@ -195,8 +214,12 @@ are for, and the table says 121.
 6. **Locks are tested off.** A debug build can take one lock off through an
    environment variable; a release build cannot, and does not read the
    variable. Each test that needs a lock removed skips itself in release.
-7. **No dependency does a job the standard library can do.** Four direct
-   dependencies: `libc`, `serde`, `serde_json` and `sha2`. The keyed digest
+7. **No dependency does a job the standard library can do.** Six direct
+   dependencies: `libc`, `serde`, `serde_json`, `sha2`, `ed25519-dalek` and
+   `zeroize`. A signature is not a page of code, and is not written here:
+   `ed25519-dalek` is the library most Rust programs use, checked against the
+   vectors of RFC 8032 in a unit test and against OpenSSL in a live one.
+   `zeroize`, which it brings, wipes a private key. The keyed digest
    (HMAC) is the standard's construction, a few lines over `sha2`, checked
    against the test vectors of RFC 4231 in a unit test. No JSON-RPC library
    and no library for the Model Context Protocol: the server is one reader of
@@ -257,21 +280,24 @@ are for, and the table says 121.
 
 ## 4. The generated table
 
-`tools/syscalls.py` reads the Linux kernel's own header for a tag (6.18 today)
-and writes `crates/rsandbox-sys/src/linux/syscalls.rs`: an enum with one
-variant per call, the table of numbers for each of thirteen machines,
-twenty-three machine codes for the audit header, the numbers the kernel gives
-to no call, the highest call, and the flags that differ by machine. A unit
-test cross-checks the table against the `libc` crate on the machine it runs
-on; they agree except for one known difference on m68k.
+`tools/syscalls.py` reads the Linux kernel's own headers (6.19 today, from
+Debian's `linux-libc-dev`) and holds the list of what a cell may call, by
+name. It writes `crates/rsandbox-sys/src/linux/syscalls.rs`: the calls allowed,
+as numbers in order, for each of seventeen machines; an enum with one variant
+per call that has a rule of its own, and its answer; the machine codes for the
+audit header; and the flags that differ by machine. From the same list it
+writes [system-calls.md](system-calls.md), so that the document cannot say
+another thing than the filter does. With `--check --libc` it compares every
+name with the `libc` crate, machine by machine: every number libc has is the
+one the kernel's headers have.
 
-To move to a newer kernel: change the tag in the script, run it, run the tests.
-A kernel newer than the table has calls the filter does not know; it answers
-them `ENOSYS`, so a cell cannot make them.
+To move to a newer kernel: install its headers, run the script, sort the calls
+it stops at, run the tests. Until then a cell answers a new call with
+`ENOSYS`, as a kernel without it does.
 
 ## 5. Cross-compiling, and one lesson
 
-The cell is built and tested on x86-64. The rest is compile-checked, for every
+The cell is built and tested on x86-64 and arm64. The rest is compile-checked, for every
 Linux target the official Rust toolchain publishes a standard library for.
 Rust 1.97.1 publishes 35 of them, Android and OpenHarmony left out, with
 `arm-unknown-linux-gnueabihf`, both libcs for
@@ -358,9 +384,10 @@ drift; a test fails when a module of the program is missing there.
 | `capacity` | the limits of `rsandbox doctor`, eight bytes each | the tightest first, the one that binds is the first, none says it lets fewer cells through |
 | `verify` | a record: any bytes, and records seeded with a whole one, a broken line and a cut-off end | no input panics the reader; a record it finds whole has as many lines as the text holds, each naming a cell and following the one before; the digest it says is last is the SHA-256 of the bytes of the last line, and as a witness it is satisfied; a witness that names another digest is never satisfied |
 | `profile` | a profile: any bytes, and the eight built-in ones, one with a mistake, one with a rule that denies, one that asks for a person, and one with a mark and rules for exposure | whatever is read as a profile has rules a profile may hold; judged over every posture, every kind of residue and both exposures, its rules decide the same way every time: a cell is denied where a rule for it denies; allowed where a person approved; asked for a person where it is exposed and no rule names exposure, or where a rule asks; and allowed otherwise; every refusal is one sentence that starts with "nothing ran." and names the posture and the reason |
-| `mcp` | one message of a client of the server, as any bytes, and lines seeded with a whole request of each revision | no input panics the server's reader; the answer is one message on one line: an error by one of five codes (a version not spoken says which ones are), or a result in the shape of its own revision and no other; a job is answered in the protocol its request was in, and never is `initialize` the newest one |
+| `mcp` | one message of a client of the server, as any bytes, and lines seeded with a whole request of each revision | no input panics the server's reader; the answer is one message on one line: an error by one of five codes (a version not spoken says which ones are), or a result in the shape of its own revision and no other; a job is answered in the protocol its request was in, and never is `initialize` the newest one; what a launcher is told for a call is the client's command word for word, and none of it where it is cut short |
 | `hook` | one request of a harness before a tool call, as any bytes, over four cells (a plain one, one that needs a person, one that denies) and both harnesses | no input panics the hook; the answer is one of three: nothing, where the call is not the shell tool's; the same command wrapped in the grants of the hook, with the shell and nothing else changed; or one sentence, with no line break in it, that ends the call. A cell its profile denies is never answered with a command, and one that needs a person is simply allowed by no harness, and asked of only one that can be asked |
 | `gate` | what a caller says with `--reach` and what a cell says to the gate: any bytes, and 75 seeds. The first byte says which reader the rest is for | no input panics the gate's readers; a rule read whole is said as it was spelled and grants what it says and nothing else; an address is on the public internet exactly where tables of the target's own, the IANA registries', say it is, whatever way it is written; a reader that says a request is whole says so of it and of whatever is added after it, and waits for its beginnings, every one of a short head; a request carried as it is goes on with a first line in the form a server takes from one of its own, its fields as they came, and a body read past one way only; `Host` is the place the request asks for |
+| `engagement` | rules of engagement: any bytes, and a whole file, the least one, and one of IPv6 | no input panics the reader; what is read is written again as an engagement; what a file puts out of scope is refused as a name, as a name under it, and as an address in each of its forms, and no name reaches it; a `--reach` of a name that it holds whole is allowed at the gate; an address is judged the same in each form; one that is not open allows nothing |
 | `bus` | one message from the systemd user manager, as any bytes, and seeded with an answer to the launcher's call, an error, and the answer to `Hello` | no input panics the reader, which refuses a message over 1 MiB or nested deeper than 64 before it reads it; a message it reads has a kind, a serial and a body no longer than it said; the launcher's own call for a scope, read back, is the call that was written |
 | `tls` | the first bytes of a tunnel opened by name, as any bytes, and seeded with a hello that names a server, one cut across records, one that names none, and one with many extensions | no input panics the reader, which holds at most 64 KiB; a name it reads is one the gate's rules could name, in lower case; once it has decided, more bytes after the same ones do not change its answer |
 

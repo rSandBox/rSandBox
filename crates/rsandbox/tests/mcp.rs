@@ -11,15 +11,16 @@
 // there and say why.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod client;
+
+use client::{
+    Client, EXE, alive, call_of, children_of, descendants_of, running, unavailable, wait_until,
+};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// The program, as it is on this host.
-const EXE: &str = env!("CARGO_BIN_EXE_rsandbox");
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
@@ -36,122 +37,6 @@ const A_CELL: [&str; 6] = [
 ];
 
 // ---- the helpers ----------------------------------------------------------------------------
-
-/// A client of the server: one process, its lines in and its lines out.
-struct Client {
-    child: Child,
-    to: ChildStdin,
-    from: BufReader<ChildStdout>,
-}
-
-impl Client {
-    /// Start the server with these arguments.
-    fn start(args: &[&str]) -> Client {
-        let mut command = Command::new(EXE);
-        command.arg("mcp").args(args);
-        Client::from(command)
-    }
-
-    fn from(mut command: Command) -> Client {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().expect("the server starts");
-        Client {
-            to: child.stdin.take().unwrap(),
-            from: BufReader::new(child.stdout.take().unwrap()),
-            child,
-        }
-    }
-
-    /// Write one message, without waiting for an answer.
-    fn tell(&mut self, message: &Value) {
-        writeln!(self.to, "{message}").expect("the server reads");
-        self.to.flush().expect("the server reads");
-    }
-
-    /// Read one message of the server, or say that none came.
-    fn read(&mut self) -> Value {
-        let mut line = String::new();
-        let read = self.from.read_line(&mut line).expect("the server writes");
-        assert!(read != 0, "the server ended without an answer");
-        serde_json::from_str(line.trim_end()).unwrap_or_else(|error| {
-            panic!("what the server wrote is not one message of JSON ({error}): {line}")
-        })
-    }
-
-    /// Ask, and read the one answer.
-    fn ask(&mut self, message: &Value) -> Value {
-        self.tell(message);
-        self.read()
-    }
-
-    /// Ask for a tool, in the earlier protocol, and read the answer.
-    fn call(&mut self, id: &str, name: &str, arguments: Value) -> Value {
-        self.ask(&call_of(id, name, arguments))
-    }
-
-    /// Run a command in the server's cell, and read the line about it.
-    fn run(&mut self, id: &str, command: &[&str]) -> (Value, Value) {
-        self.run_in(id, None, command)
-    }
-
-    /// Run a command in the server's cell, from `cwd` where one is named,
-    /// and read the line about it.
-    fn run_in(&mut self, id: &str, cwd: Option<&str>, command: &[&str]) -> (Value, Value) {
-        let mut arguments = json!({ "command": command });
-        if let Some(cwd) = cwd {
-            arguments["cwd"] = json!(cwd);
-        }
-        let answer = self.call(id, "run", arguments);
-        assert_eq!(answer["error"], Value::Null, "{answer}");
-        let text = answer["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no line of the cell in the answer: {answer}"));
-        (
-            answer["result"].clone(),
-            serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}")),
-        )
-    }
-
-    /// Write one line as it is, without waiting for an answer.
-    fn tell_raw(&mut self, line: &str) {
-        writeln!(self.to, "{line}").expect("the server reads");
-        self.to.flush().expect("the server reads");
-    }
-
-    /// Close the server's input, read everything the server has to say, wait
-    /// for it to end, and say how: its status, how long it took, and
-    /// everything it wrote to its error output.
-    fn end(mut self) -> (ExitStatus, Duration, String, Vec<Value>) {
-        drop(self.to);
-        let began = Instant::now();
-        let mut err = self.child.stderr.take().unwrap();
-        let reader = std::thread::spawn(move || {
-            let mut said = String::new();
-            let _ = err.read_to_string(&mut said);
-            said
-        });
-        let mut answers = Vec::new();
-        let mut line = String::new();
-        while self.from.read_line(&mut line).unwrap() != 0 {
-            answers.push(serde_json::from_str(&line).unwrap());
-            line.clear();
-        }
-        let status = self.child.wait().expect("the server ends");
-        let took = began.elapsed();
-        (status, took, reader.join().unwrap(), answers)
-    }
-}
-
-/// A `tools/call`.
-fn call_of(id: &str, name: &str, arguments: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0", "id": id, "method": "tools/call",
-        "params": { "name": name, "arguments": arguments }
-    })
-}
 
 /// A request in the earlier protocol.
 fn asked(method: &str, params: Value) -> Value {
@@ -181,79 +66,6 @@ fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a directory of this user");
     dir
-}
-
-/// Wait for `condition`, looking twenty times a second; false when it never
-/// held.
-fn wait_until(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    while !condition() {
-        if Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    true
-}
-
-/// The processes whose parent is `parent`.
-fn children_of(parent: u32) -> Vec<u32> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let Some((_, after)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let mut fields = after.split_whitespace().skip(1);
-        if fields.next().and_then(|field| field.parse::<u32>().ok()) == Some(parent) {
-            found.push(pid);
-        }
-    }
-    found
-}
-
-fn alive(process: u32) -> bool {
-    Path::new(&format!("/proc/{process}")).exists()
-}
-
-/// Whether this host can run cells; where it cannot, why not.
-fn unavailable() -> Option<&'static str> {
-    static VERDICT: OnceLock<Option<String>> = OnceLock::new();
-    let verdict = VERDICT.get_or_init(|| {
-        let status = Command::new(EXE)
-            .args([
-                "run",
-                "--ro",
-                "/usr",
-                "--env",
-                "PATH=/usr/bin:/bin",
-                "--",
-                "true",
-            ])
-            .status()
-            .expect("the launcher starts");
-        match status.code() {
-            Some(0) => None,
-            _ => Some(format!("a cell cannot be built on this host: {status}")),
-        }
-    });
-    if let Some(reason) = verdict {
-        if std::env::var_os("RSANDBOX_REQUIRE_CELLS").is_some() {
-            panic!("cells were required, but {reason}");
-        }
-        eprintln!("skipped: {reason}");
-        return Some("no cells on this host");
-    }
-    None
 }
 
 // ---- the tests ------------------------------------------------------------------------------
@@ -613,7 +425,11 @@ fn a_request_asked_to_stop_is_answered_by_nothing() {
         json!({ "command": ["sleep", "30"] }),
     ));
     // Let the cell be built.
-    std::thread::sleep(Duration::from_millis(500));
+    let server = client.child.id();
+    assert!(
+        wait_until(20, || running(server, "sleep") == 1),
+        "the command never started"
+    );
     client.tell(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": { "requestId": "long" }
@@ -657,7 +473,15 @@ fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
     if unavailable().is_some() {
         return;
     }
-    let mut client = Client::start(&A_CELL);
+    // In a cell built for the call, and in one that waited for it. The
+    // launcher of the next one waits for a call that never comes, and is
+    // none of this one's.
+    a_stubborn_command_is_ended("0", 0);
+    a_stubborn_command_is_ended("1", 1);
+}
+
+fn a_stubborn_command_is_ended(ready: &str, waiting: usize) {
+    let mut client = Client::start(&[&["--ready", ready], &A_CELL[..]].concat());
     client.tell(&call_of(
         "stubborn",
         "run",
@@ -665,12 +489,12 @@ fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
     ));
     let server = client.child.id();
     assert!(
-        wait_until(5, || children_of(server).len() == 1),
-        "the launcher of the cell never started: {:?}",
+        wait_until(10, || running(server, "sleep") == 1
+            && children_of(server).len() == 1 + waiting),
+        "the command never started, or its launcher is not one of {}: {:?}",
+        1 + waiting,
         children_of(server)
     );
-    // Let the shell come to its trap.
-    std::thread::sleep(Duration::from_secs(1));
     client.tell(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": { "requestId": "stubborn" }
@@ -678,9 +502,60 @@ fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
     // The server is still there: what it makes to end when its client goes
     // is not what is looked at here, and neither is the end of the grace.
     assert!(
-        wait_until(6, || children_of(server).is_empty()),
+        wait_until(6, || running(server, "sleep") == 0
+            && children_of(server).len() == waiting),
+        "the cell of a cancelled call went on: {:?}",
+        children_of(server)
+    );
+    let (status, _, err, answers) = client.end();
+    assert!(status.success(), "{status}: {err}");
+    assert!(answers.is_empty(), "{answers:?}");
+}
+
+/// A launcher that gets no time while it is asked to stop finds one request
+/// where there were two: the kernel keeps one of a kind. It is asked again,
+/// and does not leave the command the ten seconds of its own grace.
+#[test]
+fn a_launcher_that_was_kept_from_running_ends_its_cancelled_call_all_the_same() {
+    if unavailable().is_some() {
+        return;
+    }
+    let mut client = Client::start(&[&["--ready", "0"], &A_CELL[..]].concat());
+    client.tell(&call_of(
+        "stubborn",
+        "run",
+        json!({ "command": ["sh", "-c", "trap '' TERM; sleep 60"] }),
+    ));
+    let server = client.child.id();
+    assert!(
+        wait_until(20, || running(server, "sleep") == 1),
+        "the command never started"
+    );
+    let [launcher] = children_of(server)[..] else {
+        panic!("the server has not one launcher: {:?}", children_of(server));
+    };
+    let send = |signal: &str| {
+        let sent = Command::new("kill")
+            .args(["-s", signal, &launcher.to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{signal}");
+    };
+    send("STOP");
+    client.tell(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": "stubborn" }
+    }));
+    // More than the two requests' time.
+    std::thread::sleep(Duration::from_millis(1200));
+    let went_on = Instant::now();
+    send("CONT");
+    assert!(
+        wait_until(20, || running(server, "sleep") == 0),
         "the cell of a cancelled call went on"
     );
+    let took = went_on.elapsed();
+    assert!(took < Duration::from_secs(8), "it took {took:?}");
     let (status, _, err, answers) = client.end();
     assert!(status.success(), "{status}: {err}");
     assert!(answers.is_empty(), "{answers:?}");
@@ -695,22 +570,24 @@ fn a_client_that_goes_away_ends_every_cell() {
     for id in ["1", "2", "3"] {
         client.tell(&call_of(id, "run", json!({ "command": ["sleep", "30"] })));
     }
-    // Let the cells be built, and name their launchers while the server is
-    // theirs: once it is gone they belong to another, and cannot be found.
+    // Let the commands start, and name every process while the server is
+    // theirs: once it is gone they belong to another, and cannot be found. One
+    // launcher more waits for a call that never comes.
     let server = client.child.id();
     assert!(
-        wait_until(5, || children_of(server).len() == 3),
-        "the launchers of the cells never started: {:?}",
+        wait_until(10, || running(server, "sleep") == 3
+            && children_of(server).len() == 4),
+        "the cells never started: {:?}",
         children_of(server)
     );
-    let launchers = children_of(server);
+    let all = descendants_of(server);
     let (status, took, err, _) = client.end();
     assert!(status.success(), "{status}: {err}");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(err.is_empty(), "{err}");
     assert!(
-        launchers.iter().all(|process| !alive(*process)),
-        "a launcher outlived the server: {launchers:?}"
+        all.iter().all(|process| !alive(*process)),
+        "a process of a cell outlived the server: {all:?}"
     );
 }
 
@@ -723,17 +600,18 @@ fn a_launcher_ends_with_the_server_however_the_server_went() {
     client.tell(&call_of("1", "run", json!({ "command": ["sleep", "30"] })));
     let server = client.child.id();
     assert!(
-        wait_until(5, || children_of(server).len() == 1),
-        "the launcher of the cell never started: {:?}",
+        wait_until(10, || running(server, "sleep") == 1
+            && children_of(server).len() == 2),
+        "the cell never started: {:?}",
         children_of(server)
     );
-    let launchers = children_of(server);
+    let all = descendants_of(server);
     // The server is killed, as a harness does that has waited long enough.
     client.child.kill().expect("the server is killed");
     client.child.wait().expect("the server is gone");
     assert!(
-        wait_until(5, || launchers.iter().all(|process| !alive(*process))),
-        "a launcher outlived the server: {launchers:?}"
+        wait_until(5, || all.iter().all(|process| !alive(*process))),
+        "a process of a cell outlived the server: {all:?}"
     );
 }
 
@@ -806,9 +684,10 @@ fn cells_run_at_once_as_the_server_was_asked() {
     let dir = dir.to_str().unwrap();
     // Two cells that each wait for the other: both end well when they run
     // together, and the first cannot when they run one after the other.
-    let waiting = |mine: &str, theirs: &str| {
+    // How long is for the wait to say, and not for the limit of the cell.
+    let waiting = |mine: &str, theirs: &str, times: u32| {
         format!(
-            "touch {dir}/{mine}; n=0; while ! test -e {dir}/{theirs} && test $n -lt 40; do \
+            "touch {dir}/{mine}; n=0; while ! test -e {dir}/{theirs} && test $n -lt {times}; do \
              sleep 0.1; n=$((n+1)); done; test -e {dir}/{theirs}"
         )
     };
@@ -822,19 +701,19 @@ fn cells_run_at_once_as_the_server_was_asked() {
         "--rw",
         dir,
         "--time",
-        "5",
+        "120",
     ];
 
     let mut together = Client::start(&cell);
     together.tell(&call_of(
         "a",
         "run",
-        json!({ "command": ["sh", "-c", waiting("a", "b")] }),
+        json!({ "command": ["sh", "-c", waiting("a", "b", 600)] }),
     ));
     together.tell(&call_of(
         "b",
         "run",
-        json!({ "command": ["sh", "-c", waiting("b", "a")] }),
+        json!({ "command": ["sh", "-c", waiting("b", "a", 600)] }),
     ));
     let mut codes = Vec::new();
     for _ in 0..2 {
@@ -860,12 +739,12 @@ fn cells_run_at_once_as_the_server_was_asked() {
     alone.tell(&call_of(
         "a",
         "run",
-        json!({ "command": ["sh", "-c", waiting("a", "b")] }),
+        json!({ "command": ["sh", "-c", waiting("a", "b", 20)] }),
     ));
     alone.tell(&call_of(
         "b",
         "run",
-        json!({ "command": ["sh", "-c", waiting("b", "a")] }),
+        json!({ "command": ["sh", "-c", waiting("b", "a", 20)] }),
     ));
     let mut codes = Vec::new();
     for _ in 0..2 {
@@ -886,10 +765,7 @@ fn cells_run_at_once_as_the_server_was_asked() {
     let (status, _, _, _) = alone.end();
     assert!(status.success());
     codes.sort();
-    assert!(
-        codes == [0, 1] || codes == [0, 124],
-        "{codes:?}: one cell at a time"
-    );
+    assert_eq!(codes, [0, 1], "one cell at a time");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -43,12 +43,25 @@ jobs:
       # where the boundary is, made with the number in docs/rust.md.
       - run: python3 -I tools/unsafe-count.py
 
+  # On both machines a runner has. The filter has a table of system calls for
+  # each, and only a cell that runs there shows that it is the right one.
   cells:
-    name: Cells on this kernel
-    runs-on: ubuntu-24.04
+    name: Cells on this kernel${{ matrix.also }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            also: ""
+          - runner: ubuntu-24.04-arm
+            also: ", arm64"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
+      # What the group of calls `debug` is for: the test that traces a program
+      # in a cell is skipped where they are not installed.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace gdb
       # Ubuntu 24.04 lets unprivileged processes create user namespaces only
       # for programs with an AppArmor profile. The job apparmor tests the one
       # rSandBox prints, with the restriction on; here it is lifted, so that a
@@ -72,10 +85,10 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           echo "RSANDBOX_REQUIRE_LIMITS=1" >> "$GITHUB_ENV"
         shell: bash
-      - run: cargo test --locked
-      - run: cargo test --locked --release
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo test --locked --release --no-fail-fast
       # The tests must pass when run one after another as well as at once.
-      - run: cargo test --locked -- --test-threads=1
+      - run: cargo test --locked --no-fail-fast -- --test-threads=1
       # The fuzz crate builds the program's readers a second time, by path.
       # A module of the program that it does not have fails here.
       - run: cargo test --locked --manifest-path fuzz/Cargo.toml
@@ -118,7 +131,7 @@ jobs:
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
           target/release/rsandbox run --ro /usr --ro /etc -- /usr/bin/true
           target/release/rsandbox doctor
-      - run: cargo test --locked --release --test cell --test gate --test exposure --test mcp --test hook
+      - run: cargo test --locked --release --no-fail-fast --test cell --test gate --test exposure --test engagement --test mcp --test hook --test sign --test walls
 
   doctor:
     name: What the runner allows
@@ -138,8 +151,8 @@ jobs:
       matrix:
         # Every Linux target the Rust toolchain publishes a standard library
         # for, Android and OpenHarmony left out (what `rustup target list`
-        # showed for Rust 1.97.1). The cells are built and tested on x86-64;
-        # elsewhere this proves that the table of system calls, the filter and
+        # showed for Rust 1.97.1). The cells are built and tested on x86-64 and
+        # on arm64; elsewhere this proves that the table of system calls, the filter and
         # the code compile for that machine and that C library.
         target:
           - aarch64-unknown-linux-gnu

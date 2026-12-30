@@ -6,6 +6,153 @@ machine. Each section says what that release can do, where it was tested, and
 what is not there. rSandBox is for Linux: it has no features for Windows or
 for macOS.
 
+## 0.3.0
+
+31 December 2026. Rules of engagement, signed records, a system-call filter
+that denies by default, and a self-check of a cell's walls. **It also fixes the
+exposure guard, which missed credentials in three cases in 0.2.0 and 0.2.1
+(under Security): upgrade.**
+
+```console
+$ cargo install --locked rsandbox
+```
+
+Three command lines that ran under 0.2.1 may be refused something now: a
+debugger or tracer outside the profile `build`; a cell with `--record` that is
+granted the whole of your home; and a cell with a way out whose credentials
+the guard used to miss. The entries below say why, and what to do.
+
+### Added
+
+* **Rules of engagement: `--engagement FILE`.** A JSON file says who
+  authorized the work, from when and until when, and which names, ranges and
+  ports are in scope and out of it. It grants nothing; it takes away from
+  what `--reach` grants. A cell outside it is refused before it runs, exit
+  `3`, and `--approve` does not lift that: before it begins or after it
+  ends, with a `--reach` the scope does not hold whole, with `--net`,
+  `--listen` or `--udp`, or with a writable grant through which the cell
+  could change the file itself, a link on the way to it included. A cell that
+  could also reach a socket or a device needs a person. At each connection
+  the gate refuses what is out of scope inside a wider `--reach`, and an
+  address that a name resolves to and the engagement does not know: a name in
+  scope that is pointed at somebody else's machine reaches nothing. The cell
+  is stopped at the engagement's end, and the gate carries nothing after it.
+  `rsandbox plan` answers `outside-its-engagement`; the result line and the
+  record name the engagement and its SHA-256.
+* **Cells that are ready before the call: `rsandbox mcp --ready N`.** The
+  server keeps N cells built (1 by default, up to 64, 0 for none), and a tool
+  call's command starts in one at once: a call of `true` took 16 ms in place
+  of 29 on a busy machine. What a call may do is still decided when it is made. The launcher
+  reads the profile and the engagement again, resolves the grants, and asks
+  the rules, the engagement and the guard against exposure of what is there
+  then; and it uses the cell that waits only if that is the cell it would
+  build: every grant the same file or directory and no other in its place, the
+  same mounts and sockets, the same options. If not, that cell is ended with
+  nothing run in it, and one is built as before. A cell runs one command,
+  whenever it was built. The line about it says `ready`.
+* **Limits are set up once for a server.** `rsandbox mcp` with `--memory` or
+  `--cpus` asks systemd for one scope when it starts, and the cgroup of each
+  cell is made in that. Before, each call asked for a scope of its own. On the
+  same busy machine such a call took 41 ms in place of 57, and 24 with a cell
+  ready.
+* **Records are signed.** Every line of a record ends with an Ed25519
+  signature by a key of yours, made the first time it is needed
+  (`~/.local/state/rsandbox/signing-key.pem`, or `--sign-key KEY`). Whoever
+  has the record and the public half (`rsandbox public-key`) can check it
+  anywhere, offline: `rsandbox verify RECORD --public-key KEY` wants every
+  line signed with it, and names the first that is not. What is signed is an
+  in-toto statement in a DSSE envelope, made from the line and nothing else,
+  so `rsandbox attest RECORD` prints the lines as attestations for tools that
+  know no rSandBox, with no private key at hand. `--unsigned` keeps a record
+  as before.
+* **An engagement can be signed by whoever authorized the work.** `rsandbox
+  engagement sign FILE` prints the signature, to be kept beside it as
+  `FILE.sig`; `--engagement-key KEY` then refuses every cell unless the file
+  is the one they signed. The record says who did.
+* **`rsandbox verify --expect-line HASH`**: a digest kept long ago, or stamped
+  by a time authority (RFC 3161), is still found in a record that has grown
+  since.
+* **`--calls GROUP`**, and `calls` in a profile, open one of three groups of
+  system calls that the new filter keeps closed: `debug` (gdb, strace, py-spy,
+  the leak check of AddressSanitizer), `aio` (libaio) and `numa`. The profile
+  `build` opens `debug`. `rsandbox plan` and the record say what was opened,
+  as `calls`.
+* **`rsandbox plan --probe`** builds the cell and tries its walls from inside
+  it, in place of a command: the ways to the host's network, its files and its
+  processes, the grants for reading, and every system call that is not on the
+  list. A listener outside hears what came through, whatever the cell says of
+  itself. The exit is `1` where a wall does not hold on this machine. Nothing
+  leaves it.
+* **`rsandbox engagement pin FILE [NAME...]`** prints the file with every
+  name in scope pinned to what it resolves to now, and **`rsandbox engagement
+  check FILE`** says what a file states and whether it is open.
+* **The whole suite runs on arm64 as well**, on kernel 7.0, for every push and
+  pull request.
+
+### Changed
+
+* **The system-call filter denies by default.** A cell may make the calls on
+  a list and no other; before, it could make every call but about fifty. The
+  list is in [docs/system-calls.md](docs/system-calls.md), and every recipe of
+  [docs/tools.md](docs/tools.md) runs under it. Two things may need an option
+  now: a debugger or tracer outside the profile `build` (`--calls debug`), and a
+  program that insists on libaio or on placing its memory (`--calls aio`,
+  `--calls numa`; most go on without).
+* **A cell that could read the key its record is signed with is refused**,
+  with the exit `125`: one with `--record` that is granted the whole of your
+  home, most likely. Grant less, lay `--tmpfs ~/.local/state/rsandbox` over
+  it, keep the key elsewhere with `--sign-key`, or keep the record with
+  `--unsigned`.
+* **The lines of a record are of shape 3**, which 0.2 does not read. A record
+  that 0.2 began goes on, and `rsandbox verify` says which of its lines are
+  signed.
+
+### Security
+
+* **The guard against exposure missed credentials in three cases**, in 0.2.0
+  and 0.2.1: a cell with a way out could be given them and
+  nobody was asked. It looked for each store of credentials at one path, and
+  compared that with the paths granted. (1) A home that is reached through a
+  link: `HOME` names the link, the grant leads to the place. (2) A place that
+  is mounted twice, granted by its other name, as after `mount --bind`. A place
+  marked `--confidential` was missed in the same way. (3) A part of a store
+  granted by itself, as one key of `~/.ssh`. Places are now compared, not
+  paths, through links and every mount; and a part of a store counts, but for
+  `known_hosts`, `config` and `*.pub` of `~/.ssh`. The walls of the cell
+  were not affected: it reached what it was granted, and nothing else.
+
+### Fixed
+
+* **On 32-bit ARM, PowerPC and MIPS, a cell with a port grant could reach
+  other TCP ports**, by a send with the flag of Fast Open: they have `send` as
+  a call of its own, and only its three relatives were looked at. x86-64 and 64-bit ARM have no such call. Found by sorting every call
+  of every machine for the new list.
+* **A tmpfs over a store of credentials now hides it from the guard**, as it
+  does from the cell: `--ro ~ --tmpfs ~/.ssh` no longer needs a person for
+  `~/.ssh`.
+* **The server said a cell with `--reach` had no network.** What `rsandbox
+  mcp` tells a client of its cell said "it has no network but its own
+  loopback" where the cell reached places through the gate, and the tool
+  `run` was marked `openWorldHint: false`. The cell was held to its rules all
+  the same. It now names the places, and the mark is `true`.
+* **A cell that had ended could be missing from the record.** A request to stop
+  that came in the moment between the end of the command and the writing of its
+  line ended the launcher, and the line was lost. The line is now written
+  first. Where many cells keep one record, a signal that came while a launcher
+  waited for its turn lost the line of a connection, and ended the cell with
+  it; now it goes on waiting.
+* **A command that a signal ended was written down as one that exited.** The
+  result line and the record said `exit` with the code `134` for an abort,
+  which a program can also give by itself. They now say `signal`, with the
+  signal and no code. The exit of `rsandbox run` is what it was, `128 + n`.
+* **A cancelled call could take ten seconds to end on a busy machine**, and not
+  half a second: the server asks its launcher twice, and the kernel makes one
+  request of two that come before the launcher runs again. It is now asked
+  until it is gone.
+* **`--memory` and `--cpus` failed on a busy machine** where the user's systemd
+  took more than five seconds to answer. It is given 25, as D-Bus's own
+  libraries give it, and the refusal says that it did not answer.
+
 ## 0.2.1
 
 24 December 2026. A patch release with eight bugs of 0.2.0 fixed. Three of them

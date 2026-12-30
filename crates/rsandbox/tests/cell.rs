@@ -142,6 +142,14 @@ impl Launch {
     }
 }
 
+/// The program, which keeps its keys where the build keeps what is the tests'
+/// own, and leaves this user's as they are.
+fn launcher() -> Command {
+    let mut command = Command::new(EXE);
+    command.env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"));
+    command
+}
+
 /// Arguments as text.
 fn list(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_string()).collect()
@@ -189,7 +197,7 @@ fn at(path: &Path) -> String {
 
 /// Start the launcher with these arguments, and wait for the end.
 fn started(args: &[String]) -> Ran {
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command.args(args);
     from_command(command).output()
 }
@@ -208,7 +216,7 @@ fn plain(args: &[&str]) -> Ran {
 
 /// `rsandbox run` with the given grants and command, about to be started.
 fn run(args: &[String]) -> Launch {
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command.arg("run").args(args).env_remove(UNLOCK);
     Launch(command)
 }
@@ -1141,10 +1149,6 @@ fn the_call_filter_alone_refuses_what_could_change_the_view() {
     // And with every lock on, as every cell has it.
     let ran = cell(&[], "nounshare", &[]);
     assert!(ran.passed(), "{}", ran.describe());
-    // A number the kernel gives to no call is answered ENOSYS, as one above
-    // the table is: no call the filter has never heard of goes through.
-    let ran = cell(&[], "unspent", &[]);
-    assert!(ran.passed(), "{}", ran.describe());
     // With no lock on, the same call goes through: the refusal was the filter's.
     let ran = checking(&[], "userns", &[]).unlocking(&EVERY_LOCK).output();
     assert!(ran.passed(), "{}", ran.describe());
@@ -1252,6 +1256,147 @@ fn every_call_the_filter_refuses_is_refused_in_a_cell_before_the_kernel_looks() 
             .output();
         assert!(!ran.passed(), "{}", ran.describe());
     }
+}
+
+#[test]
+fn a_call_that_is_not_on_the_list_does_not_reach_the_kernel() {
+    if unavailable().is_some() {
+        return;
+    }
+    // Every number that is not on the list is called for real in a cell, up
+    // to well above the last one the kernel gives out: the calls refused by
+    // name, those a cell is told the kernel has not, and the numbers of no
+    // call, which a later kernel may give to one.
+    let ran = cell(&[], "unlisted", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // The network of the host changes the rules for sockets, and no other.
+    let ran = cell(&["--net", "9", "--udp"], "unlisted", &[]);
+    assert!(ran.passed(), "{}", ran.describe());
+    // With the filter off the kernel answers, and the check says so.
+    if can_unlock() {
+        let ran = checking(&[], "unlisted", &[])
+            .unlocking(&[SECCOMP])
+            .output();
+        assert!(!ran.passed(), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn groups_of_calls_are_open_where_they_were_asked_for_and_nowhere_else() {
+    if unavailable().is_some() {
+        return;
+    }
+    let groups = [
+        ("debug", "Operation not permitted"),
+        ("aio", "Function not implemented"),
+        ("numa", "Function not implemented"),
+    ];
+    for (group, refusal) in groups {
+        // Closed, every call of the group gets the one answer.
+        let closed = cell(&[], "group", &[group]);
+        assert!(closed.passed(), "{}", closed.describe());
+        let said = closed.out.trim();
+        assert!(said.split("; ").count() >= 5, "{said}");
+        assert!(
+            said.split("; ").all(|answer| answer.contains(refusal)),
+            "{said}"
+        );
+        // Open, the kernel answers each, as it does where no filter is.
+        let opened = cell(&["--calls", group], "group", &[group]);
+        assert!(opened.passed(), "{}", opened.describe());
+        if can_unlock() {
+            let bare = checking(&[], "group", &[group])
+                .unlocking(&[SECCOMP])
+                .output();
+            assert_eq!(opened.out, bare.out, "{group}");
+        }
+        if group == "debug" {
+            assert!(!opened.out.contains(refusal), "{}", opened.out);
+        }
+        // It opens nothing else: the other groups are as they were.
+        for (other, refusal) in groups.iter().filter(|(other, _)| *other != group) {
+            let ran = cell(&["--calls", group], "group", &[other]);
+            assert!(
+                ran.out.trim().split("; ").all(|it| it.contains(refusal)),
+                "{group} opened {other}: {}",
+                ran.out
+            );
+        }
+    }
+    // Two of them, each with its own option, and one of them twice.
+    let both = cell(
+        &["--calls", "numa", "--calls=debug", "--calls", "numa"],
+        "group",
+        &["debug"],
+    );
+    assert!(
+        both.passed() && !both.out.contains("not permitted"),
+        "{}",
+        both.describe()
+    );
+    // A name that is none is a mistake of the caller's, and nothing runs.
+    for wrong in ["", "ptrace", "Debug", "debug,aio", "all"] {
+        let ran = cell(&["--calls", wrong], "exit", &["0"]);
+        assert_eq!(ran.code(), 2, "{wrong}: {}", ran.describe());
+        assert!(ran.err.contains("debug, aio, numa"), "{}", ran.describe());
+    }
+}
+
+#[test]
+fn the_calls_a_cell_was_given_are_in_its_plan_and_its_record() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("calls");
+    let path = at(&dir.join("record.jsonl"));
+    let line = |options: &[&str]| {
+        let _ = std::fs::remove_file(&path);
+        let ran = run(&chain(&[
+            system(),
+            list(&["--record", &path]),
+            list(options),
+            list(&["--", BIN, "__check", "exit", "0"]),
+        ]))
+        .output();
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        record(Path::new(&path)).remove(0)
+    };
+    // A cell that was given none says nothing of it.
+    let plain_cell = line(&[]);
+    assert_eq!(plain_cell["calls"], serde_json::Value::Null);
+    let given = line(&["--calls", "numa", "--calls", "debug"]);
+    assert_eq!(given["calls"], serde_json::json!(["debug", "numa"]));
+    // The filter is another, and the same one whatever the order of asking.
+    assert_ne!(given["host"]["filter"], plain_cell["host"]["filter"]);
+    let turned = line(&["--calls", "debug", "--calls", "numa"]);
+    assert_eq!(given["host"]["filter"], turned["host"]["filter"]);
+    // The profile that builds opens what its tools need, and no more.
+    let planned = |options: &[&str]| {
+        let ran = plain(&[&["plan"], options].concat());
+        assert_eq!(ran.code(), 0, "{}", ran.describe());
+        serde_json::from_str::<serde_json::Value>(&ran.out).expect("the answer of plan")["calls"]
+            .clone()
+    };
+    assert_eq!(planned(&["--profile", "shell"]), serde_json::json!([]));
+    assert_eq!(
+        planned(&["--profile", "build"]),
+        serde_json::json!(["debug"])
+    );
+    assert_eq!(
+        planned(&["--profile", "build", "--calls", "aio"]),
+        serde_json::json!(["debug", "aio"])
+    );
+    // A profile that names no group is refused before anything runs.
+    let profile = dir.join("wrong.json");
+    std::fs::write(&profile, r#"{"description": "x", "calls": ["ptrace"]}"#).unwrap();
+    let ran = plain(&["run", "--profile", &at(&profile), "--", "true"]);
+    assert_eq!(ran.code(), 2, "{}", ran.describe());
+    assert!(
+        ran.err.contains("in 'calls'") && ran.err.contains("'ptrace'"),
+        "{}",
+        ran.describe()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1710,7 +1855,7 @@ fn what_a_caller_hands_on_changes_nothing_in_the_cell() {
         assert!(ran.passed(), "{check}: {}", ran.describe());
     }
     // And the launcher still hears its children and a request to stop.
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command
         .arg("__inherited")
         .arg(EXE)
@@ -1877,10 +2022,12 @@ fn the_command_holds_no_capability_even_where_root_started_the_cell() {
             ]);
             let mut command = if as_root {
                 let mut command = Command::new("unshare");
-                command.args(["-Ur", "--", EXE]);
+                command
+                    .args(["-Ur", "--", EXE])
+                    .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"));
                 command
             } else {
-                Command::new(EXE)
+                launcher()
             };
             command.args(args).env_remove(UNLOCK);
             let ran = Launch(command).output();
@@ -2044,6 +2191,38 @@ fn a_command_that_dies_by_signal_is_reported_as_such() {
     }
     let ran = cell(&[], "sigterm", &[]);
     assert_eq!(ran.code(), 128 + 15, "{}", ran.describe());
+    if missing(&["/bin/sh"]).is_some() {
+        return;
+    }
+    // The line about it tells a signal from the number that a command can
+    // give by itself: the exit of the launcher is the same for both.
+    for (script, code, ended_by) in [
+        ("kill -ABRT $$", 134, Some(6)),
+        ("exit 134", 134, None),
+        ("kill -SEGV $$", 139, Some(11)),
+        ("exit 139", 139, None),
+        ("kill -KILL $$", 137, Some(9)),
+        ("exit 137", 137, None),
+        // One that something else died of is not the command's.
+        ("sh -c 'kill -ABRT $$'; exit 134", 134, None),
+    ] {
+        let ran = run(&chain(&[
+            system(),
+            list(&["--result", "2", "--", "/bin/sh", "-c", script]),
+        ]))
+        .output();
+        assert_eq!(ran.code(), code, "{script}: {}", ran.describe());
+        let line = line_of_last(&ran);
+        let said = (
+            &line["ended"],
+            line["code"].as_i64(),
+            line["signal"].as_i64(),
+        );
+        match ended_by {
+            Some(signal) => assert_eq!(said, (&"signal".into(), None, Some(signal)), "{script}"),
+            None => assert_eq!(said, (&"exit".into(), Some(code.into()), None), "{script}"),
+        }
+    }
 }
 
 #[test]
@@ -2448,9 +2627,16 @@ fn left_behind() -> Vec<String> {
 }
 
 /// The mounts of the caller's own namespace. A cell makes every mount of its
-/// in a namespace of its own, and none may show up in this table.
-fn mounts() -> String {
-    std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+/// in a namespace of its own, and none may show up in this table, nor may one
+/// that is there become another. The options of the filesystem behind each are
+/// left out: they are the host's to change, whatever is mounted.
+fn mounts() -> Vec<String> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split(" - ").next())
+        .map(str::to_string)
+        .collect()
 }
 
 #[test]
@@ -2815,7 +3001,7 @@ fn doctor_says_how_many_cells_this_machine_holds() {
 
 #[test]
 fn a_reader_that_goes_away_ends_the_doctor_quietly() {
-    let mut child = Command::new(EXE)
+    let mut child = launcher()
         .arg("doctor")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3245,6 +3431,83 @@ fn a_cell_that_cannot_be_built_is_reported_with_125() {
     }
 }
 
+/// Whether this process waits for a lock on a file, as the kernel lists it.
+fn waits_for_a_lock(process: u32) -> bool {
+    let process = process.to_string();
+    std::fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.get(1) == Some(&"->") && fields.get(5) == Some(&process.as_str())
+        })
+}
+
+/// A request to stop that comes when the cell has ended has nothing left to
+/// stop: the line in the record is not lost for it. And a record that nobody
+/// lets go of does not keep the launcher for good.
+#[test]
+fn a_request_to_stop_does_not_lose_the_line_of_a_cell_that_has_ended() {
+    if unavailable().is_some() {
+        return;
+    }
+    let dir = scratch("held-record");
+    let record = dir.join("record");
+    let held = std::fs::File::create(&record).unwrap();
+    rsandbox_sys::linux::lock_alone(&held).unwrap();
+    let ended = |lets_go: bool| {
+        let child = run(&chain(&[
+            system(),
+            list(&[
+                "--record",
+                record.to_str().unwrap(),
+                "--record-key",
+                dir.join("key").to_str().unwrap(),
+                "--",
+                "/usr/bin/true",
+            ]),
+        ]))
+        .piped();
+        // The command has ended, and its line waits for the record.
+        assert!(
+            wait_until(30, || waits_for_a_lock(child.id())),
+            "the launcher does not wait for the record"
+        );
+        let asked = Instant::now();
+        for signal in ["TERM", "INT", "HUP"] {
+            let sent = Command::new("kill")
+                .args(["-s", signal, &child.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success(), "{signal}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if lets_go {
+            rsandbox_sys::linux::unlock(&held).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(40), "{output:?}");
+        let lines = std::fs::read_to_string(&record).unwrap();
+        (
+            output,
+            lines.lines().map(str::to_string).collect::<Vec<_>>(),
+        )
+    };
+    let (output, lines) = ended(false);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{said}");
+    assert!(
+        said.contains("another process holds it, and did not let go of it in 10s"),
+        "{said}"
+    );
+    assert!(lines.is_empty(), "{lines:?}");
+    let (output, lines) = ended(true);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(r#""ended":"exit""#), "{lines:?}");
+}
+
 #[test]
 fn mistakes_in_the_options_are_reported_with_two() {
     if unavailable().is_some() {
@@ -3342,7 +3605,7 @@ fn recorded(key: &str, path: &str, extra: &[String], command: &[&str]) -> Ran {
 
 /// `rsandbox plan`, with `HOME` where one is given.
 fn planned(home: Option<&Path>, args: &[&str]) -> Ran {
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command.arg("plan").args(args);
     if let Some(home) = home {
         command.env("HOME", home);
@@ -3494,7 +3757,7 @@ fn a_record_is_kept_whole_and_chained() {
     let mut before: Option<String> = None;
     for (at, entry) in entries.iter().enumerate() {
         let (raw, cell, digest) = (raw[at], &cells[at], &digests[at]);
-        assert_eq!(entry["schema"], 2, "{entry}");
+        assert_eq!(entry["schema"], 3, "{entry}");
         assert_eq!(entry["cell"], *cell, "{entry}");
         match &before {
             None => assert_eq!(entry["prev"], serde_json::Value::Null, "{entry}"),
@@ -3584,30 +3847,38 @@ fn every_change_to_a_record_is_found() {
     let whole = plain(&["verify", &path, "--json"]);
     assert_eq!(whole.code(), 0, "{}", whole.describe());
     let ends = answer(&whole)["last"].as_str().unwrap().to_string();
-    let find_fault = |changed: &[String], fault: &str, complaint: &str| {
+    let find_fault = |changed: &[String], fault: &str, at: u64, complaint: &str| {
         std::fs::write(&file, changed.join("\n") + "\n").unwrap();
         let ran = plain(&["verify", &path, "--json"]);
         assert_eq!(ran.code(), 1, "{}", ran.describe());
         let said = answer(&ran);
         assert_eq!(said["whole"], false, "{said}");
         assert_eq!(said["fault"], fault, "{said}");
+        assert_eq!(said["at"], at, "{said}");
         let why = said["said"].as_str().unwrap();
         assert!(why.contains(complaint), "{said}");
     };
     // An edit inside a line, a reorder, a line cut out from inside, and a
-    // line that is not one of rSandBox's: each is found, and named.
+    // line that is not one of rSandBox's: each is found, and named. The
+    // signature of a line that was edited names that line; the chain alone,
+    // below, only the next one.
+    let after = "does not follow the line before it";
     let mut edited = lines.clone();
     edited[1] = edited[1].replace("\"exit\"", "\"time-limit\"");
-    find_fault(&edited, "broken", "does not follow the line before it");
+    find_fault(&edited, "forged", 2, "was changed after it was signed");
     let mut moved = lines.clone();
     moved.swap(1, 2);
-    find_fault(&moved, "broken", "does not follow the line before it");
+    find_fault(&moved, "broken", 2, after);
     let mut cut = lines.clone();
     cut.remove(1);
-    find_fault(&cut, "broken", "does not follow the line before it");
+    find_fault(&cut, "broken", 2, after);
     let mut extra = lines.clone();
     extra.push("{\"schema\":1}".to_string());
-    find_fault(&extra, "not-a-line", "is not a line of rSandBox");
+    find_fault(&extra, "not-a-line", 5, "is not a line of rSandBox");
+    // The last line edited: nothing follows it, so only its signature tells.
+    let mut last = lines.clone();
+    last[3] = last[3].replace("\"exit\"", "\"time-limit\"");
+    find_fault(&last, "forged", 4, "was changed after it was signed");
     std::fs::write(&file, "root:x:0:0:root\n").unwrap();
     let ran = plain(&["verify", &path]);
     assert_eq!(ran.code(), 1, "{}", ran.describe());
@@ -3637,6 +3908,20 @@ fn every_change_to_a_record_is_found() {
     std::fs::write(&file, &held).unwrap();
     let ran = plain(&["verify", &path, "--expect-last", &ends]);
     assert_eq!(ran.code(), 0, "{}", ran.describe());
+    // A record kept without signatures has its chain.
+    std::fs::remove_file(&file).unwrap();
+    for code in 0..3 {
+        let ran = recorded(
+            &key,
+            &path,
+            &list(&["--unsigned"]),
+            &["exit", &code.to_string()],
+        );
+        assert_eq!(ran.code(), code, "{}", ran.describe());
+    }
+    let mut edited: Vec<String> = text(&file).lines().map(str::to_string).collect();
+    edited[1] = edited[1].replace("\"exit\"", "\"time-limit\"");
+    find_fault(&edited, "broken", 3, after);
 }
 
 #[test]
@@ -3650,7 +3935,7 @@ fn a_record_and_its_key_are_found_from_where_the_launcher_stands() {
     let dir = scratch("record-relative");
     let work = dir.join("work");
     std::fs::create_dir(&work).unwrap();
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command
         .args([
             "run",
@@ -3674,7 +3959,7 @@ fn a_record_and_its_key_are_found_from_where_the_launcher_stands() {
     assert_eq!(text(&work.join("result.jsonl")).lines().count(), 1);
     assert!(work.join("record.key").is_file());
     // Read back from the same place, by the same name.
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command.args(["verify", "cells.jsonl"]).current_dir(&work);
     let ran = from_command(command).output();
     assert_eq!(ran.code(), 0, "{}", ran.describe());
@@ -3775,7 +4060,7 @@ fn a_record_holds_no_content_and_a_known_value_is_found_in_it() {
     assert!(!held.contains(elsewhere));
     // Values may come one per line on the standard input, where neither the
     // command line of the process nor a shell's history would hold them.
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command
         .args(["digest", "--key", &key])
         .stdin(Stdio::piped())
@@ -3958,7 +4243,7 @@ fn the_key_of_a_record_is_this_user_s_own_and_is_made_once() {
     assert_eq!(mode(key.parent().unwrap()), 0o700);
     assert_eq!(key_name(&at(&key)), names[0]);
     // `rsandbox digest` looks under the same key.
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command
         .args(["digest", "exit"])
         .env("XDG_STATE_HOME", at(&state));

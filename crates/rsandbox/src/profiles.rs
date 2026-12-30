@@ -87,6 +87,10 @@ pub struct Profile {
     /// Whether the cell has no device files.
     #[serde(default)]
     pub nodev: bool,
+    /// Groups of system calls the cell may make beside those every cell may,
+    /// as `--calls` takes them; added to the ones the command line names.
+    #[serde(default)]
+    pub calls: Vec<String>,
     /// The longest the cell may live, in seconds, where the command line
     /// names none.
     #[serde(default)]
@@ -173,6 +177,10 @@ pub fn read(text: &str, named: &str) -> Result<Profile, String> {
         crate::gate::Rule::parse(rule)
             .map_err(|error| format!("the profile '{named}', in 'reach': {error}"))?;
     }
+    for group in &profile.calls {
+        cell::calls("calls", group)
+            .map_err(|error| format!("the profile '{named}', in 'calls': {error}"))?;
+    }
     Ok(profile)
 }
 
@@ -209,6 +217,7 @@ impl Profile {
             reach,
             pids,
             nodev,
+            calls,
             time,
             memory,
             cpus,
@@ -273,6 +282,10 @@ impl Profile {
         if nodev {
             spec.dev = false;
         }
+        for group in calls {
+            let group = cell::calls("calls", &group).map_err(|error| said("calls", error))?;
+            spec.open(group);
+        }
         for path in confidential {
             let path = cell::absolute(&OsString::from(path), "confidential")
                 .map_err(|error| said("confidential", error))?;
@@ -301,6 +314,7 @@ pub struct Named {
 mod tests {
     use super::*;
     use crate::posture::{Effect, Posture, Reading};
+    use rsandbox_sys::linux::seccomp::Group;
     use std::path::{Path, PathBuf};
 
     fn empty() -> Spec {
@@ -311,14 +325,18 @@ mod tests {
             env: Vec::new(),
             cwd: PathBuf::from("/"),
             dev: true,
+            calls: Vec::new(),
             max_processes: 0,
             limits: crate::limits::Limits::default(),
             network: None,
             time_limit: None,
             reach: None,
+            engagement: None,
             notice: None,
             record: None,
             record_key: None,
+            sign_key: None,
+            unsigned: false,
             send_journal: false,
             profile: None,
             rules: Vec::new(),
@@ -526,6 +544,20 @@ mod tests {
             r#"{"description": "x", "rules": [{"effect": "deny", "reason": "r", "residue": ["magic"]}]}"#,
             "which is no kind",
         );
+        // What a field asks for is looked at when the profile is read, and not
+        // only when a cell is made with it.
+        for (field, value) in [
+            ("calls", r#"["debug", "all"]"#),
+            ("reach", r#"["lab.example:none"]"#),
+            ("memory", r#""much""#),
+            ("cpus", r#""none""#),
+            ("tmpfs_size", r#""much""#),
+        ] {
+            refused(
+                &format!(r#"{{"description": "x", "{field}": {value}}}"#),
+                &format!("in '{field}': "),
+            );
+        }
         std::fs::remove_file(&path).unwrap();
         // A path that is not absolute, and a variable that is the cell's own.
         let mut spec = empty();
@@ -540,6 +572,7 @@ mod tests {
             reach: Vec::new(),
             pids: None,
             nodev: false,
+            calls: Vec::new(),
             time: None,
             memory: None,
             cpus: None,
@@ -565,6 +598,7 @@ mod tests {
             reach: Vec::new(),
             pids: None,
             nodev: false,
+            calls: Vec::new(),
             time: None,
             memory: None,
             cpus: None,
@@ -580,6 +614,7 @@ mod tests {
         // What the command line said first is kept.
         let mut spec = empty();
         spec.max_processes = 7;
+        spec.open(Group::Numa);
         spec.time_limit = Some(3);
         Profile {
             description: "x".to_string(),
@@ -592,6 +627,7 @@ mod tests {
             reach: Vec::new(),
             pids: Some(500),
             nodev: true,
+            calls: vec!["debug".to_string()],
             time: Some(600),
             memory: Some("1G".to_string()),
             cpus: Some("2".to_string()),
@@ -604,6 +640,8 @@ mod tests {
         assert_eq!(spec.limits.memory, Some(1 << 30));
         assert_eq!(spec.limits.cpu, Some(2000));
         assert!(!spec.dev);
+        // What it opens is opened beside what the command line did.
+        assert_eq!(spec.calls, [Group::Debug, Group::Numa]);
         assert_eq!(spec.grants.len(), 1);
     }
 }

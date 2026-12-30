@@ -12,12 +12,14 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("rSandBox is for Linux, and has no code for any other system");
 
+mod ahead;
 mod apparmor;
 mod bus;
 mod capacity;
 mod cell;
 mod check;
 mod doctor;
+mod engagement;
 mod gate;
 mod hook;
 mod limits;
@@ -29,9 +31,11 @@ mod probe;
 mod profiles;
 mod record;
 mod report;
+mod sign;
 mod tls;
 mod usage;
 mod verify;
+mod walls;
 
 use rsandbox_sys::linux as sys;
 use std::ffi::OsString;
@@ -78,9 +82,24 @@ fn main() -> ExitCode {
         // Internal: the test-suite starts a launcher the way an unlucky
         // caller does.
         Some("__inherited") => inherited(&args[1..]),
-        Some("run") => run(&args[1..]),
+        // Internal: a launcher of the server's, which is told its command
+        // after it was started, and builds its cell before that or then.
+        Some(name @ ("__ready" | "__called")) => {
+            match ahead::called_for(&args[1..], name == "__ready") {
+                Ok(Some((args, ready))) => run(&args, Some(ready)),
+                Ok(None) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("rsandbox {name}: cannot wait for a call: {error}");
+                    ExitCode::from(125)
+                }
+            }
+        }
+        Some("run") => run(&args[1..], None),
         Some("plan") => posture::show(&args[1..]),
+        Some("engagement") => engagement::show(&args[1..]),
         Some("verify") => verify::show(&args[1..]),
+        Some("attest") => sign::show_attestations(&args[1..]),
+        Some("public-key") => sign::show_public(&args[1..]),
         Some("digest") => digest(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
         Some("hook") => match text(1) {
@@ -144,7 +163,7 @@ fn signal(process: Option<&str>, name: Option<&str>) -> ExitCode {
     }
 }
 
-fn run(args: &[OsString]) -> ExitCode {
+fn run(args: &[OsString], ready: Option<ahead::Ready>) -> ExitCode {
     let (spec, command) = match cell::parse(args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -152,7 +171,7 @@ fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match cell::run(spec, &command) {
+    match cell::run(spec, &command, ready) {
         Ok(end) => cell::exit(end),
         Err(error) => {
             let said = error.to_string();

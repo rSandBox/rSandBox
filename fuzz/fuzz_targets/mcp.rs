@@ -4,13 +4,15 @@
 //! One message of an MCP client over any bytes. Whatever comes, the server
 //! must end in one message that is one line: an error by its code, or a
 //! result in the shape of the protocol the message was in. A `run` call that
-//! is left for a cell names a command, and no more than the server allows.
+//! is left for a cell names a command, and no more than the server allows;
+//! and the launcher hears of it what the client said, whole or not at all.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rsandbox_fuzz::ahead;
 use rsandbox_fuzz::cell;
-use rsandbox_fuzz::mcp::{Era, Next, Server, interpret};
+use rsandbox_fuzz::mcp::{Era, Job, Next, Server, called, interpret};
 use std::ffi::OsString;
 use std::sync::OnceLock;
 
@@ -86,6 +88,34 @@ fuzz_target!(|data: &[u8]| {
                 "{}",
                 String::from_utf8_lossy(data)
             );
+            // What is sent to a launcher is the call and nothing more: the
+            // options come before `--`, and the client's words after it.
+            let Job::Cell(run) = &job else { return };
+            let Ok(order) = called(run) else { return };
+            let heard = ahead::words(&order).unwrap().expect("a whole order");
+            let asked: serde_json::Value = serde_json::from_slice(data).unwrap();
+            let asked = &asked["params"]["arguments"];
+            let end = heard.iter().position(|word| word == "--").unwrap();
+            let said = |words: &[OsString]| {
+                serde_json::json!(
+                    words
+                        .iter()
+                        .map(|word| word.to_str().unwrap())
+                        .collect::<Vec<_>>()
+                )
+            };
+            if asked["cwd"] != "--" {
+                assert_eq!(said(&heard[end + 1..]), asked["command"]);
+            }
+            let most = order.len() - 1;
+            for cut in [0, 3, 4, most / 2, most] {
+                if cut < order.len() {
+                    assert!(
+                        ahead::words(&order[..cut]).unwrap().is_none(),
+                        "cut at {cut}"
+                    );
+                }
+            }
         }
         Next::Stop(_) | Next::Nothing => {}
     }

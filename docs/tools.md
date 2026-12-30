@@ -48,6 +48,25 @@ The build is written into the workspace, which ends with the command: nothing
 else of the host was written to. A compiler's own temporary files go to
 `/tmp`, which goes with the cell.
 
+## A debugger, and a check for leaks
+
+A tracer reads and changes another process, and the system calls it needs are
+closed in a cell unless they are asked for. The profile `build` opens them;
+elsewhere `--calls debug` does. Without them a program built with
+AddressSanitizer still runs, and says at its end that its check for leaks
+could not:
+
+```console
+$ printf '#include <stdlib.h>\nint main(void) { char *volatile lost = malloc(12345); lost = 0; return 0; }\n' > leak.c
+$ rsandbox run --profile build --rw "$PWD=/work" --cwd /work -- sh -c 'gcc -g -fsanitize=address -o leak leak.c && ./leak 2>&1 | grep SUMMARY'
+SUMMARY: AddressSanitizer: 12345 byte(s) leaked in 1 allocation(s).
+```
+
+With strace on the host, `--calls debug -- strace -f -Z PROGRAM` shows the
+calls that failed, which is how to find the one a program lacks
+([system-calls.md](system-calls.md)). A tracer sees the processes of its own
+cell and no other.
+
 ## Packages: where each one puts what it makes
 
 Each package manager is run in the form that needs no network and no

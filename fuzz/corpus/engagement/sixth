@@ -1,0 +1,1 @@
+{"engagement":"six","authorized_by":"me","not_after":"2999-01-01T00:00:00Z","in_scope":["[2001:db8::/32]:443","[::ffff:10.0.0.0/104]","[64:ff9b::/96]:80","localhost"],"out_of_scope":["[::ffff:10.1.0.0/112]","[2001:db8:1::/48]","0.0.0.0/8"]}

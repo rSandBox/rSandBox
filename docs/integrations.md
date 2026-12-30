@@ -31,7 +31,7 @@ is denied and the server is the way.
 ## The server, by harness
 
 ```text
-rsandbox mcp [--at-once N] [GRANTS...]
+rsandbox mcp [--at-once N] [--ready N] [GRANTS...]
 ```
 
 The grants are the server's own command line, which the harness's
@@ -40,6 +40,14 @@ configuration holds. A tool call names a command, and can make a limit smaller:
 the server's own `--time`) and `cwd` (a directory of the cell). Nothing a model
 writes can widen the cell. An argument that is not one of these three is
 refused with the JSON-RPC error `-32602`.
+
+`--at-once` is how many cells may run at the same time, 4 unless given.
+`--ready` is how many are kept built for calls to come, 1 unless given: raise
+it for a harness that makes several calls at once, and set it to `0` where
+three sleeping processes and one to two megabytes are too much to keep. A cell
+that waits also keeps what it was granted mounted: a disk that is unmounted on
+the host stays in use until the next call, or until the server ends. Both
+options come before the grants.
 
 Every harness starts the same program, with the same arguments. What differs
 is where each keeps its configuration and how long it lets a call run: most
@@ -234,6 +242,11 @@ call goes ahead.
 What the hook wraps is the cell's grants as they stand on its own command line,
 and a harness keeps what it ran in its transcript. To keep a value out of that,
 give the hook a profile by file: `--profile ~/.config/rsandbox/cell.json`.
+
+To hold every call to [rules of
+engagement](architecture.md#rules-of-engagement), add `--engagement FILE` to
+the grants of the server or the hook, with the file where the agent cannot
+write. Each call reads it again, so one that is over ends the work.
 
 ## The command line, for any harness whose tool is your own code
 

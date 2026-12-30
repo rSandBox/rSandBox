@@ -1,5 +1,5 @@
 {
-  "description": "What compiles and tests: the system's programs, a place to build in that is granted beside it, and room to write under /tmp and /var/tmp. Up to an hour, and 1024 processes at once.",
+  "description": "What compiles and tests: the system's programs, a place to build in that is granted beside it, and room to write under /tmp and /var/tmp. Its programs may trace each other, as a debugger and the leak check of AddressSanitizer do. Up to an hour, and 1024 processes at once.",
   "ro": ["/usr", "/etc"],
   "ro_if_there": ["/bin", "/sbin", "/lib", "/lib64"],
   "tmpfs": ["/tmp", "/var/tmp"],
@@ -7,6 +7,7 @@
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME": "/tmp"
   },
+  "calls": ["debug"],
   "pids": 1024,
   "time": 3600,
   "rules": [

@@ -106,6 +106,26 @@ pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     }))
 }
 
+/// Say `bytes` into `socket`, as much of them as it takes, and answer how
+/// many it took: with `waits`, when it has taken some; without, at once, with
+/// an error where it takes none now. Where nobody holds the other end the
+/// answer is an error, `EPIPE`, and no signal is raised, whatever this
+/// process does with `SIGPIPE`.
+pub fn say(socket: &impl AsFd, bytes: &[u8], waits: bool) -> io::Result<usize> {
+    let flags = libc::MSG_NOSIGNAL | if waits { 0 } else { libc::MSG_DONTWAIT };
+    // SAFETY: `socket` is an open descriptor, and the kernel reads at most
+    // `bytes.len()` bytes from a slice that is that long.
+    let said = unsafe {
+        libc::send(
+            socket.as_fd().as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            flags,
+        )
+    };
+    usize::try_from(said).map_err(|_| last_error())
+}
+
 /// The room a control message takes that carries one descriptor, as the
 /// kernel's `CMSG_SPACE` counts it: a header and the descriptor, each rounded
 /// up to the length of a long, which is the alignment of a header.

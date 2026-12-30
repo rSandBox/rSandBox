@@ -65,6 +65,14 @@ impl Ran {
     }
 }
 
+/// The program, which keeps its keys where the build keeps what is the tests'
+/// own, and leaves this user's as they are.
+fn launcher() -> Command {
+    let mut command = Command::new(EXE);
+    command.env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"));
+    command
+}
+
 /// Arguments as text.
 fn list(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_string()).collect()
@@ -103,7 +111,7 @@ fn from_command(mut command: Command) -> Launch {
 
 /// `rsandbox` without `run`.
 fn plain(args: &[&str]) -> Ran {
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command.args(args);
     from_command(command).output()
 }
@@ -141,7 +149,7 @@ impl Launch {
 
 /// `rsandbox run` with the given grants and command, about to be started.
 fn run(args: &[String]) -> Launch {
-    let mut command = Command::new(EXE);
+    let mut command = launcher();
     command.arg("run").args(args).env_remove(UNLOCK);
     Launch(command)
 }
@@ -822,7 +830,7 @@ fn a_line_is_kept_for_each_connection_and_the_chain_is_whole() {
         .collect();
     assert_eq!(lines.len(), 5, "{lines:?}");
     let entry = lines.last().unwrap();
-    assert_eq!(entry["schema"], 2);
+    assert_eq!(entry["schema"], 3);
     assert_eq!(
         entry["gate"]["port"],
         gate_port.parse::<u16>().unwrap(),
@@ -842,7 +850,7 @@ fn a_line_is_kept_for_each_connection_and_the_chain_is_whole() {
 
     let mut saw = std::collections::BTreeMap::new();
     for line in &lines[..4] {
-        assert_eq!(line["schema"], 2, "{line}");
+        assert_eq!(line["schema"], 3, "{line}");
         assert_eq!(line["kind"], "connection", "{line}");
         assert_eq!(line["cell"], entry["cell"], "{line}");
         assert!(line["at"]["unix_ns"].as_u64().is_some());
@@ -1110,6 +1118,72 @@ fn a_line_that_cannot_be_kept_ends_the_cell() {
     std::fs::remove_dir(&record).expect("the place of the record is free again");
 }
 
+/// The line of a connection waits for its turn where many cells keep one
+/// record. A signal that comes meanwhile, as the end of the cell is one, does
+/// not lose it.
+#[test]
+fn the_line_of_a_connection_waits_for_its_turn_through_a_signal() {
+    if unavailable().is_some() {
+        return;
+    }
+    let host = Host::start();
+    let dir = scratch("turn");
+    let record = dir.join("record");
+    let port = host.port.to_string();
+    let held = std::fs::File::create(&record).unwrap();
+    rsandbox_sys::linux::lock_alone(&held).unwrap();
+    let had = host.ended();
+    let mut child = run(&chain(&[
+        system(),
+        list(&[
+            "--reach",
+            &format!("127.0.0.1:{port}"),
+            "--record",
+            &at(&record),
+            "--record-key",
+            &at(&dir.join("key")),
+        ]),
+        list(&[
+            "--",
+            BIN,
+            "__check",
+            "gate-http",
+            &format!("http://127.0.0.1:{port}/"),
+        ]),
+    ]))
+    .piped();
+    let launcher = child.id().to_string();
+    let waits = || {
+        text(Path::new("/proc/locks")).lines().any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.get(1) == Some(&"->") && fields.get(5) == Some(&launcher.as_str())
+        })
+    };
+    assert!(wait_until(30, || host.ended() > had), "no connection");
+    // The program may end as its connection does, and the launcher is told so
+    // by a signal of the kernel's: from then on it asks again and again, and
+    // is not seen to wait. Either way it is there for as long as this takes.
+    wait_until(2, waits);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the launcher does not wait for the record"
+    );
+    let sent = Command::new("kill")
+        .args(["-s", "CHLD", &launcher])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    std::thread::sleep(Duration::from_millis(100));
+    rsandbox_sys::linux::unlock(&held).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    let lines = text(&record);
+    let lines: Vec<&str> = lines.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains(r#""kind":"connection""#), "{lines:?}");
+}
+
 #[test]
 fn the_cell_ending_cuts_what_is_open_through_the_gate() {
     if unavailable().is_some() {
@@ -1374,7 +1448,7 @@ fn the_gate_is_not_opened_without_the_locks_that_hold_the_network() {
 fn a_plan_names_the_gate() {
     let home = scratch("home");
     let said = |args: &[&str]| {
-        let mut command = Command::new(EXE);
+        let mut command = launcher();
         command.arg("plan").args(args).env("HOME", &home);
         let ran = from_command(command).output();
         assert_eq!(ran.code(), 0, "{}", ran.describe());
@@ -1764,10 +1838,7 @@ fn a_tunnel_to_a_name_speaks_tls_only_to_the_server_it_was_opened_to() {
 /// Whether memory and processor limits can be kept here, as a profile that
 /// sets them needs. Fails where they must be.
 fn limits_here() -> bool {
-    let out = Command::new(EXE)
-        .args(["doctor", "--json"])
-        .output()
-        .unwrap();
+    let out = launcher().args(["doctor", "--json"]).output().unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let probe = report["probes"]
         .as_array()

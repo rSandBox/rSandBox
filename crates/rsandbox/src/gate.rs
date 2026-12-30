@@ -40,6 +40,7 @@
 //! ([`resolve`](crate::gate::resolve)): the resolver blocks, and the
 //! launcher has to stay free to pass a stop request on.
 
+use crate::engagement::Engagement;
 use rsandbox_sys::linux as sys;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -113,6 +114,14 @@ impl Ports {
         }
     }
 
+    /// Each of them.
+    fn each(&self) -> &[u16] {
+        match self {
+            Ports::Web => &[80, 443],
+            Ports::One(one) => std::slice::from_ref(one),
+        }
+    }
+
     fn said(self) -> String {
         match self {
             Ports::Web => String::new(),
@@ -169,7 +178,7 @@ impl Name {
 
     /// Whether this rule's name is `asked`, or the end of it: `example.com`
     /// is `example.com` and everything under it, and never `notexample.com`.
-    fn covers(&self, asked: &Name) -> bool {
+    pub(crate) fn covers(&self, asked: &Name) -> bool {
         asked.0 == self.0 || asked.0.ends_with(&format!(".{}", self.0))
     }
 }
@@ -275,8 +284,13 @@ impl Rule {
         let ports = match self {
             Rule::Name { ports, .. } | Rule::Net { ports, .. } => ports.said(),
         };
+        format!("{}{ports}", self.place())
+    }
+
+    /// The name or the range of the rule as text, without its port.
+    pub(crate) fn place(&self) -> String {
         match self {
-            Rule::Name { name, .. } => format!("{name}{ports}"),
+            Rule::Name { name, .. } => name.to_string(),
             Rule::Net {
                 address, prefix, ..
             } => {
@@ -291,11 +305,18 @@ impl Rule {
                     format!("{address}/{prefix}")
                 };
                 if matches!(address, IpAddr::V6(_)) {
-                    format!("[{spelled}]{ports}")
+                    format!("[{spelled}]")
                 } else {
-                    format!("{spelled}{ports}")
+                    spelled
                 }
             }
+        }
+    }
+
+    /// Each port the rule is for.
+    pub(crate) fn ports(&self) -> &[u16] {
+        match self {
+            Rule::Name { ports, .. } | Rule::Net { ports, .. } => ports.each(),
         }
     }
 }
@@ -335,6 +356,11 @@ impl Rules {
     /// The rules as text, for the line about the cell.
     pub fn said(&self) -> Vec<String> {
         self.0.iter().map(Rule::said).collect()
+    }
+
+    /// Each of the rules.
+    pub(crate) fn each(&self) -> impl Iterator<Item = &Rule> {
+        self.0.iter()
     }
 
     /// Take one more rule, once.
@@ -409,7 +435,7 @@ impl Rules {
 /// where it carries one: mapped, as `::ffff:10.0.0.1` is, or under the
 /// well-known prefix of NAT64. A socket takes the first as the second, and a
 /// translator sends the second to it.
-fn carried(address: IpAddr) -> Option<IpAddr> {
+pub(crate) fn carried(address: IpAddr) -> Option<IpAddr> {
     let IpAddr::V6(six) = address else {
         return None;
     };
@@ -438,7 +464,7 @@ fn flattened(address: IpAddr) -> IpAddr {
 /// fourth version is named by a range of the fourth that holds the one it
 /// carries, or by a range of the sixth written inside the space that
 /// carries it, and by no wider range of the sixth.
-fn range_names(net: IpAddr, prefix: u8, address: IpAddr) -> bool {
+pub(crate) fn range_names(net: IpAddr, prefix: u8, address: IpAddr) -> bool {
     let Some(four) = carried(address) else {
         return same_family(net, address) && in_range(net, prefix, address);
     };
@@ -460,7 +486,7 @@ fn same_family(one: IpAddr, other: IpAddr) -> bool {
     )
 }
 
-fn in_range(net: IpAddr, prefix: u8, address: IpAddr) -> bool {
+pub(crate) fn in_range(net: IpAddr, prefix: u8, address: IpAddr) -> bool {
     match (net, address) {
         (IpAddr::V4(net), IpAddr::V4(address)) => {
             let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
@@ -1632,6 +1658,8 @@ type Tell = Box<dyn FnMut(&Ended) -> io::Result<()>>;
 pub struct Gate {
     /// What the cell may reach.
     rules: Rules,
+    /// The rules of engagement the cell is held to besides, where it is.
+    engagement: Option<Engagement>,
     /// The port of the gate on the cell's own loopback.
     port: u16,
     /// The launcher's end of the pair the listeners come over. It is read
@@ -1703,6 +1731,7 @@ impl Gate {
         mine.set_nonblocking(true)?;
         Ok(Self {
             rules,
+            engagement: None,
             port,
             channel: Some(mine),
             stage_end: Some(stage_end),
@@ -1723,6 +1752,22 @@ impl Gate {
         })
     }
 
+    /// Hold what goes through the gate to an engagement besides its rules.
+    /// It allows nothing that the rules do not.
+    pub fn hold_to(&mut self, engagement: Engagement) {
+        self.engagement = Some(engagement);
+    }
+
+    /// Take over what the stage of a cell built ahead hands over, or has
+    /// handed over, to `other`: the listeners of that cell are this gate's.
+    /// The rules, the engagement and where lines are kept are this one's.
+    pub fn take_the_place_of(&mut self, other: &mut Gate) {
+        self.port = other.port;
+        self.channel = other.channel.take();
+        self.stage_end = None;
+        self.listeners = std::mem::take(&mut other.listeners);
+    }
+
     /// The port of the gate, as the cell is told of it.
     pub fn port(&self) -> u16 {
         self.port
@@ -1737,6 +1782,17 @@ impl Gate {
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
             .unwrap_or(0);
         (1024 + drawn % (u32::from(u16::MAX) - 1024)) as u16
+    }
+
+    /// Say nothing on the launcher's error stream of what is refused.
+    pub fn says_nothing(&mut self) {
+        self.said = SAID_AT_MOST;
+        self.no_more_said = true;
+    }
+
+    /// Whether a rule names this address and port.
+    pub fn names(&self, address: IpAddr, port: u16) -> bool {
+        self.rules.names_address(address, port)
     }
 
     /// Keep a line for each connection through `tell`. It is called from the
@@ -1979,6 +2035,7 @@ impl Gate {
     /// to be resolved, and to what is over.
     fn serve(&mut self) -> io::Result<()> {
         reap(&mut self.dying);
+        self.end_with_the_engagement();
         for target in std::mem::take(&mut self.ready) {
             if self.broken.is_some() {
                 break;
@@ -2008,6 +2065,28 @@ impl Gate {
             }
         }
         self.sweep()
+    }
+
+    /// Where the engagement is over, end every connection to the other side
+    /// that it was made under: what waits to be carried is not, and the line
+    /// of each says why. The time limit of the cell ends it before that, and
+    /// this is for what the limit does not see: the time a cell is given to
+    /// stop in, and a machine that slept, whose limit slept with it.
+    fn end_with_the_engagement(&mut self) {
+        let Some(why) = self.engagement.as_ref().and_then(Engagement::over) else {
+            return;
+        };
+        for connection in &mut self.open {
+            let reaches = connection.remote.is_some() || connection.connecting.is_some();
+            if !reaches || connection.end.is_some() {
+                continue;
+            }
+            stop_working(connection, &mut self.dying);
+            connection.remote = None;
+            connection.to_remote.clear();
+            connection.to_cell.clear();
+            connection.end = Some(End::Refused(why.clone()));
+        }
     }
 
     /// Close the gate on something the gate cannot see to. The launcher ends
@@ -2487,27 +2566,21 @@ impl Gate {
             connection.began = now;
             connection.deadline = now + LIMIT;
         }
+        // An address asked for by itself needs a rule for its range: a name
+        // is no substitute for it. A name is looked at before it is looked
+        // up: the host's resolver is never asked about one that no rule names.
+        if let Err(why) = self.allows(&asked) {
+            return self.refuse(at, why);
+        }
         match &asked.place {
-            Place::Name(name) => {
-                // Looked at before it is looked up: the host's resolver is
-                // never asked about a name that no rule names.
-                if !self.rules.reaches_name(name, asked.port) {
-                    return self.refuse(at, format!("no rule of the gate names {}", asked.said()));
+            Place::Name(name) => match self.remembered(name.text()) {
+                Some(found) => self.addresses_found(at, found),
+                None => {
+                    self.open[at].step = Step::Waiting;
+                    Ok(())
                 }
-                match self.remembered(name.text()) {
-                    Some(found) => self.addresses_found(at, found),
-                    None => {
-                        self.open[at].step = Step::Waiting;
-                        Ok(())
-                    }
-                }
-            }
-            // An address asked for by itself needs a rule for its range: a
-            // name is no substitute for it.
+            },
             Place::Address(address) => {
-                if !self.rules.names_address(*address, asked.port) {
-                    return self.refuse(at, format!("no rule of the gate names {}", asked.said()));
-                }
                 let address = flattened(*address);
                 self.connect(at, VecDeque::from([SocketAddr::new(address, asked.port)]))
             }
@@ -2674,15 +2747,39 @@ impl Gate {
             Ok(found) => found,
             Err(why) => return self.fail(at, format!("the name was not resolved: {why}")),
         };
+        // The name took its time to be resolved: what it is held to is asked
+        // again, for the engagement may have ended since.
+        if let Err(why) = self.allows(&asked) {
+            return self.refuse(at, why);
+        }
         let mut rest = VecDeque::new();
+        // Whether a rule took an address that the engagement did not.
+        let mut unknown = false;
         for address in found {
             let to = SocketAddr::new(flattened(address), asked.port);
             if rest.len() == ADDRESSES_AT_MOST {
                 break;
             }
-            if self.rules.takes_resolved(to.ip(), asked.port) && !rest.contains(&to) {
-                rest.push_back(to);
+            if !self.rules.takes_resolved(to.ip(), asked.port) || rest.contains(&to) {
+                continue;
             }
+            match (&self.engagement, &asked.place) {
+                (Some(engagement), Place::Name(name))
+                    if !engagement.takes(name, to.ip(), asked.port) =>
+                {
+                    unknown = true;
+                }
+                _ => rest.push_back(to),
+            }
+        }
+        if rest.is_empty() && unknown {
+            return self.refuse(
+                at,
+                String::from(
+                    "the engagement does not know what the name resolves to now: the address is \
+                     neither pinned for it nor in scope, or it is out of scope",
+                ),
+            );
         }
         if rest.is_empty() {
             return self.refuse(
@@ -3114,12 +3211,20 @@ impl Gate {
         Ok(())
     }
 
-    /// Whether a rule of the gate names what was asked for: the name, or the
-    /// range of the address.
-    fn allows(&self, asked: &Asked) -> bool {
-        match &asked.place {
+    /// Whether a rule of the gate names what was asked for, the name or the
+    /// range of the address, and the engagement holds it where there is one:
+    /// `Err` says why not.
+    fn allows(&self, asked: &Asked) -> Result<(), String> {
+        let named = match &asked.place {
             Place::Name(name) => self.rules.reaches_name(name, asked.port),
             Place::Address(address) => self.rules.names_address(*address, asked.port),
+        };
+        if !named {
+            return Err(format!("no rule of the gate names {}", asked.said()));
+        }
+        match &self.engagement {
+            Some(engagement) => engagement.allows(&asked.place, asked.port),
+            None => Ok(()),
         }
     }
 
@@ -3406,13 +3511,13 @@ impl Gate {
             // is asked on this connection.
             return self.not_moved(at, asked, CAME_AFTER_THE_END);
         }
-        if !self.allows(&asked) {
+        if let Err(why) = self.allows(&asked) {
             // The line of the place the connection went to is kept, and the
             // request refused has its own, as that of a connection that was
             // never made.
             self.let_go(at, End::Moved);
-            self.open[at].asked = Some(asked.clone());
-            return self.refuse(at, format!("no rule of the gate names {}", asked.said()));
+            self.open[at].asked = Some(asked);
+            return self.refuse(at, why);
         }
         self.open[at].tunnel_after_body = upgrade;
         let leg = match body {
@@ -3641,23 +3746,35 @@ pub fn resolve() -> ExitCode {
         Ok(name) => name,
         Err(why) => return not_resolved(&mut out, &why),
     };
+    match addresses_of(&name) {
+        Ok(found) => {
+            for address in found {
+                let _ = writeln!(out, "{address}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(why) => not_resolved(&mut out, &why),
+    }
+}
+
+/// What `name` resolves to now, each address once and in the order the
+/// system's resolver gives them. It blocks for as long as that takes.
+pub(crate) fn addresses_of(name: &Name) -> Result<Vec<IpAddr>, String> {
     // Only the addresses: no port is looked up, so nothing but the name is
     // asked of the system's resolver.
-    match (name.text(), 0u16).to_socket_addrs() {
-        Ok(found) => {
-            let mut any = false;
-            for address in found {
-                let _ = writeln!(out, "{}", address.ip());
-                any = true;
-            }
-            if any {
-                ExitCode::SUCCESS
-            } else {
-                not_resolved(&mut out, "the name resolved to nothing")
-            }
+    let found = (name.text(), 0u16)
+        .to_socket_addrs()
+        .map_err(|error| error.to_string())?;
+    let mut addresses = Vec::new();
+    for address in found {
+        if !addresses.contains(&address.ip()) {
+            addresses.push(address.ip());
         }
-        Err(error) => not_resolved(&mut out, &error.to_string()),
     }
+    if addresses.is_empty() {
+        return Err("the name resolved to nothing".to_string());
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]
@@ -4946,6 +5063,59 @@ mod scenes {
         assert_eq!(line.ended, "closed");
         assert_eq!(line.sent, SIZE as u64);
         assert_eq!(line.received, SIZE as u64);
+    }
+
+    #[test]
+    fn a_tunnel_open_when_the_engagement_ends_carries_nothing_more() {
+        let (port, server) = served(|stream| {
+            assert_eq!(take(stream, 5), b"hello");
+            stream.write_all(b"hi").unwrap();
+            // The tunnel is closed at the end, and what the program said
+            // after it never comes.
+            let mut late = Vec::new();
+            let _ = stream.read_to_end(&mut late);
+            assert_eq!(late, b"");
+        });
+        let wall = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+        };
+        let place = format!("127.0.0.1:{port}");
+        let ends = wall().as_secs() + 2;
+        let mut opened = opened(&[&place], false);
+        opened
+            .gate
+            .hold_to(crate::engagement::of_a_test(&[&place], ends));
+        let program = program(opened.port, move |stream| {
+            stream.write_all(&socks([127, 0, 0, 1], port)).unwrap();
+            assert_eq!(take(stream, 2), [5, 0]);
+            assert_eq!(take(stream, 10), made([127, 0, 0, 1], port));
+            stream.write_all(b"hello").unwrap();
+            assert_eq!(take(stream, 2), b"hi");
+            // As on a machine that slept past the end: no limit of the cell
+            // rang, and the next thing said is what the gate wakes for.
+            std::thread::sleep(Duration::from_secs(ends + 1).saturating_sub(wall()));
+            stream.write_all(b"late").unwrap();
+            let mut more = Vec::new();
+            let _ = stream.read_to_end(&mut more);
+            assert_eq!(more, b"");
+        });
+        drive(
+            &mut opened.gate,
+            |gate| gate.told().connections == 1,
+            "one connection",
+        );
+        server.join().unwrap();
+        program.join().unwrap();
+        let line = line(&opened, 0);
+        assert_eq!(line.ended, "refused");
+        assert_eq!(
+            line.why.as_deref(),
+            Some("the engagement ended at 2999-01-01T00:00:00Z")
+        );
+        assert_eq!((line.sent, line.received), (5, 2));
+        assert!(opened.gate.broken.is_none());
     }
 
     #[test]

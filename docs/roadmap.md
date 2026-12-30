@@ -3,17 +3,22 @@
 rSandBox is for Linux. No step below adds a feature for Windows or for macOS,
 and none adds a graphical interface: neither is planned.
 
-**Status on 24 December 2026: version 0.2.1.** rSandBox is the Research
+**Status on 31 December 2026: version 0.3.0.** rSandBox is the Research
 SandBox: a local layer that runs AI agents, proofs of concept and untrusted
 packages in cells whose reach is set outside the model, and leaves a record
 of every run that someone else can check. In short: **scope outside the
 model, evidence outside the agent.** The order below comes from the research
 of 20 December 2026 on what security researchers lack (its report is kept
 outside the repository): scope and evidence first, because no other
-sandbox offers them; agent operations second, because they bring users;
-observation third and a kernel of its own last, because they are the most
-work, and until then the cases that need them run rSandBox inside a VM
-([threat-model.md](threat-model.md)).
+sandbox offers them.
+
+**Changed on 30 December 2026: one speciality.** From here on rSandBox is
+built for one job: finding out whether a vulnerability report proves what it
+claims, with a small model that runs on the same machine. The model designs
+the experiments, cells run them, and a fixed rule decides. A feature is built
+where that job needs it, and what was planned for other uses is listed under
+[Set aside](#set-aside) with the reason. Cases that need a kernel of their
+own run rSandBox inside a VM ([threat-model.md](threat-model.md)).
 
 [direction.md](direction.md) holds the design underneath: BSD's ideas built
 in Rust on the cells (jails, unveil, pledge, Capsicum, ZFS-style snapshots,
@@ -38,62 +43,91 @@ Built on the five steps agreed on 17 December 2026 and the exposure guard
 * The filter refuses the requests that type into a terminal; `--tmpfs-size`.
 * Memory and processor limits through cgroup v2.
 
-## 0.3: scope and evidence
+## 0.3.0: scope and evidence (released)
 
-* **Rules of engagement.** A file that states an engagement: who
-  authorized it, until when, the targets by name and range, the ports, what
-  is out of scope. Every cell is checked against it before it runs, names
-  are pinned to the addresses they resolved to when it was signed, and the
-  record carries its digest.
-* **Signed records.** Each line signed with Ed25519 by a key of the
-  launcher's, in the form of in-toto attestations, so that a reader who was
-  not there can check who ran what under which scope. Optionally, an RFC
-  3161 timestamp and the head of the chain sent off the host.
-* **A filter that denies by default.** An allow list of system calls,
-  widened per profile where a tool needs more, in place of the deny list.
-* **Tripwires and holds.** Decoy credentials in a cell that end it, and
-  hold the next cell for a person, when they are read or used.
-* **An egress canary for `plan`.** A check that the cell's way out is
-  where `plan` says it is.
-* **The suite on arm64** in continuous integration.
+* **Rules of engagement.** A file that states an
+  engagement: who authorized it, until when, the targets by name and range,
+  the ports, what is out of scope. Every cell is checked against it before it
+  runs, names are pinned to the addresses they resolved to when it was
+  agreed, and the record carries its digest
+  ([architecture.md](architecture.md#rules-of-engagement)). Whoever
+  authorizes the work can sign the file.
+* **Cells ready before the call.** The server of
+  `rsandbox mcp` keeps cells built and waiting, and sets up their limits once.
+  What a call may do is still decided when it is made
+  ([architecture.md](architecture.md#the-server)).
+* **Signed records.** Each line signed with Ed25519
+  by a key of the launcher's, in the form of in-toto attestations, so that a
+  reader who was not there can check who ran what under which scope
+  ([architecture.md](architecture.md#the-signature-of-a-line)). The digest
+  of the last line is what an RFC 3161 authority stamps, and what is kept off
+  the host as a witness.
+* **A filter that denies by default.** An allow
+  list of system calls, widened by `--calls` or a profile where a tool needs
+  more, in place of the deny list ([system-calls.md](system-calls.md)).
+* **The walls of a cell, tried.** `rsandbox plan
+  --probe` builds the cell and tries to get out of it, before anything hostile
+  is run on that machine ([architecture.md](architecture.md#the-walls-tried)).
+* **The suite on arm64** in continuous integration: small machines are where
+  a local model is wanted, and many of them are arm64.
 
 Finished when: a cell outside its engagement is refused before it runs; a
 record verifies offline with a public key alone; and the deny-by-default
-filter runs every recipe of [tools.md](tools.md).
+filter runs every recipe of [tools.md](tools.md). It is: each of the three is
+a test.
 
-## 0.4: agent operations
+## 0.4: proving a report
 
-* **An MCP proxy for other security servers**, so that an agent's calls to
-  third-party tools (scanners, CAPE or Joe Sandbox, threat-intelligence
-  services) run in cells and land in the same record.
-* **Transactional workspaces.** A writable grant taken as a copy, with a
-  report of the files dropped and changed, and commit or roll back.
-* **Credentials at the edge.** Secrets the gate adds to requests for the
-  hosts that need them, with a certificate authority per cell, so that no
-  secret is readable inside it.
-* **More research profiles,** and exports: STIX, MISP, SARIF and an evidence
-  bundle.
-* **A sandbox provider for AISI's Inspect toolkit,** beside its Docker,
-  Kubernetes and Proxmox ones.
+A command that takes a report's claim and its proof of concept, runs the
+experiments that tell a real vulnerability from one that only looks it, and
+says **proven**, **not proven** or **cannot tell**. It needs no model: a
+person can write the experiments. The first kind of report is one of memory
+safety in a C or C++ program that reads a file or its standard input, because
+there the kernel and the sanitizer say what happened, and the proof of
+concept has no say in it.
 
-## 0.5: observation
+* **Experiments in one file:** the claim, a harmless twin of the input, a
+  guard at the place the report blames, a check that the program still does
+  its work, and other versions the report names.
+* **The same clean copy for every run.** No run sees what another one left.
+* **A signal the proof of concept cannot fake:** how the target itself ended,
+  as the kernel tells it, and not what is printed about it.
+* **A fixed rule,** written down and tested against reports made to fool it.
+  Whatever it cannot decide is "cannot tell", with the reason.
+* **A signed verdict** that names the runs it rests on, so that someone else
+  can check it offline and run it again.
 
-* **System calls, observed** through seccomp's user notification, without
-  privileges and without eBPF, and a wrapper for `rr` to record and replay.
-* **Network laboratory modes:** a sinkhole, packet capture, interception of
-  TLS for the hosts granted, and replay.
-* **A reproduction mode** that runs a record's cell again and attests what
-  came of it.
+Finished when: on a set of known vulnerabilities with their patches, and of
+false reports made from them, the rule separates the two; no false report of
+the set is called proven; and every verdict verifies with a public key alone.
 
-## 1.0: tiers
+## 0.5: the model beside it
 
-* **A microVM tier** (libkrun or rust-vmm) under the same policy, gate and
-  record, for live malware and kernel exploits.
-* Cedar for policy; Landlock's rules for namespaces and capabilities (ABI
-  12) where the kernel has them; anchoring records in a transparency log.
+* **The benchmark,** about 200 reports, half of them true, with projects that
+  were never used for training. The same reports, cells and rule for every
+  model it measures.
+* **The model's three forms:** the twin, the guard and the command that runs
+  the target, each in a shape that is checked before it is used.
+* **More kinds of report,** one at a time, each with a signal of its own that
+  cannot be faked, and each only after the one before it holds.
 
-With one or two developers this is about nine to thirteen months of work
-after 0.2.0: 1.0 around the end of 2027.
+## Set aside
+
+Planned before, and not built, because proving a report does not need them:
+
+* Tripwires and decoy credentials. They notice a theft after it happened. A
+  proof of concept runs with no network and no credentials, so there is
+  nothing for it to take and nowhere to send it.
+* A proxy for other MCP servers, credentials added at the gate, exports to
+  STIX and MISP, and a provider for AISI's Inspect toolkit.
+* The network laboratory: a sinkhole, packet capture and interception of TLS.
+* Cedar for policy, and a transparency log for records.
+* A microVM tier, for kernel exploits and live malware. A report about the
+  kernel ends as "cannot tell" here, and says why.
+* What the phases below still list as to do: undo, a check of delegations, the
+  built-in agents, and joining other tools. Workspaces that roll back, of
+  [direction.md](direction.md), come only as far as 0.4 needs them: the same
+  clean copy for every run.
 
 ## Phase 0: the cell (done)
 
@@ -103,8 +137,8 @@ behind. 91 tests; formatting and lint clean in debug and release;
 compile-checked for every Linux target the Rust toolchain publishes.
 
 What would show it is finished on more than one machine: the suite run on bare
-metal, and on a machine that is not x86-64. Through continuous integration it
-has run on a second kernel series.
+metal. Through continuous integration it has run on a second kernel series,
+and since 0.3.0 on a machine that is not x86-64: arm64.
 
 ## Phase 1: a cell that can be read
 
@@ -129,7 +163,7 @@ Make a cell legible to the tools that already govern agents.
   `browser`, `desktop`, `device`, `poc` or `package`, or a JSON file of the same shape, and
   rules on posture; exit code 3 when a rule would need a person and there is
   none to ask.
-* **To do:** the signature of each line of a record.
+* **Done, in the source:** the signature of each line of a record.
 
 Finished when: a cell's record can be verified after an edit, a reorder and an
 interior deletion, and the truncation of its newest line is caught by a
@@ -353,7 +387,8 @@ their records say so.
 * The kernel tables that Rust publishes no target for (MIPS, m68k, 32-bit
   RISC-V and SPARC, CSKY, Hexagon, big-endian ARM, AArch64 ILP32) compiled
   with `-Z build-std` in continuous integration, if that proves possible.
-* The suite run on other machines than x86-64, in emulation or on hardware.
+* The suite run on machines other than x86-64 and arm64, in emulation or on
+  hardware.
 
 ## Phase 8: releases
 
@@ -364,7 +399,8 @@ change to the program. Version 0.2.0 was released on 21 December 2026, with
 the five steps above, the exposure guard and the foundation for security
 research; 0.1.1 was yanked on crates.io the same day. Version 0.2.1 followed on
 24 December 2026, with the bugs of 0.2.0 that testing its claims in real cells
-found. From 0.2.0 on, the release workflow publishes both crates to
+found, and version 0.3.0 on 31 December 2026, with rules of engagement, signed
+records and a filter that denies by default. From 0.2.0 on, the release workflow publishes both crates to
 crates.io from the tag, so a GitHub release and a crates.io version are one
 tree. The suite has not run on machines that are not virtual. Until the bare
 metal, everything here is a prototype, and the documents say so.

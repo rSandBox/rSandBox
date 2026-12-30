@@ -4,13 +4,15 @@ How rSandBox confines agents, and what is to be built on top of that for
 governance and logging. rSandBox is for Linux; nothing here is for any other
 system, and none of it has a graphical interface.
 
-Status, 18 December 2026. **Built and tested:** sections 2 and 3, the
+Status, 30 December 2026. **Built and tested:** sections 2 and 3, the
 enforcement, the network by port included; the reading of the posture of
 section 4; the record of section 5, its chain and its copy to journald; the
 profiles and rules of section 6; and the server and the hooks of section 9.
-**Designed, not built:** undo, the signature of a record, and sections 7
-and 8. Each fact about Linux, NIST, OWASP or the law was taken from the
-primary source named in section 11 on that date, and each fact about a
+The signature of a record is built too
+([architecture.md](architecture.md#the-signature-of-a-line)).
+**Designed, not built:** undo, and sections 7 and 8; the
+[roadmap](roadmap.md#set-aside) sets them aside. Each fact about Linux, NIST, OWASP or the law was taken from the
+primary source named in section 11 on the day it names, and each fact about a
 harness from the page [integrations.md](integrations.md) names, with the
 day it was read; what is inference is marked as such.
 
@@ -77,6 +79,7 @@ where, how much, how it ended, and never what went across.
 | `--net PORTS` | may connect to those TCP ports, and to no others | `actions={"connect"}`, once per port | the port as `location` |
 | `--listen PORTS` | may bind and listen on those TCP ports | `actions={"listen"}`, once per port | |
 | `--udp` | may send and receive datagrams on any port | an unconstrained `connect` over UDP | none: the kernel has no rule for UDP ports yet |
+| `--calls GROUP` | may make the system calls of that group too | `constraints` | attributes |
 | `--pids N`, `--nodev`, `--env` | bounds and the rest of the scope | `constraints` | attributes |
 
 Three properties follow from enforcement rather than from a check:
@@ -174,11 +177,10 @@ signed digest files are the working example.
 
 Built: `rsandbox verify FILE` reads a chain back and names the first line that
 is wrong, by its number; `--expect-last HASH` is the witness, and says whether
-the record still ends where the witness says it does. Not built: an Ed25519
+the record still ends where the witness says it does; and an Ed25519
 signature of each line by the launcher's key (FIPS 186-5), as veritrail signs
-its delegations. Until it is, whoever can write the record can change it, and
-the chain shows that without preventing it. And a launcher that is killed
-writes no line: the record then says nothing of that cell.
+its delegations, which a reader checks with the public key alone. A launcher
+that is killed writes no line: the record then says nothing of that cell.
 
 **Why it is the launcher's own file, and not something the system keeps.**
 Each of the obvious anchors was checked, and none holds for an unprivileged

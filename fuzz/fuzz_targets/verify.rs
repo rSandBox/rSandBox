@@ -12,12 +12,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use rsandbox_fuzz::record::digest;
-use rsandbox_fuzz::verify::{Fault, check, expect};
+use rsandbox_fuzz::verify::{Fault, check, expect, holds};
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
     // Not whole: one of the faults, each in a sentence.
-    let Ok(found) = check(&text) else {
+    let Ok(found) = check(&text, &[], false) else {
         return;
     };
     // As many lines as the text holds, each naming a cell.
@@ -29,12 +29,21 @@ fuzz_target!(|data: &[u8]| {
     );
     assert_eq!(found.first_cell.is_some(), found.lines > 0, "{found:?}");
     assert_eq!(found.last_cell.is_some(), found.lines > 0, "{found:?}");
+    // Signatures are counted, and none is taken for proven: no key was given.
+    // Where every line has to be signed by one, only an empty record passes.
+    assert!(
+        found.signed <= found.lines && found.proven == 0,
+        "{found:?}"
+    );
+    assert_eq!(found.keys.is_empty(), found.signed == 0, "{found:?}");
+    assert_eq!(check(&text, &[], true).is_ok(), found.lines == 0);
     if let Some(last) = found.last.as_deref() {
         // The digest of the last line as it stands there is what it says, and
         // kept as a witness, it is where the record ends.
         let raw = body.rsplit('\n').next().unwrap_or_default();
         assert_eq!(digest(raw.as_bytes()), last);
         assert_eq!(expect(&found, last), Ok(()));
+        assert_eq!(holds(&found, last), Ok(found.lines));
         // A digest that is no line's is never where a whole record is said
         // to end.
         let other = if last.starts_with('0') { "f" } else { "0" }.repeat(64);

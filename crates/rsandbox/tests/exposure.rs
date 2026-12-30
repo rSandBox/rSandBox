@@ -64,6 +64,7 @@ fn launch_with(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
         .args(args)
         .env("HOME", home)
         .env_remove("SSH_AUTH_SOCK")
+        .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_RUNTIME_DIR");
     for (name, value) in env {
         command.env(name, value);
@@ -232,6 +233,197 @@ fn a_store_of_credentials_counts_without_a_mark() {
     assert!(
         strings(&json["exposure"]["confidential"]).contains(&aws),
         "{json}"
+    );
+}
+
+/// What `rsandbox plan` says of a cell with the network and these grants: the
+/// places it counts as confidential. The exit goes with the answer.
+fn exposed_by(home: &Path, grants: &[&str]) -> Vec<String> {
+    let mut args = vec!["--net", "443"];
+    args.extend_from_slice(grants);
+    let (code, json) = plan(home, &args);
+    let found = strings(&json["exposure"]["confidential"]);
+    assert_eq!(code, if found.is_empty() { 0 } else { 3 }, "{json}");
+    assert_eq!(json["exposure"]["exposed"], !found.is_empty(), "{json}");
+    found
+}
+
+/// Up to 0.2.1 the store was looked for at the path the link gives it and the
+/// grant at the path it leads to, and the two never met.
+#[test]
+fn a_home_that_is_a_link_is_the_home_it_leads_to() {
+    let scratch = Scratch::new("linked-home");
+    let real = scratch.dir("disk/people/ann");
+    let ssh = scratch.dir("disk/people/ann/.ssh");
+    let home = scratch.path("home");
+    std::os::unix::fs::symlink(&real, &home).unwrap();
+    let seen_as = format!("{home}/.ssh");
+    for grant in [&home, &real, &ssh, &seen_as, &scratch.path("disk")] {
+        assert_eq!(
+            exposed_by(Path::new(&home), &["--ro", grant]),
+            [seen_as.as_str()],
+            "{grant}"
+        );
+    }
+    // The cell itself is refused, and nothing runs.
+    let out = launch(
+        Path::new(&home),
+        &["run", "--net", "443", "--ro", &home, "--", "/bin/true"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    // A store that is a link out of the home is not in the home, and is where
+    // it leads.
+    let kept = scratch.dir("elsewhere/aws");
+    std::os::unix::fs::symlink(&kept, format!("{real}/.aws")).unwrap();
+    std::fs::remove_dir(&ssh).unwrap();
+    assert!(exposed_by(Path::new(&home), &["--ro", &home]).is_empty());
+    assert_eq!(
+        exposed_by(Path::new(&home), &["--ro", &kept]),
+        [format!("{home}/.aws")]
+    );
+}
+
+/// The same place, mounted a second time: granted whole, by a directory the
+/// mount is in, and by a part of the store that is mounted elsewhere.
+#[test]
+fn a_store_is_found_through_every_mount_it_is_seen_by() {
+    // With this restriction on, only a program with an AppArmor profile makes
+    // a namespace to mount in: rSandBox has one there, `unshare` has not.
+    let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    if std::fs::read_to_string(restricted).is_ok_and(|on| on.trim() == "1") {
+        eprintln!("skipped: AppArmor lets `unshare` make no namespace here");
+        return;
+    }
+    let scratch = Scratch::new("mounts");
+    let home = scratch.dir("home");
+    let keys = scratch.dir("home/.ssh/keys");
+    let second = scratch.dir("views/second");
+    let part = scratch.dir("part");
+    let marked = scratch.dir("home/marked");
+    let setup =
+        format!("mount --bind {home} {second} && mount --bind {keys} {part} && exec \"$@\"");
+    let ask = |grant: &str, extra: &[&str]| -> Option<(i32, serde_json::Value)> {
+        let out = Command::new("unshare")
+            .args(["-Urm", "--", "sh", "-c", &setup, "sh", EXE, "plan"])
+            .args(["--net", "443", "--ro", grant])
+            .args(extra)
+            .env("HOME", &home)
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap();
+        match serde_json::from_slice(&out.stdout) {
+            Ok(json) => Some((out.status.code().unwrap(), json)),
+            Err(_) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                // No namespace to mount in: this machine cannot show it.
+                assert!(
+                    err.contains("unshare") && std::env::var_os("RSANDBOX_REQUIRE_CELLS").is_none(),
+                    "{err}"
+                );
+                None
+            }
+        }
+    };
+    let store = format!("{home}/.ssh");
+    for grant in [
+        &home,
+        &second,
+        &format!("{second}/.ssh"),
+        &scratch.path("views"),
+        &part,
+    ] {
+        let Some((code, json)) = ask(grant, &[]) else {
+            return;
+        };
+        assert_eq!(code, 3, "{grant}: {json}");
+        let found = strings(&json["exposure"]["confidential"]);
+        assert!(
+            found == [store.as_str()] || (*grant == part && found == [part.as_str()]),
+            "{grant}: {json}"
+        );
+    }
+    // A place marked confidential is held to the same.
+    let (code, json) = ask(&format!("{second}/marked"), &["--confidential", &marked]).unwrap();
+    assert_eq!(code, 3, "{json}");
+    assert_eq!(strings(&json["exposure"]["confidential"]), [marked]);
+    // What is beside the store is not it, through any mount.
+    let beside = scratch.dir("home/work");
+    for grant in [&beside, &format!("{second}/work")] {
+        let (code, json) = ask(grant, &[]).unwrap();
+        assert_eq!(code, 0, "{grant}: {json}");
+    }
+}
+
+/// One key is as good as the whole store: a grant of a part of a store is a
+/// grant of what is secret in it, but for the parts that hold no secret.
+#[test]
+fn a_part_of_a_store_of_credentials_counts_too() {
+    let scratch = Scratch::new("part-of-a-store");
+    let home = scratch.dir("home");
+    scratch.dir("home/.ssh/config.d");
+    scratch.dir("home/.config/gh");
+    let file = |under: &str| {
+        let path = scratch.path(under);
+        std::fs::write(&path, "x").unwrap();
+        path
+    };
+    for secret in [
+        file("home/.ssh/id_ed25519"),
+        file("home/.ssh/known_hosts2"),
+        file("home/.config/gh/hosts.yml"),
+        file("home/.config/gh/config"),
+        scratch.path("home/.ssh/config.d"),
+    ] {
+        assert_eq!(
+            exposed_by(Path::new(&home), &["--ro", &secret]),
+            [secret.as_str()]
+        );
+    }
+    for open in [
+        file("home/.ssh/id_ed25519.pub"),
+        file("home/.ssh/known_hosts"),
+        file("home/.ssh/config"),
+    ] {
+        assert!(
+            exposed_by(Path::new(&home), &["--ro", &open]).is_empty(),
+            "{open}"
+        );
+    }
+}
+
+#[test]
+fn a_tmpfs_over_a_store_of_credentials_hides_it() {
+    let scratch = Scratch::new("hidden-store");
+    let home = scratch.dir("home");
+    let ssh = scratch.dir("home/.ssh");
+    let aws = scratch.dir("home/.aws");
+    let grants = ["--ro", &home, "--tmpfs", &ssh];
+    assert_eq!(exposed_by(Path::new(&home), &grants), [aws.as_str()]);
+    assert!(
+        exposed_by(
+            Path::new(&home),
+            &["--ro", &home, "--tmpfs", &ssh, "--tmpfs", &aws]
+        )
+        .is_empty()
+    );
+    // Below the store it hides a part, and the store is still seen.
+    let inside = scratch.dir("home/.aws/sso");
+    let grants = ["--ro", &home, "--tmpfs", &ssh, "--tmpfs", &inside];
+    assert_eq!(exposed_by(Path::new(&home), &grants), [aws.as_str()]);
+}
+
+/// The keys of the record are credentials too: they sign in this user's name.
+#[test]
+fn the_keys_of_the_record_are_a_store_of_credentials() {
+    let scratch = Scratch::new("own-keys");
+    let home = scratch.dir("home");
+    let keys = scratch.dir("home/.local/state/rsandbox");
+    assert_eq!(
+        exposed_by(Path::new(&home), &["--ro", &home]),
+        [keys.as_str()]
     );
 }
 

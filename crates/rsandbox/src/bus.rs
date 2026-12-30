@@ -30,8 +30,15 @@ pub const MESSAGE_AT_MOST: usize = 1 << 20;
 /// How deep containers may be nested in what is read: the specification's
 /// own bound, for arrays and structures together.
 const DEPTH_AT_MOST: usize = 64;
-/// The longest a reply is waited for, and a write may block.
-const WAIT: Duration = Duration::from_secs(5);
+/// The longest a reply is waited for, and a write may block, where a cell
+/// depends on it: as long as D-Bus's own libraries wait. A busy machine's
+/// systemd takes seconds.
+#[cfg(not(test))]
+const WAIT: Duration = Duration::from_secs(25);
+#[cfg(test)]
+const WAIT: Duration = Duration::from_millis(300);
+/// The same where it is only looked whether somebody answers.
+const LOOK: Duration = Duration::from_secs(5);
 /// The most messages read while waiting for one reply: signals and the
 /// replies to other calls are passed over, but not for ever.
 const MESSAGES_PASSED_OVER: usize = 64;
@@ -524,10 +531,11 @@ impl Connection {
     /// Connect to `address` and say who this is. The other end learns it
     /// from the kernel, by the socket's credentials; what is said is only
     /// the claim the kernel then confirms.
-    pub fn open(address: &Address) -> io::Result<Connection> {
+    /// Each answer is waited for no longer than `wait`.
+    pub fn open(address: &Address, wait: Duration) -> io::Result<Connection> {
         let stream = UnixStream::connect(&address.path)?;
-        stream.set_read_timeout(Some(WAIT))?;
-        stream.set_write_timeout(Some(WAIT))?;
+        stream.set_read_timeout(Some(wait))?;
+        stream.set_write_timeout(Some(wait))?;
         let mut connection = Connection {
             stream,
             serial: 0,
@@ -661,7 +669,20 @@ pub fn start_scope_call(name: &str, pid: u32) -> Call<'_> {
 /// at each place it may listen in turn. Whether the process was moved is
 /// for the caller to read from the kernel.
 pub fn start_scope(name: &str, pid: u32) -> io::Result<()> {
-    let places = user_manager();
+    start_scope_at(&user_manager(), name, pid)
+}
+
+/// Why it was not done, where a place did not do it.
+fn said(error: &io::Error, wait: Duration) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            format!("it did not answer in {wait:?}")
+        }
+        _ => error.to_string(),
+    }
+}
+
+fn start_scope_at(places: &[Address], name: &str, pid: u32) -> io::Result<()> {
     if places.is_empty() {
         return Err(io::Error::other(
             "this user's systemd cannot be reached: no session bus is named, and the \
@@ -669,12 +690,16 @@ pub fn start_scope(name: &str, pid: u32) -> io::Result<()> {
         ));
     }
     let mut refused = Vec::new();
-    for address in &places {
-        let asked = Connection::open(address)
+    for address in places {
+        let asked = Connection::open(address, WAIT)
             .and_then(|mut connection| connection.call(&start_scope_call(name, pid)));
         match asked {
             Ok(_) => return Ok(()),
-            Err(error) => refused.push(format!("{}: {error}", address.path.display())),
+            Err(error) => refused.push(format!(
+                "{}: {}",
+                address.path.display(),
+                said(&error, WAIT)
+            )),
         }
     }
     Err(io::Error::other(format!(
@@ -689,9 +714,13 @@ pub fn reachable() -> Result<PathBuf, String> {
     let places = user_manager();
     let mut refused = Vec::new();
     for address in &places {
-        match Connection::open(address) {
+        match Connection::open(address, LOOK) {
             Ok(_) => return Ok(address.path.clone()),
-            Err(error) => refused.push(format!("{}: {error}", address.path.display())),
+            Err(error) => refused.push(format!(
+                "{}: {}",
+                address.path.display(),
+                said(&error, LOOK)
+            )),
         }
     }
     Err(if refused.is_empty() {
@@ -916,6 +945,27 @@ mod tests {
         assert!(addresses("unix:path=relative").is_empty());
         assert!(addresses("unix:path=/bad%zz").is_empty());
         assert!(addresses("").is_empty());
+    }
+
+    #[test]
+    fn a_manager_that_does_not_answer_is_said_not_to() {
+        let path = std::env::temp_dir().join(format!("rsandbox-silent-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // It takes a connection, as the kernel does for it, and no more.
+        let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let place = Address {
+            path: path.clone(),
+            peer: true,
+        };
+        let why = start_scope_at(&[place], "x.scope", 1).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            why.to_string(),
+            format!(
+                "this user's systemd would not make a scope: {}: it did not answer in 300ms",
+                path.display()
+            )
+        );
     }
 
     #[test]

@@ -22,6 +22,10 @@
 //! everything the cell starts is counted. When the cell has ended, what it
 //! used is read, and its cgroup removed.
 //!
+//! The server of `rsandbox mcp` does this once, before it serves, and the
+//! launchers it starts find themselves in its leaf: they make the cgroups of
+//! their cells beside it, and ask systemd for nothing.
+//!
 //! Where none of this can be had, a cell that asks for a limit is refused
 //! with the reason: a limit that is asked for and not kept is worse than
 //! none.
@@ -55,6 +59,9 @@ const MOVED_WITHIN: Duration = Duration::from_secs(5);
 /// How long the last processes of a cell are waited for, before its cgroup is
 /// left for whoever ends the cgroup it is in.
 const GONE_WITHIN: Duration = Duration::from_secs(3);
+
+/// The leaf a launcher moves itself into, beside the cgroups of its cells.
+const LEAF: &str = "launcher";
 
 /// What a cell may use of the machine, beyond how many processes it runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -182,6 +189,30 @@ fn home() -> io::Result<&'static Home> {
         .map_err(|why| io::Error::other(why.clone()))
 }
 
+/// Have the cgroup of this process now, for the launchers it starts: each
+/// finds itself in it, and divides nothing anew. For a server, which starts
+/// many. Where it cannot be had, each launcher finds that for itself, and the
+/// line about its cell says why.
+pub fn share() {
+    let _ = home();
+}
+
+/// Remove the cgroup of the cell `id`, whose launcher was killed and could
+/// not. Only below a cgroup that this process shares; a launcher's own goes
+/// with the launcher.
+pub fn forget(id: &str) {
+    if let Some(Ok(home)) = HOME.get() {
+        drop(Group {
+            dir: home.dir.join(of_the_cell(id)),
+        });
+    }
+}
+
+/// What the cgroup of the cell `id` is called.
+fn of_the_cell(id: &str) -> String {
+    format!("cell-{}", id.get(..16).unwrap_or(id))
+}
+
 /// The cgroup this process is in, as the kernel says: a path under
 /// [`ROOT`].
 fn own_cgroup() -> io::Result<String> {
@@ -212,6 +243,30 @@ fn alone_in(dir: &Path) -> bool {
     owned && alone
 }
 
+/// The cgroup that the starter of this process divided and shares, where
+/// `own` is the leaf of it that the starter moved to: this user's, with
+/// controllers enabled for what is below it and no process in it. Whoever
+/// made it so, a cell of this user's may have its cgroup there.
+fn shared_in(own: &Path) -> Option<Home> {
+    if own.file_name()? != LEAF {
+        return None;
+    }
+    let dir = own.parent()?;
+    let enabled = dir.join("cgroup.subtree_control");
+    let owned = std::fs::metadata(&enabled).is_ok_and(|held| held.uid() == sys::real_uid());
+    let empty =
+        std::fs::read_to_string(dir.join("cgroup.procs")).is_ok_and(|procs| procs.is_empty());
+    let controllers: Vec<String> = std::fs::read_to_string(&enabled)
+        .ok()?
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    (owned && empty && !controllers.is_empty()).then(|| Home {
+        dir: dir.to_path_buf(),
+        controllers,
+    })
+}
+
 fn make_home() -> io::Result<Home> {
     if !sys::filesystem_type(c"/sys/fs/cgroup").is_ok_and(|kind| kind == sys::CGROUP2_MAGIC) {
         return Err(io::Error::other(
@@ -221,6 +276,9 @@ fn make_home() -> io::Result<Home> {
     let own = under_root(&own_cgroup()?);
     if alone_in(&own) {
         return divide(&own);
+    }
+    if let Some(home) = shared_in(&own) {
+        return Ok(home);
     }
     let id = crate::record::new_id()?;
     let pid = u32::try_from(sys::process_id()).unwrap_or(0);
@@ -254,7 +312,7 @@ fn make_home() -> io::Result<Home> {
 /// Move this process into a leaf of `dir`, and enable for the rest of `dir`
 /// the controllers it has of memory, cpu and pids.
 fn divide(dir: &Path) -> io::Result<Home> {
-    let leaf = dir.join("launcher");
+    let leaf = dir.join(LEAF);
     match std::fs::create_dir(&leaf) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -324,8 +382,7 @@ impl Group {
                 )));
             }
         }
-        let short = id.get(..16).unwrap_or(id);
-        let dir = home.dir.join(format!("cell-{short}"));
+        let dir = home.dir.join(of_the_cell(id));
         std::fs::create_dir(&dir).map_err(|error| said(&dir, error))?;
         let group = Group { dir };
         if let Some(bytes) = limits.memory {

@@ -1,32 +1,29 @@
 #!/usr/bin/env python3
-"""Write the system-call table of `rsandbox-sys` from the kernel's own tables.
+"""Write the system-call list of `rsandbox-sys` from the kernel's own headers.
 
-No number is typed by hand. The script reads the tables Linux publishes for
-each machine architecture, and the machine-code identifiers that seccomp
-checks from `<linux/audit.h>`, and writes
-`crates/rsandbox-sys/src/linux/syscalls.rs`.
+A cell may make the calls on a list, and no other. This script holds the
+list, by name, and writes it by number for every machine architecture into
+`crates/rsandbox-sys/src/linux/syscalls.rs`, with the machine-code
+identifiers that seccomp checks. It writes `docs/system-calls.md` from the
+same list, for people. No number is typed by hand but the two of C-SKY,
+whose headers Debian does not ship; `--libc` checks them.
 
-    # once, into an empty directory, from one kernel tag
-    curl -O https://raw.githubusercontent.com/torvalds/linux/<tag>/<file>   # see TABLES
-    echo '#include <linux/audit.h>' | gcc -E -dM - | grep '^#define' > audit.txt
-
-    python3 -I tools/syscalls.py --kernel DIR --out crates/rsandbox-sys/src/linux/syscalls.rs
+    # The headers of every architecture, as `make headers_install` writes
+    # them: on Debian, from the package linux-libc-dev. gcc is needed too.
+    python3 -I tools/syscalls.py --out crates/rsandbox-sys/src/linux/syscalls.rs \
+        --doc docs/system-calls.md
 
     # compare with the libc crate, architecture by architecture
-    python3 -I tools/syscalls.py --kernel DIR --check --libc ~/.cargo/registry/src/*/libc-*/src
+    python3 -I tools/syscalls.py --check --libc ~/.cargo/registry/src/*/libc-*/src
+
+**Every call has to be sorted.** A call the headers have and this script does
+not name stops it: a new kernel brings new calls, and a person decides which
+of them a cell may make. Until then a cell answers `ENOSYS` to them, as a
+kernel without them does.
 
 With `--check` nothing is written: the numbers are compared with those of the
 libc crate for every architecture both know, and a matrix is printed. libc
-0.2.191 differs in one place: it gives m68k `umount` as 52, where the kernel
-table says 22. The kernel table wins. libc publishes no MIPS n32 numbers.
-
-Besides the numbers of the calls rSandBox names, the file says which numbers
-the kernel gives to no call at all, on every architecture whose table is one
-file. A cell answers ENOSYS to them, and to every number above the table:
-Linux fills an old gap now and then, as it did with `uprobe` at 336, and a
-call the filter has never heard of must not go through. The architectures
-that share `asm-generic/unistd.h` keep their gaps open, because their
-processor-specific calls live there, as RISC-V's cache flush does.
+publishes no MIPS n32 numbers.
 """
 import argparse
 import pathlib
@@ -35,26 +32,27 @@ import shutil
 import subprocess
 import sys
 
-KERNEL_TAG = "v6.18"
-KERNEL_URL = f"https://raw.githubusercontent.com/torvalds/linux/{KERNEL_TAG}/"
-
-# Each row: a name, the kernel file it comes from, the ABI columns to take,
-# and the number every entry has to be shifted by. MIPS tables count from a
-# base that differs per ABI; every other table holds the final numbers.
+# Each row: a name, the header it comes from, and the number the header
+# counts from. MIPS headers write a number as a sum with a base that differs
+# per ABI; every other header holds the final numbers.
 TABLES = [
-    ("x86_64", "arch/x86/entry/syscalls/syscall_64.tbl", {"common", "64"}, 0),
-    ("x86", "arch/x86/entry/syscalls/syscall_32.tbl", {"i386", "common"}, 0),
-    ("arm", "arch/arm/tools/syscall.tbl", {"common"}, 0),
-    ("generic", "include/uapi/asm-generic/unistd.h", None, 0),
-    ("powerpc", "arch/powerpc/kernel/syscalls/syscall.tbl", {"common", "nospu", "32"}, 0),
-    ("powerpc64", "arch/powerpc/kernel/syscalls/syscall.tbl", {"common", "nospu", "64"}, 0),
-    ("s390x", "arch/s390/kernel/syscalls/syscall.tbl", {"common", "64"}, 0),
-    ("mips_o32", "arch/mips/kernel/syscalls/syscall_o32.tbl", {"o32", "common"}, 4000),
-    ("mips_n32", "arch/mips/kernel/syscalls/syscall_n32.tbl", {"n32", "common"}, 6000),
-    ("mips_n64", "arch/mips/kernel/syscalls/syscall_n64.tbl", {"n64", "common"}, 5000),
-    ("sparc", "arch/sparc/kernel/syscalls/syscall.tbl", {"common", "32"}, 0),
-    ("sparc64", "arch/sparc/kernel/syscalls/syscall.tbl", {"common", "64"}, 0),
-    ("m68k", "arch/m68k/kernel/syscalls/syscall.tbl", {"common"}, 0),
+    ("x86_64", "x86/asm/unistd_64.h", 0),
+    ("x86", "x86/asm/unistd_32.h", 0),
+    ("arm", "arm/asm/unistd-eabi.h", 0),
+    ("aarch64", "arm64/asm/unistd_64.h", 0),
+    ("riscv64", "riscv/asm/unistd_64.h", 0),
+    ("riscv32", "riscv/asm/unistd_32.h", 0),
+    ("loongarch64", "loongarch/asm/unistd_64.h", 0),
+    ("generic_32", "asm-generic/unistd.h", 0),
+    ("powerpc", "powerpc/asm/unistd_32.h", 0),
+    ("powerpc64", "powerpc/asm/unistd_64.h", 0),
+    ("s390x", "s390/asm/unistd_64.h", 0),
+    ("mips_o32", "mips/asm/unistd_o32.h", 4000),
+    ("mips_n32", "mips/asm/unistd_n32.h", 6000),
+    ("mips_n64", "mips/asm/unistd_n64.h", 5000),
+    ("sparc", "sparc/asm/unistd_32.h", 0),
+    ("sparc64", "sparc/asm/unistd_64.h", 0),
+    ("m68k", "m68k/asm/unistd_32.h", 0),
 ]
 
 # Which Rust targets each row describes. Each entry is a list of `cfg` leaves.
@@ -62,14 +60,13 @@ ROWS = {
     "x86_64": [['target_arch = "x86_64"']],
     "x86": [['target_arch = "x86"']],
     "arm": [['target_arch = "arm"']],
-    "generic": [
-        ['target_arch = "aarch64"'],
-        ['target_arch = "riscv32"'],
-        ['target_arch = "riscv64"'],
-        ['target_arch = "loongarch64"'],
-        ['target_arch = "csky"'],
-        ['target_arch = "hexagon"'],
-    ],
+    "aarch64": [['target_arch = "aarch64"']],
+    "riscv64": [['target_arch = "riscv64"']],
+    "riscv32": [['target_arch = "riscv32"']],
+    "loongarch64": [['target_arch = "loongarch64"']],
+    # The architectures whose own headers Debian does not ship. Both take the
+    # shared table as it is; C-SKY adds the calls of EXTRA.
+    "generic_32": [['target_arch = "csky"'], ['target_arch = "hexagon"']],
     "powerpc": [['target_arch = "powerpc"']],
     "powerpc64": [['target_arch = "powerpc64"']],
     "s390x": [['target_arch = "s390x"']],
@@ -80,6 +77,10 @@ ROWS = {
     "sparc64": [['target_arch = "sparc64"']],
     "m68k": [['target_arch = "m68k"']],
 }
+
+# `arch/csky/include/uapi/asm/unistd.h`: the first two of the numbers the
+# shared table leaves to each architecture. Hexagon gives them to no call.
+EXTRA = {"generic_32": {"set_thread_area": 244, "cacheflush": 245}}
 
 # The seccomp machine-code identifier of each Rust target: cfg leaves and the
 # name in <linux/audit.h>.
@@ -109,10 +110,76 @@ AUDIT = [
     (['target_arch = "hexagon"'], "AUDIT_ARCH_HEXAGON", "Hexagon"),
 ]
 
-# Kernel name, Rust name, what the call does, and what a cell gets instead:
-# "refuse" (EPERM), "missing" (ENOSYS), "inspect" (nothing here: the filter
-# looks at the call where the network is the host's) or "use" (nothing:
-# rSandBox calls it).
+# ---- what a cell may call ----------------------------------------------------
+
+# What every cell may call, whatever its arguments, by what it is for. A name
+# one architecture has and another has not is the same call in an older or a
+# wider shape: `fstatat64`, `clock_gettime64`.
+ALLOWED = [
+    ("Files", "reading, writing and copying what is open, and opening it", """
+        read write open openat openat2 creat close close_range lseek llseek _llseek pread64 pwrite64 readv writev preadv
+        pwritev preadv2 pwritev2 readahead fadvise64 fadvise64_64 arm_fadvise64_64 sync_file_range sync_file_range2
+        arm_sync_file_range copy_file_range sendfile sendfile64 splice tee vmsplice fallocate truncate truncate64
+        ftruncate ftruncate64 fsync fdatasync sync syncfs flock fcntl fcntl64 dup dup2 dup3 pipe pipe2 memfd_create"""),
+    ("Names and directories", "what a file is called and what is known of it; what may be changed is for the mounts and Landlock to say", """
+        stat stat64 lstat lstat64 fstat fstat64 fstatat64 newfstatat statx oldstat oldlstat oldfstat statfs statfs64
+        fstatfs fstatfs64 access faccessat faccessat2 readlink readlinkat getdents getdents64 readdir getcwd chdir
+        fchdir mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2 link linkat symlink symlinkat mknod
+        mknodat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat chown32 fchown32 lchown32 umask utime
+        utimes utimensat utimensat_time64 futimesat getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr
+        setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr inotify_init inotify_init1
+        inotify_add_watch inotify_rm_watch"""),
+    ("Memory", "a process's own", """
+        mmap mmap2 munmap mprotect mremap madvise brk msync mincore mlock mlock2 munlock mlockall munlockall
+        pkey_alloc pkey_free pkey_mprotect membarrier mseal map_shadow_stack cacheflush getpagesize"""),
+    ("Processes and threads", "of the cell: it has a process namespace of its own", """
+        fork vfork execve execveat execv exit exit_group wait4 waitpid waitid kill tkill tgkill getpid getppid gettid
+        getpgid getpgrp setpgid getsid setsid pidfd_open pidfd_send_signal set_tid_address set_robust_list
+        get_robust_list rseq futex futex_time64 futex_waitv personality prctl arch_prctl set_thread_area
+        get_thread_area seccomp swapcontext riscv_hwprobe riscv_flush_icache kern_features memory_ordering sysmips
+        atomic_cmpxchg_32 atomic_barrier uprobe uretprobe"""),
+    ("Scheduling and limits", "", """
+        sched_yield sched_get_priority_max sched_get_priority_min sched_getaffinity sched_setaffinity sched_getattr
+        sched_setattr sched_getparam sched_setparam sched_getscheduler sched_setscheduler sched_rr_get_interval
+        sched_rr_get_interval_time64 getpriority setpriority nice ioprio_get ioprio_set getcpu getrusage times
+        getrlimit ugetrlimit setrlimit prlimit64 sysinfo uname olduname oldolduname getdomainname"""),
+    ("Users and groups", "a cell has one user, and holds no capability", """
+        getuid geteuid getgid getegid getresuid getresgid getgroups setuid setgid setreuid setregid setresuid
+        setresgid setgroups setfsuid setfsgid capget capset getuid32 geteuid32 getgid32 getegid32 getresuid32
+        getresgid32 getgroups32 setuid32 setgid32 setreuid32 setregid32 setresuid32 setresgid32 setgroups32
+        setfsuid32 setfsgid32"""),
+    ("Signals", "", """
+        rt_sigaction rt_sigprocmask rt_sigreturn rt_sigpending rt_sigsuspend rt_sigtimedwait rt_sigtimedwait_time64
+        rt_sigqueueinfo rt_tgsigqueueinfo sigaltstack signalfd signalfd4 pause restart_syscall signal sigaction
+        sigpending sigprocmask sigreturn sigsuspend"""),
+    ("Time", "reading it and waiting", """
+        clock_gettime clock_gettime64 clock_getres clock_getres_time64 clock_nanosleep clock_nanosleep_time64
+        nanosleep gettimeofday time alarm getitimer setitimer timer_create timer_delete timer_getoverrun
+        timer_gettime timer_gettime64 timer_settime timer_settime64 timerfd_create timerfd_gettime
+        timerfd_gettime64 timerfd_settime timerfd_settime64"""),
+    ("Waiting for several things", "", """
+        select _newselect pselect6 pselect6_time64 poll ppoll ppoll_time64 epoll_create epoll_create1 epoll_ctl
+        epoll_wait epoll_pwait epoll_pwait2 eventfd eventfd2"""),
+    ("Sockets", "what a socket reaches is for the network namespace, Landlock and the rules for the calls looked at below", """
+        bind connect accept accept4 getsockname getpeername socketpair recv recvfrom recvmsg recvmmsg
+        recvmmsg_time64 shutdown setsockopt getsockopt"""),
+    ("Messages and shared memory", "of the cell's own: it has an IPC namespace", """
+        shmget shmat shmdt shmctl semget semop semctl semtimedop semtimedop_time64 msgget msgsnd msgrcv msgctl ipc
+        mq_open mq_unlink mq_timedsend mq_timedsend_time64 mq_timedreceive mq_timedreceive_time64 mq_notify
+        mq_getsetattr"""),
+    ("Random numbers", "", "getrandom"),
+    ("Locks of its own", "a program in a cell may put itself under more rules, never fewer",
+        "landlock_create_ruleset landlock_add_rule landlock_restrict_self"),
+]
+
+# The calls the filter names one by one: kernel name, Rust name, what the call
+# does, and what a cell gets.
+#
+#   "refuse"    EPERM: a program is told that it may not
+#   "missing"   ENOSYS: the C library has another way
+#   "inspect"   the filter looks at the arguments
+#   "use"       allowed; named because rSandBox calls it by number
+#   a group     opened by `--calls` and by a profile; see GROUPS
 CALLS = [
     ("mount", "Mount", "Add a filesystem to this mount namespace", "refuse"),
     ("umount", "Umount", "Remove a filesystem from this mount namespace", "refuse"),
@@ -141,6 +208,16 @@ CALLS = [
     ("quotactl", "Quotactl", "Manage disk quotas", "refuse"),
     ("quotactl_fd", "QuotactlFd", "Manage disk quotas through a descriptor", "refuse"),
     ("nfsservctl", "Nfsservctl", "Command the kernel's NFS server", "refuse"),
+    ("sethostname", "Sethostname", "Name the machine", "refuse"),
+    ("setdomainname", "Setdomainname", "Name the domain of the machine", "refuse"),
+    ("vhangup", "Vhangup", "Hang up the terminal", "refuse"),
+    ("settimeofday", "Settimeofday", "Set the clock of the machine", "refuse"),
+    ("stime", "Stime", "Set the clock of the machine, as programs once did", "refuse"),
+    ("clock_settime", "ClockSettime", "Set a clock of the machine", "refuse"),
+    ("clock_settime64", "ClockSettime64", "Set a clock of the machine", "refuse"),
+    ("adjtimex", "Adjtimex", "Tune the clock of the machine", "refuse"),
+    ("clock_adjtime", "ClockAdjtime", "Tune a clock of the machine", "refuse"),
+    ("clock_adjtime64", "ClockAdjtime64", "Tune a clock of the machine", "refuse"),
     ("bpf", "Bpf", "Load a BPF program into the kernel", "refuse"),
     ("perf_event_open", "PerfEventOpen", "Open performance counters", "refuse"),
     ("userfaultfd", "Userfaultfd", "Handle page faults from user space", "refuse"),
@@ -151,15 +228,39 @@ CALLS = [
     ("io_uring_enter", "IoUringEnter", "Run operations of an io_uring ring", "refuse"),
     ("io_uring_register", "IoUringRegister", "Change an io_uring ring", "refuse"),
     ("syslog", "Syslog", "Read or clear the kernel's message buffer", "refuse"),
-    ("clone3", "Clone3", "Create a process or thread", "missing"),
+    ("open_by_handle_at", "OpenByHandleAt", "Open a file by its number, past every directory above it", "refuse"),
+    ("fanotify_init", "FanotifyInit", "Watch whole filesystems", "refuse"),
+    ("fanotify_mark", "FanotifyMark", "Say what to watch of a filesystem", "refuse"),
+    ("clone3", "Clone3", "Create a process or thread; its flags lie behind a pointer, where no filter can look", "missing"),
     ("vm86", "Vm86", "Enter virtual 8086 mode", "refuse"),
+    ("vm86old", "Vm86old", "Enter virtual 8086 mode, as programs once did", "refuse"),
     ("modify_ldt", "ModifyLdt", "Change the segment table", "refuse"),
     ("ioperm", "Ioperm", "Open access to I/O ports", "refuse"),
     ("iopl", "Iopl", "Open access to all I/O ports", "refuse"),
-    ("clone", "Clone", "Create a process or thread; refused when it asks for namespaces", "use"),
+    ("ptrace", "Ptrace", "Trace another process, and change it", "debug"),
+    ("process_vm_readv", "ProcessVmReadv", "Read the memory of another process", "debug"),
+    ("process_vm_writev", "ProcessVmWritev", "Write the memory of another process", "debug"),
+    ("pidfd_getfd", "PidfdGetfd", "Take a copy of a descriptor of another process", "debug"),
+    ("kcmp", "Kcmp", "Compare what two processes hold", "debug"),
+    ("io_setup", "IoSetup", "Make a context for asynchronous reads and writes", "aio"),
+    ("io_destroy", "IoDestroy", "Remove such a context", "aio"),
+    ("io_submit", "IoSubmit", "Start asynchronous reads and writes", "aio"),
+    ("io_cancel", "IoCancel", "Stop one", "aio"),
+    ("io_getevents", "IoGetevents", "Wait for them", "aio"),
+    ("io_pgetevents", "IoPgetevents", "Wait for them, with signals", "aio"),
+    ("io_pgetevents_time64", "IoPgeteventsTime64", "Wait for them, with signals", "aio"),
+    ("get_mempolicy", "GetMempolicy", "Ask on which node of the machine memory is placed", "numa"),
+    ("set_mempolicy", "SetMempolicy", "Say on which node of the machine memory is placed", "numa"),
+    ("set_mempolicy_home_node", "SetMempolicyHomeNode", "Say which node comes first", "numa"),
+    ("mbind", "Mbind", "Place a range of memory on a node", "numa"),
+    ("migrate_pages", "MigratePages", "Move the memory of a process to other nodes", "numa"),
+    ("move_pages", "MovePages", "Move single pages to other nodes", "numa"),
+    ("clone", "Clone", "Create a process or thread; refused when it asks for namespaces", "inspect"),
+    ("ioctl", "Ioctl", "Control a device; refused for the two requests that put input into a terminal", "inspect"),
     ("socket", "Socket", "Make a socket; looked at by its family and type where the network is the host's", "inspect"),
     ("listen", "Listen", "Wait for connections on a socket; refused where the network is the host's and nothing may listen", "inspect"),
     ("socketcall", "Socketcall", "The old multiplexer of the socket calls on some 32-bit machines; missing where the network is the host's", "inspect"),
+    ("send", "Send", "Send data to a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
     ("sendto", "Sendto", "Send data to a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
     ("sendmsg", "Sendmsg", "Send a message on a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
     ("sendmmsg", "Sendmmsg", "Send many messages on a socket; refused where the network is the host's and the flags ask for Fast Open", "inspect"),
@@ -168,53 +269,73 @@ CALLS = [
     ("landlock_restrict_self", "LandlockRestrictSelf", "Apply a Landlock ruleset to the calling process", "use"),
 ]
 
-# The rows whose gaps stay open: the generic table leaves room for calls that
-# each architecture adds in a header of its own, which this script does not read.
-OPEN_GAPS = {"generic"}
+# The groups a cell can be given by name: the Rust name, what gets it, what it
+# is for, and the answer without it. ENOSYS where a program has another way on
+# a kernel built without the calls; EPERM where it should say that it may not.
+GROUPS = {
+    "debug": ("Debug", "gdb, strace, py-spy, and the leak check of a program built with AddressSanitizer", "EPERM"),
+    "aio": ("Aio", "databases and servers that read and write through libaio", "ENOSYS"),
+    "numa": ("Numa", "programs that place their memory on the nodes of a large machine", "ENOSYS"),
+}
 
-# Where the calls private to an architecture begin, above its whole table.
-# ARM keeps a few there, and a program needs them, as the cache flush.
-PRIVATE_FROM = {"arm": 0x0F0000}
+# What no cell may call, and a program is told the kernel does not have.
+MISSING = [
+    ("What the mounts, the namespaces and the security modules of the system look like", """
+        listmount statmount listns lsm_get_self_attr lsm_set_self_attr lsm_list_modules name_to_handle_at sysfs
+        ustat"""),
+    ("New calls a program must do without on most kernels today", """
+        setxattrat getxattrat listxattrat removexattrat file_getattr file_setattr cachestat futex_wake futex_wait
+        futex_requeue memfd_secret process_madvise process_mrelease"""),
+    ("Calls of old programs, which the C library no longer makes", """
+        uselib _sysctl remap_file_pages sgetmask ssetmask bdflush lookup_dcookie create_module get_kernel_syms
+        query_module epoll_ctl_old epoll_wait_old timerfd sched_get_affinity sched_set_affinity perfctr
+        utrap_install cachectl"""),
+    ("Calls for the hardware of one machine", """
+        rtas spu_create spu_run subpage_prot switch_endian sys_debug_setcontext pciconfig_iobase pciconfig_read
+        pciconfig_write s390_guarded_storage s390_pci_mmio_read s390_pci_mmio_write s390_runtime_instr
+        s390_sthyi"""),
+    ("Numbers kept for calls the kernel does not have", """
+        afs_syscall break ftime getpmsg gtty idle lock mpx multiplexer prof profil putpmsg security stty syscall
+        tuxcall ulimit vserver reserved82 reserved177 reserved193 reserved221 unused18 unused28 unused59 unused84
+        unused109 unused150"""),
+]
 
 SPDX = "// SPDX-License-Identifier: AGPL-3.0-or-later\n// SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors\n"
 
 
-def read_table(path, abis, base):
-    """One kernel table: the call numbers name -> number, and every number the table gives out."""
+def read_header(path, base):
+    """One header of system-call numbers: name -> number."""
     numbers = {}
-    spent = set()
     for line in path.read_text().splitlines():
-        line = line.split("#", 1)[0].split()
-        if len(line) < 3 or line[1] not in abis:
+        # `#define __NR_read 0`, `(__NR_Linux + 0)`, and in the shared table
+        # `__NR3264_lseek 62`, a call that is as wide as the machine.
+        found = re.match(r"#define\s+__NR(?:3264)?_(\w+)\s+(?:\(\s*__NR_\w+\s*\+\s*)?(\d+)\)?\s*$", line)
+        if not found or found.group(1) in ("Linux", "SYSCALL_BASE", "syscalls", "arch_specific_syscall"):
             continue
-        number, name = base + int(line[0]), line[2]
-        spent.add(number)
-        # A number kept for a call the kernel never implemented answers ENOSYS by itself.
-        if len(line) > 3 and line[3] == "sys_ni_syscall":
-            continue
+        name = {"fstatat": "newfstatat"}.get(found.group(1), found.group(1))
+        number = base + int(found.group(2))
         if numbers.get(name, number) != number:
-            sys.exit(f"{path.name}: {name} has two numbers")
+            sys.exit(f"{path}: {name} has two numbers")
         numbers[name] = number
-    return numbers, spent
+    if len(numbers) < 250:
+        sys.exit(f"{path}: {len(numbers)} calls, which is too few to be the table")
+    return numbers
 
 
-def read_generic(path):
-    """`asm-generic/unistd.h`: name -> number, and every number it gives out."""
-    numbers = {}
-    for line in path.read_text().splitlines():
-        found = re.match(r"#define\s+__NR_(\w+)\s+(\d+)\s*$", line)
-        if found:
-            numbers[found.group(1)] = int(found.group(2))
-    # `__NR_syscalls` counts the calls; it is not one.
-    spent = {number for name, number in numbers.items() if name != "syscalls"}
-    del numbers["syscalls"]
-    return numbers, spent
+def read_private(path):
+    """The calls private to ARM, above its table: name -> number."""
+    text = path.read_text()
+    base = int(re.search(r"#define\s+__ARM_NR_BASE\s+\(__NR_SYSCALL_BASE\s*\+\s*(0x[0-9a-fA-F]+)\)", text).group(1), 16)
+    return {f"ARM {name}": base + int(number)
+            for name, number in re.findall(r"#define\s+__ARM_NR_(\w+)\s+\(__ARM_NR_BASE\s*\+\s*(\d+)\)", text)}
 
 
-def read_audit(path):
+def read_audit():
     """The value of every macro of <linux/audit.h>, expanded."""
     defines = {}
-    for line in path.read_text().splitlines():
+    said = subprocess.run(["gcc", "-E", "-dM", "-include", "linux/audit.h", "-"], input="", text=True,
+                          stdout=subprocess.PIPE, check=True).stdout
+    for line in said.splitlines():
         found = re.match(r"#define\s+(\w+)\s+(.+?)\s*$", line)
         if found:
             defines[found.group(1)] = found.group(2)
@@ -237,37 +358,67 @@ def read_audit(path):
     return value
 
 
-def kernel_name(file):
-    return file.replace("/", "_")
+def names(text):
+    return text.split()
 
 
-def load(kernel):
-    """Every row: {call: number} with the numbers the table gives out; and the audit lookup."""
+def load(uapi, include):
+    """Every row, {call: number}; the release the headers are of; and the audit lookup."""
     tables = {}
-    for row, file, abis, base in TABLES:
-        path = kernel / kernel_name(file)
+    for row, file, base in TABLES:
+        path = (include if file.startswith("asm-generic/") else uapi) / file
         if not path.is_file():
             sys.exit(f"missing {path}")
-        tables[row] = read_generic(path) if abis is None else read_table(path, abis, base)
-    return tables, read_audit(kernel / "audit.txt")
+        tables[row] = read_header(path, base)
+        for name, number in EXTRA.get(row, {}).items():
+            if number in tables[row].values():
+                sys.exit(f"{row}: {number} is taken")
+            tables[row][name] = number
+    tables["arm"].update(read_private(uapi / "arm/asm/unistd.h"))
+    version = (include / "linux/version.h").read_text()
+    major, minor = (re.search(rf"LINUX_VERSION_{part} (\d+)", version).group(1) for part in ("MAJOR", "PATCHLEVEL"))
+    return tables, f"{major}.{minor}", read_audit()
 
 
-def unspent(spent, base, top):
-    """The numbers in [base, top] the table gives to no call, as runs."""
-    runs = []
-    for number in range(base, top + 1):
-        if number in spent:
-            continue
-        if runs and runs[-1][1] == number - 1:
-            runs[-1][1] = number
+def sort_out(tables):
+    """Every call the headers have must be sorted once, and every sorted call must be in the headers."""
+    where = {}
+    for what, text in ([("allowed", text) for _, _, text in ALLOWED] + [("missing", text) for _, text in MISSING]):
+        for name in names(text):
+            where.setdefault(name, []).append(what)
+    for name, _, _, kind in CALLS:
+        if kind != "use":
+            where.setdefault(name, []).append(kind)
+    twice = sorted(name for name, kinds in where.items() if len(kinds) > 1)
+    known = {name for table in tables.values() for name in table if not name.startswith("ARM ")}
+    unsorted = sorted(known - set(where))
+    unknown = sorted(set(where) - known)
+    for names_, what in ((twice, "sorted twice"), (unsorted, "not sorted: say whether a cell may make them"),
+                         (unknown, "sorted, and no kernel header has them")):
+        if names_:
+            sys.exit(f"{what}: {' '.join(names_)}")
+
+
+def runs(numbers):
+    """Numbers as runs from the first to the last."""
+    found = []
+    for number in sorted(numbers):
+        if found and found[-1][1] == number - 1:
+            found[-1][1] = number
         else:
-            runs.append([number, number])
-    return [tuple(run) for run in runs]
+            found.append([number, number])
+    return [tuple(run) for run in found]
+
+
+def allowed_numbers(table):
+    """The numbers of one row that every cell may call."""
+    wanted = {name for _, _, text in ALLOWED for name in names(text)}
+    return {number for name, number in table.items() if name in wanted or name.startswith("ARM ")}
 
 
 def matrix(tables):
     """call -> {row: number}."""
-    return {name: {row: rows[0][name] for row, rows in tables.items() if name in rows[0]} for name, *_ in CALLS}
+    return {name: {row: table[name] for row, table in tables.items() if name in table} for name, *_ in CALLS}
 
 
 def cfg(leaves):
@@ -281,7 +432,7 @@ def cfg_any(targets):
     return conditions[0] if len(conditions) == 1 else "any(" + ", ".join(conditions) + ")"
 
 
-def write_rust(tables, audit, out):
+def write_rust(tables, release, audit, out):
     numbers = matrix(tables)
     by_refusal = {}
     for name, rust, _, refusal in CALLS:
@@ -290,11 +441,14 @@ def write_rust(tables, audit, out):
     lines = [
         SPDX,
         "",
-        "//! System call numbers of the Linux kernel, one row per machine architecture.",
+        "//! The system calls a cell may make, by number, one row per machine architecture.",
         "//!",
-        "//! GENERATED FILE. `tools/syscalls.py` writes it from the kernel's own tables",
-        f"//! for Linux {KERNEL_TAG[1:]}; do not edit it. The kernel gives a number out",
-        "//! only once, so older kernels match wherever they have the call at all.",
+        "//! GENERATED FILE. `tools/syscalls.py` holds the list by name, and writes this",
+        f"//! file from the kernel's own headers, of Linux {release}; do not edit it. The",
+        "//! kernel gives a number out only once, so older kernels match wherever they",
+        "//! have the call at all.",
+        "",
+        "use super::seccomp::Group;",
         "",
     ]
     lines += [
@@ -319,16 +473,30 @@ def write_rust(tables, audit, out):
         "    ];",
         "",
         "    /// The error a cell gets instead of this call, or `None` when a cell",
-        "    /// may make it.",
+        "    /// may make it, or may make it with some arguments and not with others.",
         "    pub fn refusal(self) -> Option<libc::c_int> {",
         "        match self {",
     ]
-    for refusal, error in (("refuse", "EPERM"), ("missing", "ENOSYS")):
-        lines.append("            " + " | ".join(f"Self::{rust}" for rust in by_refusal[refusal]))
+    answers = {"refuse": "EPERM", "missing": "ENOSYS"} | {name: error for name, (_, _, error) in GROUPS.items()}
+    for error in ("EPERM", "ENOSYS"):
+        kinds = [rust for _, rust, _, kind in CALLS if answers.get(kind) == error]
+        lines.append("            " + " | ".join(f"Self::{rust}" for rust in kinds))
         lines.append("            => Some(libc::%s)," % error)
     lines.append("            " + " | ".join(f"Self::{rust}" for rust in by_refusal["use"] + by_refusal["inspect"]))
     lines += [
         "            => None,",
+        "        }",
+        "    }",
+        "",
+        "    /// The group that opens this call, where one does.",
+        "    pub fn group(self) -> Option<Group> {",
+        "        match self {",
+    ]
+    for name, (rust, _, _) in GROUPS.items():
+        lines.append("            " + " | ".join(f"Self::{call}" for call in by_refusal[name]))
+        lines.append(f"            => Some(Group::{rust}),")
+    lines += [
+        "            _ => None,",
         "        }",
         "    }",
         "",
@@ -343,7 +511,7 @@ def write_rust(tables, audit, out):
         "}",
         "",
     ]
-    for row, file, _, _ in TABLES:
+    for row, file, _ in TABLES:
         present = [(rust, numbers[name][row]) for name, rust, _, _ in CALLS if row in numbers[name]]
         lines += [
             f"/// The numbers of Linux on {row.replace('_', '-')} (`{file}`).",
@@ -353,30 +521,22 @@ def write_rust(tables, audit, out):
         lines += [f"    (Call::{rust}, {number})," for rust, number in present]
         lines += ["];", ""]
 
-    for row, _, _, base in TABLES:
-        spent = tables[row][1]
-        top = max(spent)
-        if row in OPEN_GAPS:
-            runs = []
-        else:
-            # Below the first number of a table that counts from a base, none is given out either.
-            runs = ([(0, base - 1)] if base else []) + unspent(spent, base, top)
+    for row, _, _ in TABLES:
         where = row.replace("_", "-")
         lines += [
-            f"/// The numbers Linux gives to no call on {where}, as runs from the first",
-            "/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel",
-            "/// puts there.",
+            f"/// The numbers every cell may call on {where}, whatever the arguments, as",
+            "/// runs from the first to the last, in order.",
             f"#[cfg({cfg_any(ROWS[row])})]",
-            "pub const UNSPENT: &[(u32, u32)] = &[",
+            "pub const ALLOWED: &[(u32, u32)] = &[",
         ]
-        lines += [f"    ({first}, {last})," for first, last in runs]
+        lines += [f"    ({first}, {last})," for first, last in runs(allowed_numbers(tables[row]))]
+        highest = max(number for name, number in tables[row].items() if not name.startswith("ARM "))
         lines += [
             "];",
             "",
-            f"/// The highest number Linux gives to a call on {where}. A cell answers",
-            "/// `ENOSYS` above it.",
+            f"/// The highest number Linux {release} gives to a call on {where}.",
             f"#[cfg({cfg_any(ROWS[row])})]",
-            f"pub const HIGHEST: u32 = {top};",
+            f"pub const HIGHEST: u32 = {highest};",
             "",
         ]
     lines.append("/// The identifier seccomp gives to the machine code of this program.")
@@ -416,20 +576,6 @@ def write_rust(tables, audit, out):
         "pub const CLONE_FLAGS_ARGUMENT: u32 = 0;",
         "",
     ]
-    private = [leaves for row in PRIVATE_FROM for leaves in ROWS[row]]
-    for row, start in PRIVATE_FROM.items():
-        lines += [
-            f"/// Where the calls private to {row.replace('_', '-')} begin, above its whole",
-            "/// table. A cell may make them: they change nothing a cell is kept from.",
-            f"#[cfg({cfg_any(ROWS[row])})]",
-            f"pub const PRIVATE_FROM: Option<u32> = Some(0x{start >> 16:04x}_{start & 0xFFFF:04x});",
-        ]
-    lines += [
-        "/// Where the calls private to the machine begin, if it has any.",
-        f"#[cfg(not(any({', '.join(cfg(leaves) for leaves in private)})))]",
-        "pub const PRIVATE_FROM: Option<u32> = None;",
-        "",
-    ]
     out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     # Rust format, so that regenerating never fails `cargo fmt --check`.
     if shutil.which("rustfmt"):
@@ -438,13 +584,114 @@ def write_rust(tables, audit, out):
         print("rustfmt not found: the file is written unformatted")
 
 
+def write_doc(tables, release, out):
+    """The same list for people."""
+    def code(listed):
+        return ", ".join(f"`{name}`" for name in listed)
+
+    def row(*cells):
+        return "| " + " | ".join(cells) + " |"
+
+    allowed = {name for _, _, text in ALLOWED for name in names(text)}
+    here = tables["x86_64"]
+    lines = [
+        "<!-- GENERATED FILE. tools/syscalls.py writes it from the list the filter is made of; do not edit it. -->",
+        "",
+        "# The system calls of a cell",
+        "",
+        "A cell may make the calls on this list, and no other. The seccomp filter of",
+        "every cell is made from it, for every machine architecture, and a call that is",
+        "not on it does not reach the kernel: not one the list refuses, not one it has",
+        "never heard of, and not one a later kernel adds.",
+        "",
+        f"The names are those of Linux {release}. On x86-64 it has {len(here)} of them, and a cell may",
+        f"make {len(allowed & set(here))} whatever their arguments. A name one architecture has and",
+        "another has not is the same call in an older or a wider shape.",
+        "",
+        "## Allowed",
+        "",
+        row("For", "Calls"), row("---", "---"),
+    ]
+    lines += [row(what + (f": {why}" if why else ""), code(names(text))) for what, why, text in ALLOWED]
+    lines += [
+        "",
+        "On 32-bit ARM the calls private to the machine as well: " + code(sorted(
+            name.removeprefix("ARM ") for name in tables["arm"] if name.startswith("ARM "))) + ".",
+        "",
+        "`uprobe` and `uretprobe` are made by the kernel's own trampolines when a tool of",
+        "the host traces a program in a cell, and by nothing else; refusing them would",
+        "break the program and hide nothing.",
+        "",
+        "## Allowed by their arguments",
+        "",
+        row("Call", "What it does, and when it is refused"), row("---", "---"),
+    ]
+    lines += [row(f"`{name}`", what) for name, _, what, kind in CALLS if kind == "inspect"]
+    lines += [
+        "",
+        "## Allowed where asked for",
+        "",
+        "Three groups are closed unless `--calls GROUP` or the `calls` of a profile opens",
+        "them. What was opened is in the record, as `calls`.",
+        "",
+        row("Group", "For", "Calls", "Without it"), row("---", "---", "---", "---"),
+    ]
+    lines += [row(f"`{group}`", what, code(name for name, _, _, kind in CALLS if kind == group), f"`{error}`")
+              for group, (_, what, error) in GROUPS.items()]
+    lines += [
+        "",
+        "## Refused",
+        "",
+        "`EPERM`: the program is told that it may not. Most of these the kernel refuses a",
+        "process without capabilities anyway, and the filter keeps it from being asked.",
+        "",
+        row("Call", "What it does"), row("---", "---"),
+    ]
+    lines += [row(f"`{name}`", what) for name, _, what, kind in CALLS if kind == "refuse"]
+    lines += [
+        "",
+        "## Missing",
+        "",
+        "`ENOSYS`: the program is told that the kernel has no such call, and does what it",
+        "does on a kernel without it. So is every number that no name here has.",
+        "",
+        row("What", "Calls"), row("---", "---"),
+    ]
+    lines += [row(f"`{name}`: {what[0].lower() + what[1:]}", f"`{name}`") for name, _, what, kind in CALLS if kind == "missing"]
+    lines += [row(what, code(names(text))) for what, text in MISSING]
+    lines += [
+        "",
+        "Calls made in another machine code, such as 32-bit calls on a 64-bit machine, end",
+        "the process.",
+        "",
+        "## When a program needs a call that is not here",
+        "",
+        "It says `Operation not permitted` or `Function not implemented`. To see which call",
+        "it was, run it under strace in a cell that may trace:",
+        "",
+        "```bash",
+        "rsandbox run --profile workspace --calls debug --rw \"$PWD\" --cwd \"$PWD\" -- strace -f -Z COMMAND",
+        "```",
+        "",
+        "`-Z` shows the calls that failed. If a program you use needs one that is missing",
+        "here, open an issue with the call and the program: the list is in",
+        "`tools/syscalls.py`, a line per kind.",
+        "",
+    ]
+    out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
 LIBC_ROWS = [
     # The libc crate keeps the numbers of several architectures in one file,
     # so each file names the kernel rows it may describe.
     ({"x86_64"}, r"x86_64/(?:not_x32|mod)\.rs$"),
     ({"x86"}, r"/x86/mod\.rs$|/x86\.rs$"),
     ({"arm"}, r"/arm/mod\.rs$|/arm\.rs$"),
-    ({"generic"}, r"/(?:aarch64|riscv64|riscv32|loongarch64|csky|hexagon)(?:/mod\.rs|\.rs)$"),
+    ({"aarch64"}, r"/aarch64(?:/mod\.rs|\.rs)$"),
+    ({"riscv64"}, r"/riscv64(?:/mod\.rs|\.rs)$"),
+    ({"riscv32"}, r"/riscv32(?:/mod\.rs|\.rs)$"),
+    ({"loongarch64"}, r"/loongarch64(?:/mod\.rs|\.rs)$"),
+    ({"generic_32"}, r"/(?:csky|hexagon)(?:/mod\.rs|\.rs)$"),
     ({"powerpc64", "powerpc"}, r"powerpc64(?:/mod\.rs|\.rs)$"),
     ({"powerpc"}, r"powerpc(?:/mod\.rs|\.rs)$"),
     ({"s390x"}, r"s390x(?:/mod\.rs|\.rs)$"),
@@ -456,20 +703,30 @@ LIBC_ROWS = [
 ]
 
 
-# A number the libc crate gives a call under the kernel's name of another:
-# on m68k the kernel's `umount` is the old one, and the C library's `umount`
-# is the kernel's `umount2`. Both are refused either way.
-ALSO_NUMBERED = {"umount": ("umount2",)}
+def other_shapes(name):
+    """The names of a call in its other shapes.
+
+    On m68k the libc crate gives several calls the number of a wider or an
+    older shape: `chown` that of `chown32`, `futex` that of `futex_time64`,
+    `stat` that of `oldstat`. The kernel's `umount` is the old one there, and
+    the C library's is the kernel's `umount2`. A cell gets the same answer to
+    every shape of a call.
+    """
+    return [f"{name}32", f"{name}64", f"{name}_time64", f"old{name}", f"u{name}", f"_new{name}"] + (
+        ["umount2"] if name == "umount" else [])
 
 
 def check(tables, libc):
     """Compare with the libc crate; return the number of real mismatches."""
-    wanted = {name for name, *_ in CALLS}
-    numbers = matrix(tables)
+    numbers = {}
+    for row, table in tables.items():
+        for name, number in table.items():
+            numbers.setdefault(name, {})[row] = number
+    wanted = set(numbers)
 
     def kernel_numbers(name, row):
         found = [numbers[name][row]] if row in numbers[name] else []
-        return found + [numbers[other][row] for other in ALSO_NUMBERED.get(name, ()) if row in numbers[other]]
+        return found + [numbers[other][row] for other in other_shapes(name) if row in numbers.get(other, {})]
 
     compared = {row: 0 for row in numbers["mount"]}
     only_libc = set()
@@ -515,23 +772,30 @@ def print_matrix(tables):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--kernel", required=True, type=pathlib.Path, help="directory of the downloaded kernel tables and audit.txt")
+    parser.add_argument("--uapi", type=pathlib.Path, default="/usr/lib/linux/uapi", help="the directory with a directory of headers per architecture")
+    parser.add_argument("--include", type=pathlib.Path, default="/usr/include", help="the directory with asm-generic and linux/version.h")
     parser.add_argument("--out", type=pathlib.Path, help="the Rust file to write")
+    parser.add_argument("--doc", type=pathlib.Path, help="the page for people to write")
     parser.add_argument("--check", action="store_true", help="compare with libc and print a matrix; write nothing")
     parser.add_argument("--libc", type=pathlib.Path, help="the `src` directory of the libc crate")
     args = parser.parse_args()
-    tables, audit = load(args.kernel)
+    tables, release, audit = load(args.uapi, args.include)
+    sort_out(tables)
     if args.check:
         print_matrix(tables)
         if args.libc:
             if mismatches := check(tables, args.libc):
                 sys.exit(f"{mismatches} mismatches with libc")
-            print("every number libc has matches the kernel table")
+            print("every number libc has matches the kernel's headers")
         return
-    if not args.out:
-        sys.exit("give --out or --check")
-    write_rust(tables, audit, args.out)
-    print(f"wrote {args.out}")
+    if not (args.out or args.doc):
+        sys.exit("give --out, --doc or --check")
+    if args.out:
+        write_rust(tables, release, audit, args.out)
+        print(f"wrote {args.out}")
+    if args.doc:
+        write_doc(tables, release, args.doc)
+        print(f"wrote {args.doc}")
 
 
 if __name__ == "__main__":
