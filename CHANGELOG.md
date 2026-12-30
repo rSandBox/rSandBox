@@ -86,6 +86,8 @@ the guard used to miss. The entries below say why, and what to do.
 * **`rsandbox engagement pin FILE [NAME...]`** prints the file with every
   name in scope pinned to what it resolves to now, and **`rsandbox engagement
   check FILE`** says what a file states and whether it is open.
+* **The whole suite runs on arm64 as well**, on kernel 7.0, for every push and
+  pull request.
 
 ### Changed
 

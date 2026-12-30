@@ -911,6 +911,11 @@ mod tests {
             let Ok(flags) = u32::try_from(flags) else {
                 continue;
             };
+            // On arm64 the number of `listen` has the bit of a namespace of
+            // time in it. A clone with that is refused, as the test above says.
+            if flags & NAMESPACE_FLAGS != 0 {
+                continue;
+            }
             let (first, second) = if cfg!(target_arch = "s390x") {
                 (0, flags)
             } else {

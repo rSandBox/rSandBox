@@ -27,8 +27,8 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 27,689, with 177 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 4,281 hand-written, with 29 unit tests, and 3,035 generated | 128 blocks, each with a `// SAFETY:` comment |
+| `rsandbox` | 27,734, with 178 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 4,286 hand-written, with 29 unit tests, and 3,035 generated | 128 blocks, each with a `// SAFETY:` comment |
 | `tests/cell.rs` | 4,794, 99 tests | none |
 | `tests/gate.rs` | 1,915, 19 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 849 and 458, 17 and 10 tests | none |
@@ -38,9 +38,9 @@ That is the lesson rSandBox is written by.
 | `tests/exposure.rs` | 718, 20 tests: the exposure guard, through the binary | none |
 | `tests/engagement.rs` | 1,083, 11 tests: rules of engagement, through the binary | none |
 | `tests/limits.rs` | 271, 8 tests: memory and processor limits, through the binary | none |
-| `tests/sign.rs` | 1,165, 11 tests: the signatures of records and engagements, checked with other tools | none |
+| `tests/sign.rs` | 1,172, 11 tests: the signatures of records and engagements, checked with other tools | none |
 | `tests/walls.rs` | 384, 8 tests: `rsandbox plan --probe`, with each wall whole and with locks taken off | none |
-| `fuzz/` | 1,439, ten targets | none |
+| `fuzz/` | 1,443, ten targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
@@ -297,7 +297,7 @@ it stops at, run the tests. Until then a cell answers a new call with
 
 ## 5. Cross-compiling, and one lesson
 
-The cell is built and tested on x86-64. The rest is compile-checked, for every
+The cell is built and tested on x86-64 and arm64. The rest is compile-checked, for every
 Linux target the official Rust toolchain publishes a standard library for.
 Rust 1.97.1 publishes 35 of them, Android and OpenHarmony left out, with
 `arm-unknown-linux-gnueabihf`, both libcs for

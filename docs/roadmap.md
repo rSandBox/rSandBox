@@ -137,8 +137,8 @@ behind. 91 tests; formatting and lint clean in debug and release;
 compile-checked for every Linux target the Rust toolchain publishes.
 
 What would show it is finished on more than one machine: the suite run on bare
-metal, and on a machine that is not x86-64. Through continuous integration it
-has run on a second kernel series.
+metal. Through continuous integration it has run on a second kernel series,
+and since 0.3.0 on a machine that is not x86-64: arm64.
 
 ## Phase 1: a cell that can be read
 

@@ -135,6 +135,16 @@ impl Target {
             Rule::Net {
                 address, prefix, ..
             } => {
+                // Wider than the space that carries it, the range would be one
+                // of the sixth version, and would not hold the address it is
+                // written with: out of scope, it would keep nobody out of it.
+                if let Some(four) = gate::carried(address).filter(|_| prefix < 96) {
+                    return refused(&format!(
+                        "it is written with {four}, an address of the fourth version, and the \
+                         range is wider than all of them: name the range by the address of the \
+                         fourth version alone, as 10.0.0.0/8, or give a prefix of 96 or more"
+                    ));
+                }
                 let (net, prefix) = undisguised(address, prefix);
                 Where::Net(net, prefix)
             }
@@ -1132,6 +1142,41 @@ mod tests {
                 held,
                 "{port}"
             );
+        }
+    }
+
+    /// Found by the fuzzer: such a range did not hold the address it is
+    /// written with, and what it was to keep out of scope was in it.
+    #[test]
+    fn a_range_that_would_not_hold_its_own_address_is_no_target() {
+        for text in [
+            "[::ffff:10.0.0.0/56]",
+            "[::ffff:10.0.0.0/95]",
+            "[::ffff:0.0.0.0/0]",
+            "[64:ff9b::/32]",
+            "[64:ff9b::10.0.0.0/95]:443",
+        ] {
+            let why = Target::parse(text).unwrap_err();
+            assert!(why.contains("is no target"), "{why}");
+            assert!(why.contains("fourth version alone"), "{why}");
+        }
+        let address = |text: &str| Place::Address(text.parse().unwrap());
+        for (text, held) in [
+            ("[::ffff:0.0.0.0/96]", true),
+            ("[::ffff:10.0.0.0/104]", true),
+            ("[64:ff9b::/96]", true),
+            ("[64:ff9b::10.0.0.0/104]", true),
+            // One of the sixth version alone says nothing of the fourth.
+            ("[::/0]", false),
+        ] {
+            let some = of(&["0.0.0.0/0", "[2001:db8::/32]"], &[text], &[]);
+            for form in ["10.0.0.1", "::ffff:10.0.0.1", "64:ff9b::10.0.0.1"] {
+                assert_eq!(
+                    some.allows(&address(form), 80).is_err(),
+                    held,
+                    "{text}: {form}"
+                );
+            }
         }
     }
 

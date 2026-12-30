@@ -1019,6 +1019,13 @@ fn the_private_key_is_in_no_memory_while_the_command_runs() {
     // Memory of a process that may not be dumped is read with the rights of
     // root over a user namespace that it was started in.
     if std::env::var_os(INSIDE).is_none() {
+        // With this restriction on, only a program with an AppArmor profile
+        // makes one: rSandBox has one there, `unshare` has not.
+        let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+        if std::fs::read_to_string(restricted).is_ok_and(|on| on.trim() == "1") {
+            eprintln!("skipped: AppArmor lets `unshare` make no namespace here");
+            return;
+        }
         let ran = Ran::of(
             Command::new("unshare")
                 .args(["-Ur", "--"])

@@ -126,11 +126,11 @@ cell contains, and when to put it inside a VM.
 Stated here so that a report of it is welcome and a report *about* it is not
 surprising:
 
-- The suite has run on two kernels, both x86-64 in virtual machines: 6.18 in
-  WSL2, and 7.0 on GitHub's runners. Other kernels and machines have been
-  compiled for, not run. Continuous integration runs the whole suite on 7.0
-  for every push and pull request, and every release since 0.2.0 was made only
-  after it passed there.
+- The suite has run on two kernels, both in virtual machines: 6.18 in WSL2, on
+  x86-64, and 7.0 on GitHub's runners, on x86-64 and, since 0.3.0, on arm64.
+  Other kernels and machines have been compiled for, not run. Continuous
+  integration runs the whole suite on 7.0 for every push and pull request, and
+  every release since 0.2.0 was made only after it passed there.
 - **No agent harness was run against `rsandbox mcp` or the hooks.** They
   were tested with a client of rSandBox's own that speaks each revision of
   the Model Context Protocol, and with requests shaped as Claude Code and

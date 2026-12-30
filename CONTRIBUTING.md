@@ -285,9 +285,9 @@ valuable things right now:
 
 * **The suite run on other kernels and machines.** It has run on two kernels,
   both in virtual machines: 6.18 in WSL2, on x86-64, and 7.0 on GitHub's
-  runners, on x86-64 and arm64. A report of what passed and what did not, with `rsandbox doctor`
-  output and `uname -a`, is worth a great deal, and so is a fix that comes
-  with it.
+  runners, on x86-64 and arm64. A report of what passed and what did not, with
+  `rsandbox doctor` output and `uname -a`, is worth a great deal, and so is a
+  fix that comes with it.
 * **A report from a kernel with Landlock ABI 9 or later** (Linux 7.1 and
   later), where the kernel closes sockets by itself. That path is written from
   the kernel's documentation and has not been run on such a kernel.

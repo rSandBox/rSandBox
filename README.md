@@ -105,9 +105,10 @@ graphical interface.
 
 **Version 0.3.0.** A working prototype, not yet independently audited.
 
-- Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
+- Tested on Linux 6.18 (WSL2, x86-64) and 7.0 (GitHub's runners, x86-64 and
+  arm64).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 442 tests; every input reader fuzzed (ten targets) on every pull
+- 443 tests; every input reader fuzzed (ten targets) on every pull
   request and nightly.
 
 Upgrade from any earlier version with `cargo install --locked rsandbox`.
@@ -736,8 +737,8 @@ Stated plainly, so nobody relies on what is not there:
 - **The standard streams are passed as they are:** if the launcher runs on a
   terminal, the command can write to it.
 - **A tmpfs holds 64 MB.**
-- **Tested on two kernels, both x86-64 in virtual machines.** Other kernels and
-  architectures are compiled for, not run.
+- **Tested on two kernels, both in virtual machines**, on x86-64 and arm64.
+  Other kernels and architectures are compiled for, not run.
 
 ## Performance
 
