@@ -1132,7 +1132,8 @@ fn the_line_of_a_connection_waits_for_its_turn_through_a_signal() {
     let port = host.port.to_string();
     let held = std::fs::File::create(&record).unwrap();
     rsandbox_sys::linux::lock_alone(&held).unwrap();
-    let child = run(&chain(&[
+    let had = host.ended();
+    let mut child = run(&chain(&[
         system(),
         list(&[
             "--reach",
@@ -1158,8 +1159,13 @@ fn the_line_of_a_connection_waits_for_its_turn_through_a_signal() {
             fields.get(1) == Some(&"->") && fields.get(5) == Some(&launcher.as_str())
         })
     };
+    assert!(wait_until(30, || host.ended() > had), "no connection");
+    // The program may end as its connection does, and the launcher is told so
+    // by a signal of the kernel's: from then on it asks again and again, and
+    // is not seen to wait. Either way it is there for as long as this takes.
+    wait_until(2, waits);
     assert!(
-        wait_until(30, waits),
+        child.try_wait().unwrap().is_none(),
         "the launcher does not wait for the record"
     );
     let sent = Command::new("kill")

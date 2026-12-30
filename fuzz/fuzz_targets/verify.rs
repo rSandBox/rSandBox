@@ -31,7 +31,10 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(found.last_cell.is_some(), found.lines > 0, "{found:?}");
     // Signatures are counted, and none is taken for proven: no key was given.
     // Where every line has to be signed by one, only an empty record passes.
-    assert!(found.signed <= found.lines && found.proven == 0, "{found:?}");
+    assert!(
+        found.signed <= found.lines && found.proven == 0,
+        "{found:?}"
+    );
     assert_eq!(found.keys.is_empty(), found.signed == 0, "{found:?}");
     assert_eq!(check(&text, &[], true).is_ok(), found.lines == 0);
     if let Some(last) = found.last.as_deref() {

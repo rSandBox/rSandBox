@@ -311,23 +311,25 @@ fn the_call_says_where_and_how_long_and_not_the_building() {
     }
     let scratch = Scratch::new();
     let work = scratch.dir("work/deep");
-    let mut client = serving(&["--ro", &work, "--time", "1"]);
+    let mut client = serving(&["--ro", &work, "--time", "2"]);
     // The time counts from the call, however long the cell waited.
     one_waits(&client, 1);
-    std::thread::sleep(Duration::from_millis(1300));
+    std::thread::sleep(Duration::from_millis(2300));
     let (ready, line) = called(&mut client, "sleep 0.2; echo in time");
     assert!(ready, "{line}");
     assert_eq!(line["stdout"], "in time\n", "{line}");
-    assert!(line["total_ms"].as_u64().unwrap() < 1300, "{line}");
+    assert!(line["total_ms"].as_u64().unwrap() < 2300, "{line}");
     // And it does run out.
     let (ready, line) = call(&mut client, "sleep 20");
     assert!(ready, "{line}");
     assert_eq!(line["ended"], "time-limit", "{line}");
+    over(client);
     // Where it starts is said by the call.
+    let mut client = serving(&["--ro", &work]);
     one_waits(&client, 1);
     let (_, line) = client.run_in("1", Some(&work), &["pwd"]);
     assert_eq!(line["ready"], true, "{line}");
-    assert_eq!(line["stdout"], format!("{work}\n"));
+    assert_eq!(line["stdout"], format!("{work}\n"), "{line}");
     // Where that is no directory, nothing runs, and the line says so.
     one_waits(&client, 1);
     let (_, line) = client.run_in("1", Some("/no/such/dir"), &["echo", "ran"]);

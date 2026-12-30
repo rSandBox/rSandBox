@@ -112,6 +112,7 @@ fn pair(expected: &str, found: &str) -> (String, String) {
 }
 
 /// The walls that did not hold.
+#[cfg(debug_assertions)]
 fn fallen(json: &Value) -> Vec<String> {
     json["walls"]["tried"]
         .as_array()

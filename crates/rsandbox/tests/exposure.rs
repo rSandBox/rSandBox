@@ -288,6 +288,13 @@ fn a_home_that_is_a_link_is_the_home_it_leads_to() {
 /// mount is in, and by a part of the store that is mounted elsewhere.
 #[test]
 fn a_store_is_found_through_every_mount_it_is_seen_by() {
+    // With this restriction on, only a program with an AppArmor profile makes
+    // a namespace to mount in: rSandBox has one there, `unshare` has not.
+    let restricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    if std::fs::read_to_string(restricted).is_ok_and(|on| on.trim() == "1") {
+        eprintln!("skipped: AppArmor lets `unshare` make no namespace here");
+        return;
+    }
     let scratch = Scratch::new("mounts");
     let home = scratch.dir("home");
     let keys = scratch.dir("home/.ssh/keys");

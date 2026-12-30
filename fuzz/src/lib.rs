@@ -106,6 +106,7 @@ mod declared {
                 "tls",
                 "usage",
                 "verify",
+                "walls",
             ],
             "a module of the program is not built by the fuzz crate: add it to fuzz/src/lib.rs"
         );
@@ -141,7 +142,8 @@ mod declared {
             .expect("the seeds of engagements")
             .flatten()
         {
-            let read = super::engagement::load(&entry.path()).unwrap_or_else(|why| panic!("{why}"));
+            let read =
+                super::engagement::load(&entry.path(), None).unwrap_or_else(|why| panic!("{why}"));
             assert_eq!(read.over(), None, "{}", entry.path().display());
             seeds += 1;
         }

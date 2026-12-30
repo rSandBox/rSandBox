@@ -30,17 +30,17 @@ That is the lesson rSandBox is written by.
 | `rsandbox` | 27,689, with 177 unit tests | none: `#![forbid(unsafe_code)]` in every file |
 | `rsandbox-sys` | 4,281 hand-written, with 29 unit tests, and 3,035 generated | 128 blocks, each with a `// SAFETY:` comment |
 | `tests/cell.rs` | 4,794, 99 tests | none |
-| `tests/gate.rs` | 1,909, 19 tests: the gate, from the outside | none |
+| `tests/gate.rs` | 1,915, 19 tests: the gate, from the outside | none |
 | `tests/mcp.rs`, `tests/hook.rs` | 849 and 458, 17 and 10 tests | none |
-| `tests/ready.rs` | 1,279, 21 tests: cells built before the call, through the server | none |
+| `tests/ready.rs` | 1,281, 21 tests: cells built before the call, through the server | none |
 | `tests/client/` | 226: the client of the server that both use | none |
 | `tests/tools.rs` | 1,604, 12 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
-| `tests/exposure.rs` | 711, 20 tests: the exposure guard, through the binary | none |
+| `tests/exposure.rs` | 718, 20 tests: the exposure guard, through the binary | none |
 | `tests/engagement.rs` | 1,083, 11 tests: rules of engagement, through the binary | none |
 | `tests/limits.rs` | 271, 8 tests: memory and processor limits, through the binary | none |
 | `tests/sign.rs` | 1,165, 11 tests: the signatures of records and engagements, checked with other tools | none |
-| `tests/walls.rs` | 383, 8 tests: `rsandbox plan --probe`, with each wall whole and with locks taken off | none |
-| `fuzz/` | 1,438, ten targets | none |
+| `tests/walls.rs` | 384, 8 tests: `rsandbox plan --probe`, with each wall whole and with locks taken off | none |
+| `fuzz/` | 1,439, ten targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
