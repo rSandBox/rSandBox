@@ -142,6 +142,10 @@ pub struct Line {
     pub max_processes: u64,
     /// Whether the cell has the device files every cell may have.
     pub devices: bool,
+    /// The groups of system calls the cell could make beside those every cell
+    /// may, by name. Said only where there were any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<String>,
     /// The network of the host, when it was shared.
     pub network: Option<Network>,
     /// The gate, when the cell reached through one.
@@ -360,6 +364,7 @@ impl Line {
             tmpfs,
             max_processes,
             devices,
+            calls: Vec::new(),
             network,
             gate: None,
             landlock_abi,
@@ -502,6 +507,7 @@ mod tests {
             tmpfs: vec!["/tmp".to_string()],
             max_processes: 0,
             devices: true,
+            calls: vec!["debug".to_string()],
             network: Some(Network {
                 connect: vec![443],
                 any_port: false,
@@ -531,6 +537,7 @@ mod tests {
                 reference: None,
                 not_after: "2027-01-15T18:00:00Z".to_string(),
                 digest: "2".repeat(64),
+                signed_by: Some("3".repeat(64)),
             }),
             memory_limit: None,
             cpu_limit: None,

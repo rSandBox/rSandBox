@@ -30,11 +30,17 @@
 //! notes the sender's command line too; by then the launcher's says nothing
 //! of the command, which [`sys::hide_command_line`] saw to.
 //!
+//! Each line is signed by a key of this user's ([`sign`](crate::sign)), so
+//! that a reader who has the public half can tell a line the launcher wrote
+//! from one that somebody else put in its place and chained anew. The chain
+//! is over the lines as they stand, their signatures with them.
+//!
 //! Where a cell reaches through a gate, each connection its program makes is
 //! a line of its own, kept as the connection ends: [`Connection`]. The lines
 //! of the connections come before the line about the cell, in the same chain.
 
 use crate::notice::Line;
+use crate::sign::Signer;
 use rsandbox_sys::linux as sys;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -49,8 +55,10 @@ use std::path::{Path, PathBuf};
 /// whose lines it does not know. Shape 1 is the line about a cell of 0.1.
 /// Shape 2, of 0.2, is both kinds of line: the line about a cell, which
 /// says how strongly the cell was held (`isolation`, `host`) and what it
-/// was exposed to, and the line about a connection through its gate.
-pub const SCHEMA: u32 = 2;
+/// was exposed to, and the line about a connection through its gate. Shape
+/// 3, of 0.3, is both with a signature as the last member, unless none was
+/// wanted, and with the engagement the cell was held to.
+pub const SCHEMA: u32 = 3;
 
 /// The shape of the line about a cell.
 pub const CELL: u32 = SCHEMA;
@@ -113,20 +121,12 @@ impl Key {
     }
 
     fn of_the_user() -> io::Result<PathBuf> {
-        if let Some(state) =
-            std::env::var_os("XDG_STATE_HOME").filter(|state| Path::new(state).is_absolute())
-        {
-            return Ok(Path::new(&state).join("rsandbox/key"));
-        }
-        let home = std::env::var_os("HOME")
-            .filter(|home| Path::new(&home).is_absolute())
-            .ok_or_else(|| {
-                io::Error::other(
-                    "no key was named with --record-key, and neither XDG_STATE_HOME nor HOME \
-                     says where to keep the key that digests the record",
-                )
-            })?;
-        Ok(Path::new(&home).join(".local/state/rsandbox/key"))
+        kept_for_the_user("key").ok_or_else(|| {
+            io::Error::other(
+                "no key was named with --record-key, and neither XDG_STATE_HOME nor HOME says \
+                 where to keep the key that digests the record",
+            )
+        })
     }
 
     /// The key in the file: read, or made and written the first time. The
@@ -139,7 +139,7 @@ impl Key {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(said(error)),
         }
-        Self::make_room_for(path).map_err(said)?;
+        make_room_for(path).map_err(said)?;
         let mut key = [0u8; 32];
         sys::fill_random(&mut key).map_err(said)?;
         match std::fs::OpenOptions::new()
@@ -162,27 +162,6 @@ impl Key {
         // all there, for a second at the most.
         let made = Self::wait_for(path).map_err(said)?;
         Self::from_bytes(&made).map_err(said)
-    }
-
-    /// Make the directory the key is kept in, where there is none. Only that
-    /// one is made this user's alone; those above it are the system's.
-    fn make_room_for(path: &Path) -> io::Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
-        let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
-            return Ok(());
-        };
-        if dir.is_dir() {
-            return Ok(());
-        }
-        if let Some(above) = dir.parent().filter(|above| !above.as_os_str().is_empty()) {
-            std::fs::create_dir_all(above)?;
-        }
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => Ok(()),
-            // Made by another launcher a moment ago.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(error),
-        }
     }
 
     /// The file once it holds a whole key: another launcher may be between
@@ -250,6 +229,41 @@ impl Key {
     /// own digest, which says which key to look under and nothing else.
     pub fn name(&self) -> String {
         digest(&self.0)[..16].to_string()
+    }
+}
+
+/// Where rSandBox keeps `file` of this user's: under the directory the system
+/// keeps for state (`$XDG_STATE_HOME`), or `~/.local/state` where none is
+/// said. `None` where neither that nor a home is.
+pub(crate) fn kept_for_the_user(file: &str) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+        .map(|state| state.join("rsandbox").join(file))
+}
+
+/// Make the directory a key is kept in, where there is none. Only that one
+/// is made this user's alone; those above it are the system's.
+pub(crate) fn make_room_for(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(above) = dir.parent().filter(|above| !above.as_os_str().is_empty()) {
+        std::fs::create_dir_all(above)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        // Made by another launcher a moment ago.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -389,8 +403,8 @@ impl Entry {
         }
     }
 
-    /// The line as it is written, and its digest.
-    pub fn line(&self) -> io::Result<(String, String)> {
+    /// The line as it is written, before it is signed.
+    pub fn line(&self) -> io::Result<String> {
         as_line(self)
     }
 }
@@ -475,27 +489,30 @@ impl Connection {
         })
     }
 
-    /// The line as it is written, and its digest.
-    pub fn line(&self) -> io::Result<(String, String)> {
+    /// The line as it is written, before it is signed.
+    pub fn line(&self) -> io::Result<String> {
         as_line(self)
     }
 }
 
 /// The record of one cell's connections: where the line about each is kept,
-/// and whether it goes to journald as well.
+/// who signs it, and whether it goes to journald as well.
 #[derive(Debug, Clone)]
 pub struct Connections {
     path: PathBuf,
+    signer: Option<Signer>,
     cell: String,
     journal: bool,
 }
 
 impl Connections {
-    /// The connections of the cell `cell`, kept in the record at `path`, and
-    /// in journald as well where `journal` says so.
-    pub fn of(path: &Path, cell: &str, journal: bool) -> Self {
+    /// The connections of the cell `cell`, kept in the record at `path` with
+    /// the signature of `signer`, and in journald as well where `journal`
+    /// says so.
+    pub fn of(path: &Path, signer: Option<&Signer>, cell: &str, journal: bool) -> Self {
         Self {
             path: path.to_path_buf(),
+            signer: signer.cloned(),
             cell: cell.to_string(),
             journal,
         }
@@ -505,11 +522,8 @@ impl Connections {
     /// in journald where that was asked. The record is held for as long as
     /// the one line takes.
     pub fn keep(&self, ended: &crate::gate::Ended) -> io::Result<Appended> {
-        let appended = Record::open(&self.path)?.append_following(|prev| {
-            Connection::new(self, ended, prev)?
-                .line()
-                .map(|(text, _)| text)
-        })?;
+        let appended = Record::open(&self.path, self.signer.as_ref())?
+            .append_following(|prev| Connection::new(self, ended, prev)?.line())?;
         if self.journal {
             send_to_journal_while_alive(&appended.text)?;
         }
@@ -517,14 +531,12 @@ impl Connections {
     }
 }
 
-/// A line of the record as it is written, and its digest: one object of JSON,
-/// on one line.
-fn as_line<T: Serialize>(line: &T) -> io::Result<(String, String)> {
+/// A line of the record as it is written: one object of JSON, on one line.
+fn as_line<T: Serialize>(line: &T) -> io::Result<String> {
     let text = serde_json::to_string(line)
         .map_err(|error| io::Error::other(format!("cannot put the record in JSON: {error}")))?;
     debug_assert!(!text.contains('\n'));
-    let digest = digest(text.as_bytes());
-    Ok((text, digest))
+    Ok(text)
 }
 
 /// The kind of digest an argument is given, for `rsandbox digest`, so that
@@ -572,6 +584,7 @@ fn said(path: &Path, error: io::Error) -> io::Error {
 pub struct Record {
     file: std::fs::File,
     path: PathBuf,
+    signer: Option<Signer>,
 }
 
 /// A line in the record: as it stands there, and by its digest.
@@ -583,19 +596,48 @@ pub struct Appended {
     pub digest: String,
 }
 
+/// How long a launcher that a signal came to waits for another to let go of
+/// the record.
+const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Hold the record's file alone, once whoever holds it has written its line.
+///
+/// A signal may come meanwhile: the cell has ended, its time is up, somebody
+/// asks it to stop. The line is not given up for that. But a record that
+/// somebody never lets go of does not keep a launcher for good that was asked
+/// to stop.
+fn hold(file: &std::fs::File) -> io::Result<()> {
+    match sys::lock_alone(file) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+        other => return other,
+    }
+    let until = std::time::Instant::now() + HELD_AT_MOST;
+    while !sys::lock_alone_now(file)? {
+        if std::time::Instant::now() > until {
+            return Err(io::Error::other(format!(
+                "another process holds it, and did not let go of it in {HELD_AT_MOST:?}"
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Ok(())
+}
+
 impl Record {
     /// Open the record and hold it: the caller writes one line and lets go.
-    pub fn open(path: &Path) -> io::Result<Self> {
+    /// `signer` signs the line, where there is one.
+    pub fn open(path: &Path, signer: Option<&Signer>) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .append(true)
             .read(true)
             .create(true)
             .open(path)
             .map_err(|error| said(path, error))?;
-        sys::lock_alone(&file).map_err(|error| said(path, error))?;
+        hold(&file).map_err(|error| said(path, error))?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
+            signer: signer.cloned(),
         })
     }
 
@@ -609,7 +651,7 @@ impl Record {
 
     /// Append the entry and let go of the record.
     pub fn append(self, entry: &Entry) -> io::Result<Appended> {
-        let (text, _) = entry.line()?;
+        let text = entry.line()?;
         self.write(&text)
     }
 
@@ -627,6 +669,11 @@ impl Record {
 
     fn write(mut self, text: &str) -> io::Result<Appended> {
         debug_assert!(!text.contains('\n'));
+        let signed = match &self.signer {
+            Some(signer) => signer.line(text).map_err(|error| said(&self.path, error))?,
+            None => text.to_string(),
+        };
+        let text = signed.as_str();
         // In one write, with its end: a line is in the record whole, or not
         // at all, whatever ends the launcher.
         let mut line = text.as_bytes().to_vec();
@@ -775,8 +822,13 @@ fn give_to_journal(line: &str) -> io::Result<()> {
     datagram.push('\n');
     let socket = std::os::unix::net::UnixDatagram::unbound().map_err(said)?;
     socket.connect(JOURNAL).map_err(said)?;
-    socket.send(datagram.as_bytes()).map_err(said)?;
-    Ok(())
+    // A signal while journald's queue is full loses no line either.
+    loop {
+        match socket.send(datagram.as_bytes()) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            sent => return sent.map(|_| ()).map_err(said),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -848,7 +900,7 @@ mod tests {
         let key = Key([7; 32]);
         let mut written = Vec::new();
         for _ in 0..3 {
-            let mut record = Record::open(&path).unwrap();
+            let mut record = Record::open(&path, None).unwrap();
             // What was written last time is what the record ends with.
             let prev = record.last().unwrap();
             assert_eq!(prev.as_deref(), written.last().map(String::as_str));
@@ -859,7 +911,7 @@ mod tests {
         assert_eq!(text.lines().count(), 3);
         assert!(text.ends_with("}\n"));
         // Each line, as it stands there, digests to what the next one followed.
-        let mut record = Record::open(&path).unwrap();
+        let mut record = Record::open(&path, None).unwrap();
         let last = text.lines().next_back().unwrap();
         assert_eq!(
             record.last().unwrap().as_deref(),
@@ -877,7 +929,7 @@ mod tests {
         can_be_written(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         // A line of rSandBox's: a record.
-        let record = Record::open(&path).unwrap();
+        let record = Record::open(&path, None).unwrap();
         record.append(&entry(&Key([3; 32]), None)).unwrap();
         can_be_written(&path).unwrap();
         // Anything else is no record, and nothing is added to it.
@@ -916,7 +968,8 @@ mod tests {
             None,
             Line::asked("0".repeat(64), None, Vec::new(), 0, true, None, None),
         );
-        let (whole, digest) = held.line().unwrap();
+        let whole = held.line().unwrap();
+        let digest = digest(whole.as_bytes());
         assert!(whole.len() > JOURNAL_LINE_MAX);
         let refused = send_to_journal(&whole).unwrap_err();
         assert!(
@@ -938,7 +991,7 @@ mod tests {
             assert!(!short.contains(digest));
         }
         // A whole line that fits is taken as it is.
-        let (fits, _) = entry(&Key([9; 32]), None).line().unwrap();
+        let fits = entry(&Key([9; 32]), None).line().unwrap();
         assert!(fits.len() <= JOURNAL_LINE_MAX);
         assert_eq!(
             send_to_journal(&fits).is_err(),
@@ -995,7 +1048,7 @@ mod tests {
     #[test]
     fn the_record_holds_no_content() {
         let key = Key([9; 32]);
-        let (line, first) = entry(&key, None).line().unwrap();
+        let line = entry(&key, None).line().unwrap();
         for secret in ["hunter2", "echo a secret", "TOKEN"] {
             // The name of a variable is kept; what it holds is not.
             if secret != "TOKEN" {
@@ -1008,9 +1061,8 @@ mod tests {
         assert!(line.contains("\"TOKEN\":\"hmac-sha256:"));
         assert!(line.contains("\"program\":\"sh\""));
         assert!(line.contains("\"prev\":null"));
-        assert!(is_digest(&first));
         let read: Entry = serde_json::from_str(&line).unwrap();
-        assert_eq!(read.line().unwrap().1, first);
+        assert_eq!(read.line().unwrap(), line);
         assert_eq!(read.arguments.len(), 2);
     }
 }

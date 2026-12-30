@@ -31,9 +31,11 @@ mod probe;
 mod profiles;
 mod record;
 mod report;
+mod sign;
 mod tls;
 mod usage;
 mod verify;
+mod walls;
 
 use rsandbox_sys::linux as sys;
 use std::ffi::OsString;
@@ -96,6 +98,8 @@ fn main() -> ExitCode {
         Some("plan") => posture::show(&args[1..]),
         Some("engagement") => engagement::show(&args[1..]),
         Some("verify") => verify::show(&args[1..]),
+        Some("attest") => sign::show_attestations(&args[1..]),
+        Some("public-key") => sign::show_public(&args[1..]),
         Some("digest") => digest(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
         Some("hook") => match text(1) {

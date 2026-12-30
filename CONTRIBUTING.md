@@ -197,10 +197,12 @@ the line of `--result` says `failed` with it. A new failure point after the
 fork calls `fail`: an `eprintln!` and an exit code alone report a command
 that never ran as one that did.
 
-**The table of system calls is generated.** Do not edit
-`crates/rsandbox-sys/src/linux/syscalls.rs` by hand; the header of
-`tools/syscalls.py` says how to regenerate it from a kernel tag, and how to
-compare it with the `libc` crate.
+**The list of system calls is generated.** Do not edit
+`crates/rsandbox-sys/src/linux/syscalls.rs` or `docs/system-calls.md` by
+hand; the header of `tools/syscalls.py` says how to write both from the
+kernel's headers, and how to compare them with the `libc` crate. A call that
+is moved onto the list needs a reason, a program that fails without it, and a
+test that runs that program.
 
 **Every document says it is for Linux.** A change that adds something for
 another system, or a graphical interface, is not a change to rSandBox.
@@ -281,9 +283,9 @@ another system, or a graphical interface, is not a change to rSandBox.
 The [roadmap](docs/roadmap.md) has the order of work. Beyond it, the most
 valuable things right now:
 
-* **The suite run on other kernels and machines.** It has run on x86-64, on
-  two kernels, both in virtual machines: 6.18 in WSL2 and 7.0 on GitHub's
-  runners. A report of what passed and what did not, with `rsandbox doctor`
+* **The suite run on other kernels and machines.** It has run on two kernels,
+  both in virtual machines: 6.18 in WSL2, on x86-64, and 7.0 on GitHub's
+  runners, on x86-64 and arm64. A report of what passed and what did not, with `rsandbox doctor`
   output and `uname -a`, is worth a great deal, and so is a fix that comes
   with it.
 * **A report from a kernel with Landlock ABI 9 or later** (Linux 7.1 and

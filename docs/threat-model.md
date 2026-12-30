@@ -45,7 +45,9 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
 | Live on after its command, or leave processes behind | Every process ends when the cell's `init` or its launcher ends |
 | Use all of the host's memory or processor time | `--memory` and `--cpus`; `--time` for wall-clock time |
 | Type a command into the shell that started it (`TIOCSTI`, `TIOCLINUX`) | The filter refuses both requests on any descriptor |
-| Mount, change root, make a namespace, load kernel code, use `io_uring`, `bpf`, `userfaultfd`, `perf_event_open` or the keyring | The filter refuses these calls; the command has no capabilities to use them anyway |
+| Mount, change root, make a namespace, load kernel code, use `io_uring`, `bpf`, `userfaultfd`, `perf_event_open` or the keyring | These calls are not on the list of the filter; the command has no capabilities to use them anyway |
+| Use a system call that rSandBox does not know, because the kernel is newer | The filter lets only the calls on [its list](system-calls.md) through; any other answers as if the kernel had none |
+| Read or change another process of its cell as a debugger does | The filter refuses it unless `--calls debug` or the profile `build` opens it; processes outside the cell are out of reach either way |
 | Gain privileges through a setuid program | `no_new_privs` |
 | Change what the record says about it | The record is written by the launcher, outside the cell, and `rsandbox verify` finds a line that was changed |
 | Have a cell run what was allowed before and is not now, because the server had it ready | What a call may do is decided when it is made, of what is on the host then; a cell that was built of anything else is ended with nothing run in it |
@@ -61,7 +63,8 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
   user namespace and 27 of 40 with one
   ([Edera](https://edera.dev/stories/user-namespaces-are-not-a-security-boundary)).
   rSandBox shrinks that surface (no capability for the command, no new
-  namespaces, no `io_uring` or `bpf`), but it cannot remove it.
+  namespaces, and only the system calls on a list, without `io_uring` or
+  `bpf`), but it cannot remove it.
 * **Hardware side channels.** Cache timing and similar attacks work across
   every software boundary, and across VMs too.
 * **Evasion.** Code in a cell can tell that it is in one: it sees the host's
@@ -77,9 +80,6 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
 * **What you grant on purpose.** A writable grant can be written. A port
   granted with `--net` is reachable. A socket or device granted by itself
   works.
-* **Calls the filter does not list.** The seccomp filter refuses about forty
-  calls by name and allows the rest. A deny-by-default filter is planned for
-  0.3.
 
 ## When a cell is enough, and when to use a VM
 
@@ -91,8 +91,22 @@ outside, by running a real cell (`crates/rsandbox/tests/`).
 | Windows or macOS samples | A Windows or macOS analysis VM (for example CAPE or Joe Sandbox) | A different operating system |
 | The most capable offensive agents, probing their own boundaries | A VM, a network firewall and live monitoring, with rSandBox as the inner layer | Current models break container boundaries in benchmarks ([SandboxEscapeBench](https://arxiv.org/html/2603.02277)); evaluators layer their controls ([AISI](https://www.aisi.gov.uk/blog/building-a-more-secure-environment-for-evaluating-dangerous-capabilities)) |
 
-A microVM tier inside rSandBox is planned (see the [roadmap](roadmap.md)).
-Until then, run rSandBox inside a VM you already have.
+rSandBox builds no VM of its own ([roadmap](roadmap.md#set-aside)): run it
+inside one you have.
+
+## Trying the walls first
+
+What this page says of a cell rests on what the kernel of the machine does,
+and kernels differ. Before you run something hostile, let the cell you mean to
+use be built and tried, with nothing hostile in it yet:
+
+```sh
+rsandbox plan --probe --ro /usr --ro /etc
+```
+
+It exits `1` and names the wall if one does not hold. Run it again after a
+kernel update. It tries known ways out; it cannot show that the kernel has no
+bug ([what is tried](architecture.md#the-walls-tried)).
 
 ## Running rSandBox inside a VM
 
@@ -106,8 +120,11 @@ later (6.12 for `--reach`) and unprivileged user namespaces
 2. Give the VM no network, or a network that reaches only your lab. The
    cell's grants then decide what each command reaches inside that.
 3. Write the record (`--record`) to a place you copy out of the VM after
-   each run, and keep the digest of its last line outside the VM. `rsandbox
-   verify FILE --expect-last DIGEST` then shows that the copy is whole.
+   each run, and keep the digest of its last line and the public key
+   (`rsandbox public-key`) outside the VM. `rsandbox verify FILE --public-key
+   KEY --expect-last DIGEST` then shows that the copy is whole, and that it is
+   what that launcher wrote. What takes over the VM has the private key too:
+   the digest is what it cannot take back.
 
 Each line of the record says how the cell was held, so a reader can tell a
 run in a VM from one on bare metal without taking anyone's word for it:
@@ -145,9 +162,10 @@ authorized the work, until when, and what is in scope and out of it
 shows what each cell reached and under which file. What that does not do:
 
 * **It cannot tell that the file is true.** Whoever writes it can name
-  anyone. The record's digest shows which file a cell was held to; a
-  signature on the file, and records signed with Ed25519, are planned
-  for 0.3.
+  anyone. The record's digest shows which file a cell was held to. Where the
+  one who authorizes the work signs the file (`rsandbox engagement sign`) and
+  gives you their public key by a way you trust, `--engagement-key` refuses
+  every cell under a file that is not the one they signed.
 * **It holds only cells that are given it.** Whoever starts cells can start
   one without. Put it in the configuration of the harness, where the agent
   cannot change it.

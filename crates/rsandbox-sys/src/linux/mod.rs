@@ -686,11 +686,30 @@ pub fn set_hostname(name: &CStr) -> io::Result<()> {
 }
 
 /// Hold the open file for this process alone, waiting for as long as another
-/// holds it. The hold ends when the descriptor is closed.
+/// holds it. The hold ends when the descriptor is closed. A signal that this
+/// process is told of ends the waiting, with an error that says so.
 pub fn lock_alone(file: &impl AsFd) -> io::Result<()> {
+    flock(file, libc::LOCK_EX)
+}
+
+/// The same with no waiting: whether the file is held now.
+pub fn lock_alone_now(file: &impl AsFd) -> io::Result<bool> {
+    match flock(file, libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Let go of a file that is held, before its descriptor is closed.
+pub fn unlock(file: &impl AsFd) -> io::Result<()> {
+    flock(file, libc::LOCK_UN)
+}
+
+fn flock(file: &impl AsFd, how: libc::c_int) -> io::Result<()> {
     // SAFETY: the descriptor is open, as the borrow of it says, and `flock`
     // takes nothing else.
-    if unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) } < 0 {
+    if unsafe { libc::flock(file.as_fd().as_raw_fd(), how) } < 0 {
         return Err(last_error());
     }
     Ok(())
@@ -888,6 +907,19 @@ pub fn open_root() -> io::Result<OwnedFd> {
         return Err(last_error());
     }
     Ok(owned(root))
+}
+
+/// Open what is at `path`, whatever it is and wherever its links lead, to ask
+/// what and where it is. Nothing of it can be read through the descriptor, and
+/// nothing is told that it was opened: neither a socket nor a device hears it.
+pub fn open_place(path: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: `path` is a valid string. The call returns a new, open
+    // descriptor or -1.
+    let opened = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if opened < 0 {
+        return Err(last_error());
+    }
+    Ok(owned(opened))
 }
 
 /// Open the directory `name` under `dir`. A link is not followed: the call
@@ -1505,6 +1537,8 @@ pub struct Refused {
 
 /// The highest descriptor number there is, which no process here holds.
 const NOT_OPEN: libc::c_ulong = 0x7fff_ffff;
+/// A clock no machine has.
+const NO_SUCH_CLOCK: libc::c_ulong = 0xffff;
 /// A flag no call takes.
 const NO_SUCH_FLAG: libc::c_ulong = 0x8000_0000;
 /// `CLONE_THREAD` without `CLONE_SIGHAND`, which the kernel turns down
@@ -1752,8 +1786,98 @@ pub const REFUSED: &[Refused] = &{
             &[99, 0, 0],
             Tells,
         ),
+        entry("vm86old", Call::Vm86old, &[0], Refuses),
         entry("ioperm of no port", Call::Ioperm, &[0, 0, 0], Tells),
         entry("iopl above the highest level", Call::Iopl, &[4], Tells),
+        // The names and the clocks of the machine. A clock is set to what a
+        // pointer to nothing holds, or is one the machine has not.
+        entry("sethostname", Call::Sethostname, &[0, 0], Refuses),
+        entry("setdomainname", Call::Setdomainname, &[0, 0], Refuses),
+        entry("vhangup", Call::Vhangup, &[], Refuses),
+        entry(
+            "settimeofday to nothing readable",
+            Call::Settimeofday,
+            &[1, 0],
+            Tells,
+        ),
+        entry("stime to nothing readable", Call::Stime, &[1], Tells),
+        entry(
+            "clock_settime of no such clock",
+            Call::ClockSettime,
+            &[NO_SUCH_CLOCK, 0],
+            Tells,
+        ),
+        entry(
+            "clock_settime64 of no such clock",
+            Call::ClockSettime64,
+            &[NO_SUCH_CLOCK, 0],
+            Tells,
+        ),
+        entry("adjtimex by nothing", Call::Adjtimex, &[0], Tells),
+        entry(
+            "clock_adjtime of no such clock",
+            Call::ClockAdjtime,
+            &[NO_SUCH_CLOCK, 0],
+            Tells,
+        ),
+        entry(
+            "clock_adjtime64 of no such clock",
+            Call::ClockAdjtime64,
+            &[NO_SUCH_CLOCK, 0],
+            Tells,
+        ),
+        // Files past the directories above them, and whole filesystems. The
+        // second is asked as a process without privileges may ask it, by the
+        // flag that reports files by their number, with flags no event takes.
+        entry(
+            "open_by_handle_at",
+            Call::OpenByHandleAt,
+            &[NOT_OPEN, 0, 0],
+            Refuses,
+        ),
+        entry(
+            "fanotify_init with no such flag for its events",
+            Call::FanotifyInit,
+            &[0x200, NO_SUCH_FLAG],
+            TellsFrom(5, 13),
+        ),
+        entry(
+            "fanotify_mark with no such flag",
+            Call::FanotifyMark,
+            &[NOT_OPEN, NO_SUCH_FLAG, 0, 0, 0],
+            Tells,
+        ),
+        // The calls of the group `debug`, on a process that is not there.
+        entry(
+            "ptrace of no process",
+            Call::Ptrace,
+            &[0xffff, NOT_OPEN, 0, 0],
+            Tells,
+        ),
+        entry(
+            "process_vm_readv with a flag it has not",
+            Call::ProcessVmReadv,
+            &[NOT_OPEN, 0, 0, 0, 0, 1],
+            Tells,
+        ),
+        entry(
+            "process_vm_writev with a flag it has not",
+            Call::ProcessVmWritev,
+            &[NOT_OPEN, 0, 0, 0, 0, 1],
+            Tells,
+        ),
+        entry(
+            "pidfd_getfd with a flag it has not",
+            Call::PidfdGetfd,
+            &[NOT_OPEN, 0, 1],
+            Tells,
+        ),
+        entry(
+            "kcmp of no processes",
+            Call::Kcmp,
+            &[NOT_OPEN, NOT_OPEN, 0, 0, 0],
+            Tells,
+        ),
     ]
 };
 
@@ -1781,10 +1905,12 @@ pub fn try_refused(refused: &Refused) -> Option<io::Result<libc::c_long>> {
     Some(answered)
 }
 
-/// Make the system call of this number, with no arguments. For a number the
-/// kernel gives to no call, to show what answers it.
+/// Make the system call of this number, whatever it is, with arguments that
+/// mean nothing: each is a descriptor no process holds, a process there is
+/// not, an address nothing is at and more than any count. For showing what
+/// answers a number a cell may not call; made for no other.
 pub fn call(number: u32) -> io::Result<libc::c_long> {
-    raw_call(i64::from(number) as libc::c_long, &[])
+    raw_call(i64::from(number) as libc::c_long, &[NOT_OPEN; 6])
 }
 
 /// Make a system call by number, for the calls that have no C wrapper.
@@ -1802,7 +1928,8 @@ pub(super) fn raw_call(number: libc::c_long, args: &[libc::c_ulong]) -> io::Resu
             [a, b, c] => libc::syscall(number, *a, *b, *c),
             [a, b, c, d] => libc::syscall(number, *a, *b, *c, *d),
             [a, b, c, d, e] => libc::syscall(number, *a, *b, *c, *d, *e),
-            _ => return Err(io::Error::other("no system call here takes six arguments")),
+            [a, b, c, d, e, f] => libc::syscall(number, *a, *b, *c, *d, *e, *f),
+            _ => return Err(io::Error::other("no system call takes seven arguments")),
         }
     };
     if result < 0 {

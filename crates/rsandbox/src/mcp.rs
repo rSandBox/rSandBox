@@ -42,6 +42,7 @@ use crate::ahead;
 use crate::cell::{self, Spec};
 use crate::posture::{self, Verdict};
 use rsandbox_sys::linux as sys;
+use rsandbox_sys::linux::seccomp::Group;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -275,6 +276,16 @@ fn described(spec: &Spec) -> String {
     } else {
         "it has no device files".to_string()
     });
+    for group in &spec.calls {
+        said.push(
+            match group {
+                Group::Debug => "its programs may trace each other, as gdb and strace do",
+                Group::Aio => "its programs may read and write through libaio",
+                Group::Numa => "its programs may place their memory on the machine's nodes",
+            }
+            .to_string(),
+        );
+    }
     said.push(match (&spec.network, &spec.reach) {
         (None, None) => "it has no network but its own loopback".to_string(),
         (None, Some(rules)) => format!(
@@ -1066,10 +1077,12 @@ fn cancel(shared: &Arc<Shared>, request: Option<&Value>) {
 const TO_END_BY_ITSELF: Duration = crate::cell::SAME_REQUEST.saturating_mul(2);
 
 /// Ask a launcher to end its cell, and to end it now where the command has
-/// not ended a moment later: a second request makes the first final. The
-/// server does not wait for that moment, and nothing is asked of a launcher
-/// that is no longer there, whose number another process may have. Where no
-/// thread can be had for it, the command has the launcher's own grace.
+/// not ended a moment later: a second request makes the first final. It is
+/// asked for as long as it is there: on a machine with no time for it, two
+/// requests that come before it runs again are one to it. The server does not
+/// wait for any of that, and nothing is asked of a launcher that is no longer
+/// there, whose number another process may have. Where no thread can be had
+/// for it, the command has the launcher's own grace.
 fn end(shared: &Arc<Shared>, key: String, process: i32) {
     if process == NO_PROCESS {
         return;
@@ -1077,8 +1090,15 @@ fn end(shared: &Arc<Shared>, key: String, process: i32) {
     let _ = sys::signal::send_to(process, sys::SIGTERM);
     let shared = Arc::clone(shared);
     let _ = thread::Builder::new().spawn(move || {
-        thread::sleep(TO_END_BY_ITSELF);
-        if held(&shared.state).active.contains(&(key, process)) {
+        let asked = (key, process);
+        loop {
+            thread::sleep(TO_END_BY_ITSELF);
+            // Held while it is asked: the number is taken off the list before
+            // the launcher is waited for.
+            let state = held(&shared.state);
+            if !state.active.contains(&asked) {
+                return;
+            }
             let _ = sys::signal::send_to(process, sys::SIGTERM);
         }
     });

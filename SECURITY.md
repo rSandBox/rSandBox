@@ -89,10 +89,10 @@ cell contains, and when to put it inside a VM.
 - **Limits the documents state.** A named pipe in a read-only grant takes
   writes on a kernel without Landlock; a socket in a read-only grant is closed
   only if it is on the list, on kernels before Landlock ABI 9; a cell has no
-  limit on processor time or memory. A record is chained and not signed, so
-  whoever can write the file can change it; its newest lines can be gone
-  where no witness says where it should end; and a launcher that is killed
-  writes no line. The command line of the launcher is in the process table
+  limit on processor time or memory unless it is given one. A record is signed
+  with a key of the user's, so whoever has that key can write one; its newest
+  lines can be gone where no witness says where it should end; and a launcher
+  that is killed writes no line. The command line of the launcher is in the process table
   for the few milliseconds before its options are read. `rsandbox plan` is a
   look at names, not a search. The exposure guard reads grants, not data
   flows: data one cell writes and a later cell reads is not followed. These
@@ -129,7 +129,7 @@ surprising:
 - The suite has run on two kernels, both x86-64 in virtual machines: 6.18 in
   WSL2, and 7.0 on GitHub's runners. Other kernels and machines have been
   compiled for, not run. Continuous integration runs the whole suite on 7.0
-  for every push and pull request, and 0.2.0 and 0.2.1 were released only
+  for every push and pull request, and every release since 0.2.0 was made only
   after it passed there.
 - **No agent harness was run against `rsandbox mcp` or the hooks.** They
   were tested with a client of rSandBox's own that speaks each revision of
@@ -178,8 +178,8 @@ release, and there are no branches per release.
 | Version | A fix reaches it |
 |---|---|
 | `main` | when it is committed |
-| the latest release (now 0.2.1) | with the next release |
-| 0.2.0 | never: it is superseded, and 0.2.1 fixes bugs in it that weakened a cell ([changelog](CHANGELOG.md)) |
+| the latest release (now 0.3.0) | with the next release |
+| 0.2.0 and 0.2.1 | never: they are superseded, and 0.3.0 fixes the exposure guard, which missed credentials in them ([changelog](CHANGELOG.md)) |
 | 0.1.0 and 0.1.1 | never: they are superseded, and 0.1.1 is yanked on crates.io |
 
 Until that is cut, a fix is had by building `main`:

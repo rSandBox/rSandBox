@@ -93,6 +93,7 @@ fn started(options: &[&str], more: &[&str]) -> Client {
     let mut command = Command::new(EXE);
     command
         .arg("mcp")
+        .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(options)
         .args(with(more))
         .env_remove("SSH_AUTH_SOCK")
@@ -1249,18 +1250,30 @@ fn a_call_that_finds_a_cell_waiting_does_not_wait_for_one() {
     if unavailable().is_some() {
         return;
     }
-    let mut client = serving(&[]);
-    let mut built = Vec::new();
-    for _ in 0..10 {
+    let mut waiting = serving(&[]);
+    let mut without = started(&["--ready", "0"], &[]);
+    // From the call to the command, in milliseconds: the least of either. How
+    // long that is, the machine and what else it does decide, so one is held
+    // against the other, call by call, and a machine that is busy with other
+    // things gets more calls to show it in.
+    let (mut found, mut built) = (u64::MAX, u64::MAX);
+    for turn in 0.. {
         let began = Instant::now();
-        let (ready, line) = call(&mut client, "true");
+        let (ready, line) = call(&mut waiting, "true");
         assert!(ready, "{line}");
-        built.push(line["build_ms"].as_u64().unwrap());
-        assert!(began.elapsed() < Duration::from_secs(20));
+        found = found.min(line["build_ms"].as_u64().unwrap());
+        let (ready, line) = called(&mut without, "true");
+        assert!(!ready, "{line}");
+        built = built.min(line["build_ms"].as_u64().unwrap());
+        assert!(began.elapsed() < Duration::from_secs(40));
+        if turn >= 9 && found < built {
+            break;
+        }
+        assert!(
+            turn < 60,
+            "{found} ms with a cell waiting, {built} ms without"
+        );
     }
-    built.sort_unstable();
-    // From the call to the command: no building in between. The machine may
-    // be busy, so the best of ten is asked, and generously.
-    assert!(built[0] <= 5, "{built:?}");
-    over(client);
+    over(waiting);
+    over(without);
 }

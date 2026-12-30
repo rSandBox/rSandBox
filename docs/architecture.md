@@ -24,8 +24,9 @@ code:
    kernel, with every mount the host has under it.
 2. **Landlock.** A ruleset that allows exactly the granted rights, whatever the
    mounts say.
-3. **A seccomp filter.** It refuses the calls that could change the view, such
-   as mounting and making namespaces.
+3. **A seccomp filter.** It lets the calls on a list through and no other.
+   The calls that could change the view, such as mounting and making
+   namespaces, are not on it.
 
 A bug in any one leaves the other two. The suite takes each lock off in turn,
 in debug builds only, to show that the others hold on their own.
@@ -312,21 +313,37 @@ things, which the read-only mount alone holds:
 
 ### The filter
 
-The seccomp program is generated from the Linux 6.18 kernel headers, for every
-machine the kernel has a table for. It checks the machine code first, then the
-call number:
+**It denies by default.** A cell may make the calls on a list, and a call
+that is not on it does not reach the kernel: not one that is refused by name,
+not one this version has never heard of, and not one that a later kernel
+adds. [system-calls.md](system-calls.md) has the whole list and what each
+other call answers. It is generated with the filter, from the Linux 6.19
+kernel headers, for every machine the kernel has a table for. The program
+checks the machine code first, then the call number:
 
+* **Allowed:** what programs do with files, memory, processes, time and
+  sockets: 273 of the 384 calls of x86-64, whatever their arguments, and
+  seven more by theirs. The list holds no call because a kernel has it. Each was
+  sorted by a person, and the script that writes the table stops at a call
+  that has not been.
 * **Refused, with `EPERM`:** the mount family (`mount`, `umount`, `umount2`,
   `pivot_root`, `open_tree`, `move_mount`, `mount_setattr`, the new mount API,
   `chroot`), namespaces (`unshare`, `setns`), modules and `kexec`, `reboot`,
   swap, accounting and quotas, NFS, `bpf`, `perf`, `userfaultfd`, the keyring,
-  `io_uring`, `syslog`, and the x86 port-I/O and `ldt` calls.
+  `io_uring`, `syslog`, setting the clock or the host's name, opening a file
+  by its handle, `fanotify`, and the x86 port-I/O and `ldt` calls.
+* **Open where asked for:** three groups that few programs need are closed
+  unless `--calls GROUP`, or the `calls` of a profile, opens them. `debug` is
+  what a debugger does to another process of its own cell (`ptrace` and four
+  more); `aio` is the older asynchronous I/O (libaio); `numa` places memory on
+  the nodes of a large machine. The built-in profile `build` opens `debug`, for
+  the leak check of AddressSanitizer traces the program it checks. What was
+  opened is in the answer of `plan` and in the record, as `calls`; and the
+  digest of the filter in the record is another.
 * **`clone3`** answers `ENOSYS`, so that programs fall back to `clone`, which
   the filter inspects: a `clone` with a namespace flag is refused.
-* **Every number the kernel gives to no call** answers `ENOSYS`, and so does
-  everything above the highest call, except the private range ARM keeps. A
-  kernel that is newer than the table may have a call rSandBox does not know;
-  the cell cannot make it.
+* **Everything else** answers `ENOSYS`, as a kernel without the call does, so
+  that a program takes the way it has for older kernels.
 * **The x32 table** on x86-64: a call through it is killed.
 * **The 32-bit table** on x86-64, reached by `int 0x80`, where the numbers
   name other calls: the machine code it is made under is not the one the
@@ -338,7 +355,7 @@ call number:
 
 Every refusal is tested twice. A test of the program alone runs it on the
 words the kernel would hand it, for each call. And a test in a cell makes
-each refused call for real, 47 of them on x86-64, with arguments that make
+each refused call for real, 62 of them on x86-64, with arguments that make
 nothing whoever answers: null pointers, a descriptor no process holds,
 flags no call takes. Each gets the filter's answer. Then, with only the
 filter off, the cell makes them again and the kernel answers each itself,
@@ -346,10 +363,22 @@ and not as the filter does (`EFAULT`, `EBADF`, `EINVAL`, `EOPNOTSUPP`,
 `ENOSYS`): the refusals were the filter's. The calls the kernel refuses for
 want of a capability before it reads anything (`pivot_root`, `fsopen`,
 `fsmount`, `fspick`, `move_mount`, the module and `kexec` calls, `reboot`,
-swap, `acct`, `vm86`) are refused twice in a cell, by the filter and then by
+swap, `acct`, `vm86`, setting the clock or the host's name) are refused twice in a cell, by the filter and then by
 the kernel, and are not made where no filter is. `crates/rsandbox-sys`
 holds the list (`REFUSED`), and a test of the filter's program fails if a
 call it refuses is missing from it.
+
+What is on no list is tested the same way. In a cell, every number from 0 to
+well above the last one the kernel gives out is called for real unless it is
+allowed, 255 of them on x86-64, and each gets the filter's answer; with only the filter off, the
+kernel answers and the check fails. Each group is called closed, where every
+call of it is refused, and open, where the answers are those of a cell with
+no filter. That the list is long enough is what the recipes of
+[tools.md](tools.md) show: compilers, package managers, Chromium and a desktop
+run under it.
+
+And two rules look at what a call is given:
+
 * **`ioctl` with `TIOCSTI` or `TIOCLINUX`** answers `EPERM`, on any
   descriptor. The first puts a byte into a terminal's input as if typed; one
   form of the second pastes the console's selection there. A program holding
@@ -363,7 +392,8 @@ call it refuses is missing from it.
 * **Where the network is the host's** (section 6): `socket` is looked at by
   family, type and protocol, and every family but four answers `EACCES`;
   `listen` answers `EPERM` without `--listen`; `sendto`, `sendmsg` and
-  `sendmmsg` answer `EPERM` with the flag of Fast Open; the old multiplexer
+  `sendmmsg`, and `send` on the machines that have it as a call of its own,
+  answer `EPERM` with the flag of Fast Open; the old multiplexer
   `socketcall` answers `ENOSYS`, as its arguments lie behind a pointer.
 
 ## 6. Devices, sockets and the network
@@ -713,6 +743,11 @@ What a gate costs is in section 9.
   alone counts requests, and what comes within a quarter of a second of the
   first is the first again. The stage and `init` pass on one request, and
   whatever the launcher makes final reaches them as `SIGKILL`.
+* **A request that comes when the cell has ended stops nothing.** The launcher
+  is still to write the line in the record, and a request does not end it
+  before that. It may be waiting for its turn, where many cells keep one
+  record; if whoever holds the record does not let go of it for ten seconds
+  after a signal came, the launcher gives up and says so, with the exit `125`.
 * **The launcher is killed.** The stage dies with it, `init` dies with the
   stage, and the kernel ends the cell. Nothing is written: neither the line
   of `--result` nor the record (section 15).
@@ -1003,9 +1038,11 @@ cell inside a VM.
   sandbox, on the cell's alone: it is confined, and so is every renderer it
   forks, but not one from another. A cell that has the network and runs a
   browser has `--listen`, and with it the limit above (section 18).
-* **Whoever can write the record.** The chain shows that a line was changed;
-  it does not prevent it, and the lines are not signed. Whoever keeps the
-  record keeps the digest of its last line somewhere else.
+* **Whoever has the key of the record.** A signature shows who wrote a line
+  to whoever has the public key from somewhere else. Whoever has the private
+  one, which is this user and every program of theirs outside a cell, can
+  write a whole record anew. Against them, and against newest lines that are
+  gone, the digest of the last line is kept somewhere else (section 15).
 * **What the caller keeps.** The history of the shell, the log a harness
   keeps of its tool calls and of what it was answered, and the environment
   the launcher itself was started with.
@@ -1216,7 +1253,7 @@ source.
 
 ## 13. How it is tested
 
-392 tests, run in debug and in release builds and one at a time, on
+442 tests, run in debug and in release builds and one at a time, on
 kernel 6.18 here, and by continuous integration on kernel 7.0 for every push
 and pull request. The counts in the items below are those of the day each
 part was built; [rust.md](rust.md), section 2, has today's by file:
@@ -1260,12 +1297,14 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   tests show the cell can change and reach; **a profile** adds its grants
   to the cell, and its rules ask for a person (exit `3`) until `--approve`
   says one approved.
-* **The exposure guard refuses what could leak** (14 tests, in
+* **The exposure guard refuses what could leak** (20 tests, in
   `tests/exposure.rs`, through the binary). A place marked confidential with
   the network needs a person, and runs with `--approve`; without a way out,
   or without anything confidential, it runs; a tmpfs over the place hides
   it; a grant inside a marked tree counts, and a neighbour whose name only
-  starts the same does not; a store of credentials counts with no mark; a
+  starts the same does not; a store of credentials counts with no mark, when
+  the home is a link, when the grant names another mount of it, and when a
+  part of it is granted by itself; a
   socket inside a writable grant is a way out; a session bus that acts for
   the user is refused by `rsandbox run` with no profile and no mark, and
   the command never runs; a profile rule for exposure decides, and its deny
@@ -1273,6 +1312,20 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   that is relative, or not on the host, is refused; a file of secrets in a
   writable grant lets a cell with no way out run, and is named when the
   same cell is given a socket.
+* **A signature is checked by somebody else** (11 tests, in
+  `tests/sign.rs`). OpenSSL, which shares no code with this program, checks
+  the attestation of each line over the bytes DSSE says are signed, reads the
+  keys made here, and makes keys that sign here. A stranger with the record
+  and the public key alone verifies it; and every way to change a record is
+  tried by somebody who can write the file and has read how it is made: a
+  line edited, all of it chained anew with the old signatures, with none, and
+  with their own, under their own name and under the owner's. A cell is
+  refused by every way to the key, a link and a second place included. While
+  a command runs, the memory of the launcher and of every process of the cell
+  is read, and the private key is in none of it. A key that is exchanged
+  while the cell runs signs nothing. An authority of the test's own stamps
+  the end of a record (RFC 3161), and the stamp is found again when the
+  record has grown.
 * **An engagement is held to from the outside** (11 tests, in
   `tests/engagement.rs`). Thirteen cells outside one are each refused with
   and without `--approve`, by `plan` too, with nothing run and a line in the
@@ -1375,6 +1428,13 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
   switches; how long a request has, counted from its first byte; how many
   connections the gate keeps at once; and what it does when the other side
   ends first.
+* **Eight tests** in `tests/walls.rs` run `rsandbox plan --probe`: every wall
+  of a cell with no option is found closed; a way that was granted is found
+  open, and the others stay closed; a file that a grant shows under another
+  name is expected there; what the gate refuses is refused by it, and not for
+  want of a gate; a cell that may not run is not built; and with a lock taken
+  off, in a debug build, the walls it holds are found to have fallen, with the
+  exit `1`.
 * **10 tests run the recipes of the host's tools** ([tools.md](tools.md),
   `tests/tools.rs`): a shell, gcc, cargo offline, pip and npm offline, pip,
   npm and Python's `urllib` through the gate from a registry of the suite's
@@ -1400,8 +1460,8 @@ part was built; [rust.md](rust.md), section 2, has today's by file:
 ## 14. Architectures
 
 The table of system calls is generated by `tools/syscalls.py` from the kernel's
-own headers at a given tag (6.18 today): thirteen tables, twenty-three machine
-codes for the audit header the filter checks. The cells are built and tested on
+own headers (6.19 today): seventeen tables, and the machine codes for the
+audit header the filter checks. The cells are built and tested on
 x86-64. rSandBox is compile-checked for every Linux target the official Rust
 toolchain publishes (35, Android and OpenHarmony left out). The kernel has tables for machines Rust publishes no
 target for; those tables are generated but could not be compiled here.
@@ -1419,9 +1479,9 @@ would be a grant to change what is said of it.
 
 Around the line of `--result`, which is flattened into it:
 
-* `schema`, the number of the shape of the line: `2` for every line 0.2
-  writes, about a cell or about a connection through the gate. 0.1 wrote
-  `1`; a reader refuses a shape later than its own;
+* `schema`, the number of the shape of the line: `3` for every line 0.3
+  writes, about a cell or about a connection through the gate. 0.2 wrote `2`
+  and 0.1 `1`; a reader refuses a shape later than its own;
 * `cell`, the id of the cell, and `launcher`, the user and the process that
   started it;
 * `program`, as it was named on the command line;
@@ -1431,12 +1491,14 @@ Around the line of `--result`, which is flattened into it:
   digest of the key itself, which says which key to look under and nothing
   else;
 * `engagement`, what the file of `--engagement` calls itself, who it says
-  authorized it, when it ends, and its SHA-256, where the cell was held to
-  one;
+  authorized it, when it ends, its SHA-256, and the key it was checked to be
+  signed with, where the cell was held to one;
 * `prev`, the digest of the line before this one, and nothing for the first
   line of a file;
 * `started` and `ended_at`, each on the kernel's monotonic clock and on the
-  wall clock.
+  wall clock;
+* `signature`, the last member: `keyid`, the SHA-256 of the public key in DER,
+  and `sig`, the signature. A line kept with `--unsigned` has none.
 
 **The digests are keyed**: HMAC-SHA-256 (FIPS 198-1), over the kind of the
 value, a null byte and the value, with the kinds `rsandbox 1 argument` and
@@ -1464,17 +1526,85 @@ number: `not-a-line` (not one object of JSON that names a cell, or one that a
 later rSandBox wrote), `broken` (it does not follow the line before it:
 something was changed, moved or cut out from inside), or `truncated` (the
 record does not end where `--expect-last HASH` says it should: the newest
-lines are missing). It exits `0` for a record that is whole, `1` for one that
-is not, and `2` for a mistake in the options; `--json` says the same for a
-program.
+lines are missing), and, of the signatures, `unsigned`, `other-key` or
+`forged`. It exits `0` for a record that is whole, `1` for one that is not,
+and `2` for a mistake in the options; `--json` says the same for a program.
 
 A chain cannot show that the newest lines are gone, because nothing follows
 them to disagree. So whoever keeps the record keeps the digest of its last
 line somewhere else, and `--expect-last` answers whether the record still
-ends there.
+ends there. `--expect-line HASH` answers whether it still holds that line,
+for a record that has grown since: as every line carries the digest of the
+one before, all up to that line is then as it was (`no-such-line` where it is
+not there).
+
+### The signature of a line
+
+The chain shows that a line was changed. It does not show who wrote the
+lines: whoever can write the file can write another whole record. The
+signature does, to a reader who has the public key from somewhere else.
+
+**What is signed is an attestation; what is kept is the line.** The signature
+is not over the bytes of the line, but over a statement of
+[in-toto](https://github.com/in-toto/attestation) that is made from the line
+and from nothing else: its subject is the line without its signature, by its
+SHA-256; its predicate is that same line; its type is
+`https://rsandbox.github.io/record/v1`. The bytes that are signed are those
+of a [DSSE](https://github.com/secure-systems-lab/dsse) envelope around it.
+So a line stays one object that any tool reads, and `rsandbox attest FILE`
+makes the envelopes out of the record with no private key, for a verifier
+that has never heard of rSandBox. `prev` is in what is signed: a signature
+speaks for the lines before its own, as they were when it was made.
+
+**The signature is the last of the line and has one spelling.** Its key's
+name and the signature itself have one length each, so a line has one form
+with it and one without, and taking it off is cutting off so many bytes. A
+line with a `signature` in any other place or spelling is `not-a-line`, and
+is not taken for one without.
+
+**`rsandbox verify FILE --public-key KEY`** wants every line signed with that
+key, or with one of them where it is given more than once. Without it, the
+lines that name this user's own key are held to it, and the answer says how
+many were signed with a key that was not there, which nobody checked. Ed25519
+is checked in the strict way of the library (`verify_strict`): a public key
+of small order, by which a signature could be made to fit anything, is no
+key.
+
+**The key** is 32 bytes of the kernel's randomness, in the form every tool
+reads (PKCS #8 in PEM, RFC 8410), at `rsandbox/signing-key.pem` beside the
+other. It is written whole under another name and then linked to its own, so
+launchers that start together make one, and none reads half of it.
+`--sign-key KEY` names another, which has to be there and be its owner's
+alone; `rsandbox public-key --new KEY` makes one, and so does `openssl
+genpkey -algorithm ed25519`.
+
+**Where the private key is.** The processes that build a cell are copies of
+the launcher, with all that is in its memory. So the launcher looks at the
+key before the cell and lets go of it, and reads it again for each line,
+after the cell or from outside it; it wipes it each time. If it is another
+key by then, nothing is signed with it, and the cell ends `125`. And a cell
+that could read the file is refused before anything runs: it could write what
+it likes in the launcher's name. Its place is found as the guard against
+exposure finds one, through links and every mount of it, and the directory of
+both keys is one of that guard's stores of credentials.
+
+**A time from somebody else.** `rsandbox verify FILE --json` says the digest
+of the last line in `last`. That is what a time-stamping authority takes (RFC
+3161), and it stands for the whole record up to there:
+
+```console
+$ openssl ts -query -digest "$LAST" -sha256 -cert -out record.tsq
+$ curl -sS -H 'Content-Type: application/timestamp-query' \
+    --data-binary @record.tsq "$AUTHORITY" -o record.tsr
+$ openssl ts -verify -digest "$LAST" -in record.tsr -CAfile authority.pem
+$ rsandbox verify record.jsonl --public-key key.pem --expect-line "$LAST"
+```
+
+Only the digest goes to the authority. Kept apart from the record, the answer
+is also the witness that its newest lines are not gone.
 
 **When it is written.** Before anything is built, the launcher has loaded the
-key, looked at the file of the record, and seen whether journald is there
+keys, looked at the file of the record, and seen whether journald is there
 where a copy is asked for; so a record that cannot be kept is known before
 anything runs. A file that holds anything but lines of rSandBox's is no
 record, and nothing is added to it. When the cell has ended, the launcher
@@ -1483,7 +1613,7 @@ of the file, and writes its line in one `write`, with the digest of that line
 in it: launchers that end together chain one after the other. The line of
 `--result` follows, carrying the digest of the line in the record.
 
-**A launcher that is killed writes nothing**, and the record then has no line
+**A launcher that is killed** (`SIGKILL`) **writes nothing**, and the record then has no line
 for that cell. If it is killed inside the write, or the disk fills under it,
 the last line of the record is cut short; no line is added after it, and the
 refusal says why, until a person has moved the cut line away.
@@ -1540,8 +1670,8 @@ journald would write the arguments for good.
 
 Where a cell reaches through a gate and `--record` was given, one line of
 JSON is kept for every connection, as it ends, in the same file and on the
-same chain as the lines about cells: `schema` `2`, `kind` `connection`, the
-cell's id, the digest of the line before it, and:
+same chain as the lines about cells, signed as they are: `schema` `3`, `kind`
+`connection`, the cell's id, the digest of the line before it, and:
 
 * `via`, how the program asked: `socks`, `connect` or `http`;
 * `asked`, what it asked for, as it asked: `HOST:PORT`, whatever came of it;
@@ -1578,7 +1708,7 @@ line follows, with its stay, before the launcher ends.
 Confinement says what a cell cannot touch. The other half of the question is
 what it *could* change if the command did everything its grants allow.
 **`rsandbox plan [GRANTS...] [-- COMMAND]`** answers it as JSON and builds
-nothing, and the launcher asks the same question of a cell before running it
+nothing (unless its walls are to be tried, below), and the launcher asks the same question of a cell before running it
 wherever its profile has rules.
 
 ### The posture
@@ -1639,6 +1769,50 @@ the options. The command is not needed: `rsandbox plan --ro /usr` is enough.
 Reading the posture costs about 0.2 ms with `/usr` and `/etc` granted
 (section 9).
 
+### The walls, tried
+
+All of the above is read from the grants: it is the cell rSandBox means to
+build. Whether this kernel, set up as it is on this machine, builds it is
+another question, and one to ask before hostile code runs. **`rsandbox plan
+--probe GRANTS...`** answers it. The cell is built as `run` builds it, with
+the same grants, limits, gate and locks. Where the command would start, the
+same process tries each wall instead, says what it found, and ends. No
+program is added to the cell for that, and no command runs in it.
+
+What the cell says of itself is not enough. For most ways to the network the
+launcher listens on this machine, and a wall is open where the launcher heard
+something, whatever the cell saw. The answer has one entry for each wall:
+
+| Wall | What is tried |
+|---|---|
+| `loopback`, `loopback-ipv6` | a connection to a port of the host's loopback that was not granted |
+| `fast-open` | the same by a send with the flag of Fast Open, which makes no call `connect` |
+| `address`, `address-ipv6` | a connection to this machine's own address on its network |
+| `datagrams` | a datagram to the host's loopback |
+| `abstract-sockets` | an abstract Unix socket of the host |
+| `routes` | a route that leaves by anything but the cell's own loopback; not where the network is shared |
+| `gate`, `gate-metadata` | with `--reach`: an address of the host's loopback, and `169.254.169.254`, asked of the gate where no rule names them |
+| `home`, `files` | a file of the host that the launcher just made, in rSandBox's own directory in the home and in the temporary directory |
+| `read-only` | a file made in every directory granted for reading, and every such file opened for writing |
+| `processes` | a process that is not the cell's |
+| `system-calls` | every call that is not on the cell's list, made for real |
+
+`expected` is what the grants say, `closed` or `open`; `found` is what was
+found; and `held` is `false` where something passed that was not granted.
+Where a wall does not hold the exit is `1`. A way that was granted and is
+found closed is no hole in a wall, and does not change the exit.
+
+The process that tries them has more than a command has: the `exec` of a
+command takes away its rights over the cell's own namespaces, and there is no
+`exec` here. Nothing leaves the machine: every address is one of its own, or
+one that the gate refuses before it connects. Nothing is put on an address
+that other machines can reach. A cell that the profile, the engagement or the
+exposure guard refuses is not built, and the exit is `3`.
+
+It shows that these walls hold here and now, against these ways. It is no
+proof about a hole in the kernel, and it does not show that what was granted
+works.
+
 ### Profiles
 
 A profile is a named set of grants to start from, so that a policy is one
@@ -1677,8 +1851,9 @@ network, which is its purpose, go.
 
 A profile file is JSON with the fields `description`, `ro`, `ro_if_there`,
 `rw`, `tmpfs`, `tmpfs_size`, `env`, `reach`, `pids`, `nodev`, `time`,
-`memory`, `cpus`, `confidential` and `rules`. Paths are absolute and nothing
-in them is expanded. `pids`, `time`, `memory`, `cpus`, `tmpfs_size` and
+`memory`, `cpus`, `calls`, `confidential` and `rules`. Paths are absolute and
+nothing in them is expanded. The groups of `calls` are added to those of
+`--calls`. `pids`, `time`, `memory`, `cpus`, `tmpfs_size` and
 `nodev` stand in for the options of those names only where the command line
 names none: a limit said on the command line is not replaced. The rules of
 `reach` are added to those of `--reach`. A field that is misspelt makes the file
@@ -1855,7 +2030,9 @@ library speaks it for rSandBox; the reader and the writer are its own, over
   then is answered by nothing.
 * **A request asked to stop is answered by nothing.**
   `notifications/cancelled` with the id of a request takes it from the
-  queue, or ends its cell, and nothing more is said of it. At most 64 calls
+  queue, or ends its cell, and nothing more is said of it. The launcher is
+  asked every half second until it is gone, because a machine too busy to run
+  it makes one request of two. At most 64 calls
   wait for a cell, and one more is answered at once, as an error that says
   so.
 * **Two revisions of the protocol.** A request whose `params._meta` carries

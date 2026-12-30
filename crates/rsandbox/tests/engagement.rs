@@ -69,9 +69,17 @@ impl Ran {
     }
 }
 
+/// The program, which keeps its keys where the build keeps what is the tests'
+/// own, and leaves this user's as they are.
+fn launcher() -> Command {
+    let mut command = Command::new(EXE);
+    command.env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"));
+    command
+}
+
 /// The program with these arguments, run to its end.
 fn program(args: &[&str]) -> Ran {
-    let out = Command::new(EXE)
+    let out = launcher()
         .args(args)
         .env_remove("RSANDBOX_TEST_UNLOCK")
         .env_remove("SSH_AUTH_SOCK")
@@ -404,6 +412,7 @@ fn a_cell_outside_its_engagement_is_refused_before_it_runs() {
             "reference": "SOW-1",
             "not_after": "2999-01-01T00:00:00Z",
             "digest": digest,
+            "signed_by": null,
         })
     );
     assert_eq!(program(&["verify", &record]).code, 0);
@@ -868,7 +877,7 @@ fn a_command_that_will_not_stop_reaches_nothing_after_the_end() {
                 &to,
             ],
         );
-        let mut launcher = Command::new(EXE)
+        let mut launcher = launcher()
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1033,7 +1042,7 @@ fn a_server_and_a_hook_hold_their_cells_to_the_engagement() {
     let ends = now().as_secs() + 3;
     engagement["not_after"] = json!(spelled(ends));
     std::fs::write(&file, engagement.to_string()).unwrap();
-    let mut server = Command::new(EXE)
+    let mut server = launcher()
         .args(&served)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

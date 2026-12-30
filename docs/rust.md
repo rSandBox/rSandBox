@@ -27,18 +27,20 @@ That is the lesson rSandBox is written by.
 
 | Crate | Lines | `unsafe` |
 |---|---|---|
-| `rsandbox` | 24,704, with 160 unit tests | none: `#![forbid(unsafe_code)]` in every file |
-| `rsandbox-sys` | 3,982 hand-written, with 27 unit tests, and 1,394 generated | 127 blocks, each with a `// SAFETY:` comment |
-| `tests/cell.rs` | 4,548, 95 tests | none |
-| `tests/gate.rs` | 1,844, 18 tests: the gate, from the outside | none |
-| `tests/mcp.rs`, `tests/hook.rs` | 786 and 458, 16 and 10 tests | none |
-| `tests/ready.rs` | 1,266, 21 tests: cells built before the call, through the server | none |
+| `rsandbox` | 27,689, with 177 unit tests | none: `#![forbid(unsafe_code)]` in every file |
+| `rsandbox-sys` | 4,281 hand-written, with 29 unit tests, and 3,035 generated | 128 blocks, each with a `// SAFETY:` comment |
+| `tests/cell.rs` | 4,794, 99 tests | none |
+| `tests/gate.rs` | 1,909, 19 tests: the gate, from the outside | none |
+| `tests/mcp.rs`, `tests/hook.rs` | 849 and 458, 17 and 10 tests | none |
+| `tests/ready.rs` | 1,279, 21 tests: cells built before the call, through the server | none |
 | `tests/client/` | 226: the client of the server that both use | none |
-| `tests/tools.rs` | 1,495, 11 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
-| `tests/exposure.rs` | 526, 15 tests: the exposure guard, through the binary | none |
-| `tests/engagement.rs` | 1,074, 11 tests: rules of engagement, through the binary | none |
+| `tests/tools.rs` | 1,604, 12 tests: the recipes of [tools.md](tools.md), each run in a cell | none |
+| `tests/exposure.rs` | 711, 20 tests: the exposure guard, through the binary | none |
+| `tests/engagement.rs` | 1,083, 11 tests: rules of engagement, through the binary | none |
 | `tests/limits.rs` | 271, 8 tests: memory and processor limits, through the binary | none |
-| `fuzz/` | 1,427, ten targets | none |
+| `tests/sign.rs` | 1,165, 11 tests: the signatures of records and engagements, checked with other tools | none |
+| `tests/walls.rs` | 383, 8 tests: `rsandbox plan --probe`, with each wall whole and with locks taken off | none |
+| `fuzz/` | 1,438, ten targets | none |
 
 `rsandbox-sys` is the only place a raw Linux call is made. Each public
 function wraps one call (four do not, and are named below), says in its
@@ -123,6 +125,13 @@ command of a pipeline should. `say` writes to a socket with `MSG_NOSIGNAL`, so
 that the answer is an error and the server or the launcher goes on, and with
 `MSG_DONTWAIT` where the caller must not wait: `send`, one block. That is 127.
 
+**The block the guard against exposure needed.** The guard asks where a path
+leads and what is there, and compares that with where credentials are kept.
+`open_place` opens the path with `O_PATH`: links are followed, nothing can be
+read through the descriptor, and neither a socket nor a device is told of it.
+The standard library opens nothing without asking to read or to write, and
+some of these places refuse both: `open`, one block. That is 128.
+
 **The fourteen blocks the gate needed, and why each call is made.** The gate
 of a cell (`--reach`) listens in the cell's network namespace and connects
 from the launcher's, and three things are done there that the standard
@@ -205,8 +214,12 @@ are for, and the table says how many there are.
 6. **Locks are tested off.** A debug build can take one lock off through an
    environment variable; a release build cannot, and does not read the
    variable. Each test that needs a lock removed skips itself in release.
-7. **No dependency does a job the standard library can do.** Four direct
-   dependencies: `libc`, `serde`, `serde_json` and `sha2`. The keyed digest
+7. **No dependency does a job the standard library can do.** Six direct
+   dependencies: `libc`, `serde`, `serde_json`, `sha2`, `ed25519-dalek` and
+   `zeroize`. A signature is not a page of code, and is not written here:
+   `ed25519-dalek` is the library most Rust programs use, checked against the
+   vectors of RFC 8032 in a unit test and against OpenSSL in a live one.
+   `zeroize`, which it brings, wipes a private key. The keyed digest
    (HMAC) is the standard's construction, a few lines over `sha2`, checked
    against the test vectors of RFC 4231 in a unit test. No JSON-RPC library
    and no library for the Model Context Protocol: the server is one reader of
@@ -267,17 +280,20 @@ are for, and the table says how many there are.
 
 ## 4. The generated table
 
-`tools/syscalls.py` reads the Linux kernel's own header for a tag (6.18 today)
-and writes `crates/rsandbox-sys/src/linux/syscalls.rs`: an enum with one
-variant per call, the table of numbers for each of thirteen machines,
-twenty-three machine codes for the audit header, the numbers the kernel gives
-to no call, the highest call, and the flags that differ by machine. A unit
-test cross-checks the table against the `libc` crate on the machine it runs
-on; they agree except for one known difference on m68k.
+`tools/syscalls.py` reads the Linux kernel's own headers (6.19 today, from
+Debian's `linux-libc-dev`) and holds the list of what a cell may call, by
+name. It writes `crates/rsandbox-sys/src/linux/syscalls.rs`: the calls allowed,
+as numbers in order, for each of seventeen machines; an enum with one variant
+per call that has a rule of its own, and its answer; the machine codes for the
+audit header; and the flags that differ by machine. From the same list it
+writes [system-calls.md](system-calls.md), so that the document cannot say
+another thing than the filter does. With `--check --libc` it compares every
+name with the `libc` crate, machine by machine: every number libc has is the
+one the kernel's headers have.
 
-To move to a newer kernel: change the tag in the script, run it, run the tests.
-A kernel newer than the table has calls the filter does not know; it answers
-them `ENOSYS`, so a cell cannot make them.
+To move to a newer kernel: install its headers, run the script, sort the calls
+it stops at, run the tests. Until then a cell answers a new call with
+`ENOSYS`, as a kernel without it does.
 
 ## 5. Cross-compiling, and one lesson
 

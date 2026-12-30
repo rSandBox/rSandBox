@@ -425,7 +425,11 @@ fn a_request_asked_to_stop_is_answered_by_nothing() {
         json!({ "command": ["sleep", "30"] }),
     ));
     // Let the cell be built.
-    std::thread::sleep(Duration::from_millis(500));
+    let server = client.child.id();
+    assert!(
+        wait_until(20, || running(server, "sleep") == 1),
+        "the command never started"
+    );
     client.tell(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": { "requestId": "long" }
@@ -469,7 +473,15 @@ fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
     if unavailable().is_some() {
         return;
     }
-    let mut client = Client::start(&A_CELL);
+    // In a cell built for the call, and in one that waited for it. The
+    // launcher of the next one waits for a call that never comes, and is
+    // none of this one's.
+    a_stubborn_command_is_ended("0", 0);
+    a_stubborn_command_is_ended("1", 1);
+}
+
+fn a_stubborn_command_is_ended(ready: &str, waiting: usize) {
+    let mut client = Client::start(&[&["--ready", ready], &A_CELL[..]].concat());
     client.tell(&call_of(
         "stubborn",
         "run",
@@ -477,12 +489,12 @@ fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
     ));
     let server = client.child.id();
     assert!(
-        wait_until(5, || children_of(server).len() == 1),
-        "the launcher of the cell never started: {:?}",
+        wait_until(10, || running(server, "sleep") == 1
+            && children_of(server).len() == 1 + waiting),
+        "the command never started, or its launcher is not one of {}: {:?}",
+        1 + waiting,
         children_of(server)
     );
-    // Let the shell come to its trap.
-    std::thread::sleep(Duration::from_secs(1));
     client.tell(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": { "requestId": "stubborn" }
@@ -490,9 +502,60 @@ fn a_command_that_ignores_that_its_call_was_cancelled_is_ended() {
     // The server is still there: what it makes to end when its client goes
     // is not what is looked at here, and neither is the end of the grace.
     assert!(
-        wait_until(6, || children_of(server).is_empty()),
+        wait_until(6, || running(server, "sleep") == 0
+            && children_of(server).len() == waiting),
+        "the cell of a cancelled call went on: {:?}",
+        children_of(server)
+    );
+    let (status, _, err, answers) = client.end();
+    assert!(status.success(), "{status}: {err}");
+    assert!(answers.is_empty(), "{answers:?}");
+}
+
+/// A launcher that gets no time while it is asked to stop finds one request
+/// where there were two: the kernel keeps one of a kind. It is asked again,
+/// and does not leave the command the ten seconds of its own grace.
+#[test]
+fn a_launcher_that_was_kept_from_running_ends_its_cancelled_call_all_the_same() {
+    if unavailable().is_some() {
+        return;
+    }
+    let mut client = Client::start(&[&["--ready", "0"], &A_CELL[..]].concat());
+    client.tell(&call_of(
+        "stubborn",
+        "run",
+        json!({ "command": ["sh", "-c", "trap '' TERM; sleep 60"] }),
+    ));
+    let server = client.child.id();
+    assert!(
+        wait_until(20, || running(server, "sleep") == 1),
+        "the command never started"
+    );
+    let [launcher] = children_of(server)[..] else {
+        panic!("the server has not one launcher: {:?}", children_of(server));
+    };
+    let send = |signal: &str| {
+        let sent = Command::new("kill")
+            .args(["-s", signal, &launcher.to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{signal}");
+    };
+    send("STOP");
+    client.tell(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": "stubborn" }
+    }));
+    // More than the two requests' time.
+    std::thread::sleep(Duration::from_millis(1200));
+    let went_on = Instant::now();
+    send("CONT");
+    assert!(
+        wait_until(20, || running(server, "sleep") == 0),
         "the cell of a cancelled call went on"
     );
+    let took = went_on.elapsed();
+    assert!(took < Duration::from_secs(8), "it took {took:?}");
     let (status, _, err, answers) = client.end();
     assert!(status.success(), "{status}: {err}");
     assert!(answers.is_empty(), "{answers:?}");

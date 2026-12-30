@@ -1784,6 +1784,17 @@ impl Gate {
         (1024 + drawn % (u32::from(u16::MAX) - 1024)) as u16
     }
 
+    /// Say nothing on the launcher's error stream of what is refused.
+    pub fn says_nothing(&mut self) {
+        self.said = SAID_AT_MOST;
+        self.no_more_said = true;
+    }
+
+    /// Whether a rule names this address and port.
+    pub fn names(&self, address: IpAddr, port: u16) -> bool {
+        self.rules.names_address(address, port)
+    }
+
     /// Keep a line for each connection through `tell`. It is called from the
     /// gate's wait, as each connection ends; where it fails, the gate closes
     /// itself, and [`Gate::broken`] says why.

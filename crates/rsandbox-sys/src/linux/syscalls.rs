@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The rSandBox Project and contributors
 
-//! System call numbers of the Linux kernel, one row per machine architecture.
+//! The system calls a cell may make, by number, one row per machine architecture.
 //!
-//! GENERATED FILE. `tools/syscalls.py` writes it from the kernel's own tables
-//! for Linux 6.18; do not edit it. The kernel gives a number out
-//! only once, so older kernels match wherever they have the call at all.
+//! GENERATED FILE. `tools/syscalls.py` holds the list by name, and writes this
+//! file from the kernel's own headers, of Linux 6.19; do not edit it. The
+//! kernel gives a number out only once, so older kernels match wherever they
+//! have the call at all.
+
+use super::seccomp::Group;
 
 /// A system call rSandBox refers to by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,26 @@ pub enum Call {
     QuotactlFd,
     /// `nfsservctl(2)`: command the kernel's NFS server.
     Nfsservctl,
+    /// `sethostname(2)`: name the machine.
+    Sethostname,
+    /// `setdomainname(2)`: name the domain of the machine.
+    Setdomainname,
+    /// `vhangup(2)`: hang up the terminal.
+    Vhangup,
+    /// `settimeofday(2)`: set the clock of the machine.
+    Settimeofday,
+    /// `stime(2)`: set the clock of the machine, as programs once did.
+    Stime,
+    /// `clock_settime(2)`: set a clock of the machine.
+    ClockSettime,
+    /// `clock_settime64(2)`: set a clock of the machine.
+    ClockSettime64,
+    /// `adjtimex(2)`: tune the clock of the machine.
+    Adjtimex,
+    /// `clock_adjtime(2)`: tune a clock of the machine.
+    ClockAdjtime,
+    /// `clock_adjtime64(2)`: tune a clock of the machine.
+    ClockAdjtime64,
     /// `bpf(2)`: load a BPF program into the kernel.
     Bpf,
     /// `perf_event_open(2)`: open performance counters.
@@ -85,16 +108,60 @@ pub enum Call {
     IoUringRegister,
     /// `syslog(2)`: read or clear the kernel's message buffer.
     Syslog,
-    /// `clone3(2)`: create a process or thread.
+    /// `open_by_handle_at(2)`: open a file by its number, past every directory above it.
+    OpenByHandleAt,
+    /// `fanotify_init(2)`: watch whole filesystems.
+    FanotifyInit,
+    /// `fanotify_mark(2)`: say what to watch of a filesystem.
+    FanotifyMark,
+    /// `clone3(2)`: create a process or thread; its flags lie behind a pointer, where no filter can look.
     Clone3,
     /// `vm86(2)`: enter virtual 8086 mode.
     Vm86,
+    /// `vm86old(2)`: enter virtual 8086 mode, as programs once did.
+    Vm86old,
     /// `modify_ldt(2)`: change the segment table.
     ModifyLdt,
     /// `ioperm(2)`: open access to I/O ports.
     Ioperm,
     /// `iopl(2)`: open access to all I/O ports.
     Iopl,
+    /// `ptrace(2)`: trace another process, and change it.
+    Ptrace,
+    /// `process_vm_readv(2)`: read the memory of another process.
+    ProcessVmReadv,
+    /// `process_vm_writev(2)`: write the memory of another process.
+    ProcessVmWritev,
+    /// `pidfd_getfd(2)`: take a copy of a descriptor of another process.
+    PidfdGetfd,
+    /// `kcmp(2)`: compare what two processes hold.
+    Kcmp,
+    /// `io_setup(2)`: make a context for asynchronous reads and writes.
+    IoSetup,
+    /// `io_destroy(2)`: remove such a context.
+    IoDestroy,
+    /// `io_submit(2)`: start asynchronous reads and writes.
+    IoSubmit,
+    /// `io_cancel(2)`: stop one.
+    IoCancel,
+    /// `io_getevents(2)`: wait for them.
+    IoGetevents,
+    /// `io_pgetevents(2)`: wait for them, with signals.
+    IoPgetevents,
+    /// `io_pgetevents_time64(2)`: wait for them, with signals.
+    IoPgeteventsTime64,
+    /// `get_mempolicy(2)`: ask on which node of the machine memory is placed.
+    GetMempolicy,
+    /// `set_mempolicy(2)`: say on which node of the machine memory is placed.
+    SetMempolicy,
+    /// `set_mempolicy_home_node(2)`: say which node comes first.
+    SetMempolicyHomeNode,
+    /// `mbind(2)`: place a range of memory on a node.
+    Mbind,
+    /// `migrate_pages(2)`: move the memory of a process to other nodes.
+    MigratePages,
+    /// `move_pages(2)`: move single pages to other nodes.
+    MovePages,
     /// `clone(2)`: create a process or thread; refused when it asks for namespaces.
     Clone,
     /// `ioctl(2)`: control a device; refused for the two requests that put input into a terminal.
@@ -105,6 +172,8 @@ pub enum Call {
     Listen,
     /// `socketcall(2)`: the old multiplexer of the socket calls on some 32-bit machines; missing where the network is the host's.
     Socketcall,
+    /// `send(2)`: send data to a socket; refused where the network is the host's and the flags ask for Fast Open.
+    Send,
     /// `sendto(2)`: send data to a socket; refused where the network is the host's and the flags ask for Fast Open.
     Sendto,
     /// `sendmsg(2)`: send a message on a socket; refused where the network is the host's and the flags ask for Fast Open.
@@ -121,7 +190,7 @@ pub enum Call {
 
 impl Call {
     /// Every call this table knows.
-    pub const ALL: [Call; 53] = [
+    pub const ALL: [Call; 86] = [
         Call::Mount,
         Call::Umount,
         Call::Umount2,
@@ -149,6 +218,16 @@ impl Call {
         Call::Quotactl,
         Call::QuotactlFd,
         Call::Nfsservctl,
+        Call::Sethostname,
+        Call::Setdomainname,
+        Call::Vhangup,
+        Call::Settimeofday,
+        Call::Stime,
+        Call::ClockSettime,
+        Call::ClockSettime64,
+        Call::Adjtimex,
+        Call::ClockAdjtime,
+        Call::ClockAdjtime64,
         Call::Bpf,
         Call::PerfEventOpen,
         Call::Userfaultfd,
@@ -159,16 +238,39 @@ impl Call {
         Call::IoUringEnter,
         Call::IoUringRegister,
         Call::Syslog,
+        Call::OpenByHandleAt,
+        Call::FanotifyInit,
+        Call::FanotifyMark,
         Call::Clone3,
         Call::Vm86,
+        Call::Vm86old,
         Call::ModifyLdt,
         Call::Ioperm,
         Call::Iopl,
+        Call::Ptrace,
+        Call::ProcessVmReadv,
+        Call::ProcessVmWritev,
+        Call::PidfdGetfd,
+        Call::Kcmp,
+        Call::IoSetup,
+        Call::IoDestroy,
+        Call::IoSubmit,
+        Call::IoCancel,
+        Call::IoGetevents,
+        Call::IoPgetevents,
+        Call::IoPgeteventsTime64,
+        Call::GetMempolicy,
+        Call::SetMempolicy,
+        Call::SetMempolicyHomeNode,
+        Call::Mbind,
+        Call::MigratePages,
+        Call::MovePages,
         Call::Clone,
         Call::Ioctl,
         Call::Socket,
         Call::Listen,
         Call::Socketcall,
+        Call::Send,
         Call::Sendto,
         Call::Sendmsg,
         Call::Sendmmsg,
@@ -178,7 +280,7 @@ impl Call {
     ];
 
     /// The error a cell gets instead of this call, or `None` when a cell
-    /// may make it.
+    /// may make it, or may make it with some arguments and not with others.
     pub fn refusal(self) -> Option<libc::c_int> {
         match self {
             Self::Mount
@@ -208,6 +310,16 @@ impl Call {
             | Self::Quotactl
             | Self::QuotactlFd
             | Self::Nfsservctl
+            | Self::Sethostname
+            | Self::Setdomainname
+            | Self::Vhangup
+            | Self::Settimeofday
+            | Self::Stime
+            | Self::ClockSettime
+            | Self::ClockSettime64
+            | Self::Adjtimex
+            | Self::ClockAdjtime
+            | Self::ClockAdjtime64
             | Self::Bpf
             | Self::PerfEventOpen
             | Self::Userfaultfd
@@ -218,22 +330,70 @@ impl Call {
             | Self::IoUringEnter
             | Self::IoUringRegister
             | Self::Syslog
+            | Self::OpenByHandleAt
+            | Self::FanotifyInit
+            | Self::FanotifyMark
             | Self::Vm86
+            | Self::Vm86old
             | Self::ModifyLdt
             | Self::Ioperm
-            | Self::Iopl => Some(libc::EPERM),
-            Self::Clone3 => Some(libc::ENOSYS),
-            Self::Clone
-            | Self::Ioctl
-            | Self::LandlockCreateRuleset
+            | Self::Iopl
+            | Self::Ptrace
+            | Self::ProcessVmReadv
+            | Self::ProcessVmWritev
+            | Self::PidfdGetfd
+            | Self::Kcmp => Some(libc::EPERM),
+            Self::Clone3
+            | Self::IoSetup
+            | Self::IoDestroy
+            | Self::IoSubmit
+            | Self::IoCancel
+            | Self::IoGetevents
+            | Self::IoPgetevents
+            | Self::IoPgeteventsTime64
+            | Self::GetMempolicy
+            | Self::SetMempolicy
+            | Self::SetMempolicyHomeNode
+            | Self::Mbind
+            | Self::MigratePages
+            | Self::MovePages => Some(libc::ENOSYS),
+            Self::LandlockCreateRuleset
             | Self::LandlockAddRule
             | Self::LandlockRestrictSelf
+            | Self::Clone
+            | Self::Ioctl
             | Self::Socket
             | Self::Listen
             | Self::Socketcall
+            | Self::Send
             | Self::Sendto
             | Self::Sendmsg
             | Self::Sendmmsg => None,
+        }
+    }
+
+    /// The group that opens this call, where one does.
+    pub fn group(self) -> Option<Group> {
+        match self {
+            Self::Ptrace
+            | Self::ProcessVmReadv
+            | Self::ProcessVmWritev
+            | Self::PidfdGetfd
+            | Self::Kcmp => Some(Group::Debug),
+            Self::IoSetup
+            | Self::IoDestroy
+            | Self::IoSubmit
+            | Self::IoCancel
+            | Self::IoGetevents
+            | Self::IoPgetevents
+            | Self::IoPgeteventsTime64 => Some(Group::Aio),
+            Self::GetMempolicy
+            | Self::SetMempolicy
+            | Self::SetMempolicyHomeNode
+            | Self::Mbind
+            | Self::MigratePages
+            | Self::MovePages => Some(Group::Numa),
+            _ => None,
         }
     }
 
@@ -247,7 +407,7 @@ impl Call {
     }
 }
 
-/// The numbers of Linux on x86-64 (`arch/x86/entry/syscalls/syscall_64.tbl`).
+/// The numbers of Linux on x86-64 (`x86/asm/unistd_64.h`).
 #[cfg(target_arch = "x86_64")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 165),
@@ -276,6 +436,13 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Quotactl, 179),
     (Call::QuotactlFd, 443),
     (Call::Nfsservctl, 180),
+    (Call::Sethostname, 170),
+    (Call::Setdomainname, 171),
+    (Call::Vhangup, 153),
+    (Call::Settimeofday, 164),
+    (Call::ClockSettime, 227),
+    (Call::Adjtimex, 159),
+    (Call::ClockAdjtime, 305),
     (Call::Bpf, 321),
     (Call::PerfEventOpen, 298),
     (Call::Userfaultfd, 323),
@@ -286,10 +453,30 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 304),
+    (Call::FanotifyInit, 300),
+    (Call::FanotifyMark, 301),
     (Call::Clone3, 435),
     (Call::ModifyLdt, 154),
     (Call::Ioperm, 173),
     (Call::Iopl, 172),
+    (Call::Ptrace, 101),
+    (Call::ProcessVmReadv, 310),
+    (Call::ProcessVmWritev, 311),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 312),
+    (Call::IoSetup, 206),
+    (Call::IoDestroy, 207),
+    (Call::IoSubmit, 209),
+    (Call::IoCancel, 210),
+    (Call::IoGetevents, 208),
+    (Call::IoPgetevents, 333),
+    (Call::GetMempolicy, 239),
+    (Call::SetMempolicy, 238),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 237),
+    (Call::MigratePages, 256),
+    (Call::MovePages, 279),
     (Call::Clone, 56),
     (Call::Ioctl, 16),
     (Call::Socket, 41),
@@ -302,7 +489,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on x86 (`arch/x86/entry/syscalls/syscall_32.tbl`).
+/// The numbers of Linux on x86 (`x86/asm/unistd_32.h`).
 #[cfg(target_arch = "x86")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 21),
@@ -331,6 +518,16 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Quotactl, 131),
     (Call::QuotactlFd, 443),
     (Call::Nfsservctl, 169),
+    (Call::Sethostname, 74),
+    (Call::Setdomainname, 121),
+    (Call::Vhangup, 111),
+    (Call::Settimeofday, 79),
+    (Call::Stime, 25),
+    (Call::ClockSettime, 264),
+    (Call::ClockSettime64, 404),
+    (Call::Adjtimex, 124),
+    (Call::ClockAdjtime, 343),
+    (Call::ClockAdjtime64, 405),
     (Call::Bpf, 357),
     (Call::PerfEventOpen, 336),
     (Call::Userfaultfd, 374),
@@ -341,11 +538,33 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 342),
+    (Call::FanotifyInit, 338),
+    (Call::FanotifyMark, 339),
     (Call::Clone3, 435),
     (Call::Vm86, 166),
+    (Call::Vm86old, 113),
     (Call::ModifyLdt, 123),
     (Call::Ioperm, 101),
     (Call::Iopl, 110),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 347),
+    (Call::ProcessVmWritev, 348),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 349),
+    (Call::IoSetup, 245),
+    (Call::IoDestroy, 246),
+    (Call::IoSubmit, 248),
+    (Call::IoCancel, 249),
+    (Call::IoGetevents, 247),
+    (Call::IoPgetevents, 385),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 275),
+    (Call::SetMempolicy, 276),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 274),
+    (Call::MigratePages, 294),
+    (Call::MovePages, 317),
     (Call::Clone, 120),
     (Call::Ioctl, 54),
     (Call::Socket, 359),
@@ -359,7 +578,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on arm (`arch/arm/tools/syscall.tbl`).
+/// The numbers of Linux on arm (`arm/asm/unistd-eabi.h`).
 #[cfg(target_arch = "arm")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 21),
@@ -388,6 +607,15 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Quotactl, 131),
     (Call::QuotactlFd, 443),
     (Call::Nfsservctl, 169),
+    (Call::Sethostname, 74),
+    (Call::Setdomainname, 121),
+    (Call::Vhangup, 111),
+    (Call::Settimeofday, 79),
+    (Call::ClockSettime, 262),
+    (Call::ClockSettime64, 404),
+    (Call::Adjtimex, 124),
+    (Call::ClockAdjtime, 372),
+    (Call::ClockAdjtime64, 405),
     (Call::Bpf, 386),
     (Call::PerfEventOpen, 364),
     (Call::Userfaultfd, 388),
@@ -398,11 +626,33 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 371),
+    (Call::FanotifyInit, 367),
+    (Call::FanotifyMark, 368),
     (Call::Clone3, 435),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 376),
+    (Call::ProcessVmWritev, 377),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 378),
+    (Call::IoSetup, 243),
+    (Call::IoDestroy, 244),
+    (Call::IoSubmit, 246),
+    (Call::IoCancel, 247),
+    (Call::IoGetevents, 245),
+    (Call::IoPgetevents, 399),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 320),
+    (Call::SetMempolicy, 321),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 319),
+    (Call::MigratePages, 400),
+    (Call::MovePages, 344),
     (Call::Clone, 120),
     (Call::Ioctl, 54),
     (Call::Socket, 281),
     (Call::Listen, 284),
+    (Call::Send, 289),
     (Call::Sendto, 290),
     (Call::Sendmsg, 296),
     (Call::Sendmmsg, 374),
@@ -411,15 +661,8 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on generic (`include/uapi/asm-generic/unistd.h`).
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-    target_arch = "csky",
-    target_arch = "hexagon"
-))]
+/// The numbers of Linux on aarch64 (`arm64/asm/unistd_64.h`).
+#[cfg(target_arch = "aarch64")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 40),
     (Call::Umount2, 39),
@@ -447,6 +690,13 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Quotactl, 60),
     (Call::QuotactlFd, 443),
     (Call::Nfsservctl, 42),
+    (Call::Sethostname, 161),
+    (Call::Setdomainname, 162),
+    (Call::Vhangup, 58),
+    (Call::Settimeofday, 170),
+    (Call::ClockSettime, 112),
+    (Call::Adjtimex, 171),
+    (Call::ClockAdjtime, 266),
     (Call::Bpf, 280),
     (Call::PerfEventOpen, 241),
     (Call::Userfaultfd, 282),
@@ -457,7 +707,27 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 116),
+    (Call::OpenByHandleAt, 265),
+    (Call::FanotifyInit, 262),
+    (Call::FanotifyMark, 263),
     (Call::Clone3, 435),
+    (Call::Ptrace, 117),
+    (Call::ProcessVmReadv, 270),
+    (Call::ProcessVmWritev, 271),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 272),
+    (Call::IoSetup, 0),
+    (Call::IoDestroy, 1),
+    (Call::IoSubmit, 2),
+    (Call::IoCancel, 3),
+    (Call::IoGetevents, 4),
+    (Call::IoPgetevents, 292),
+    (Call::GetMempolicy, 236),
+    (Call::SetMempolicy, 237),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 235),
+    (Call::MigratePages, 238),
+    (Call::MovePages, 239),
     (Call::Clone, 220),
     (Call::Ioctl, 29),
     (Call::Socket, 198),
@@ -470,7 +740,323 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on powerpc (`arch/powerpc/kernel/syscalls/syscall.tbl`).
+/// The numbers of Linux on riscv64 (`riscv/asm/unistd_64.h`).
+#[cfg(target_arch = "riscv64")]
+const TABLE: &[(Call, libc::c_long)] = &[
+    (Call::Mount, 40),
+    (Call::Umount2, 39),
+    (Call::PivotRoot, 41),
+    (Call::Chroot, 51),
+    (Call::OpenTree, 428),
+    (Call::MoveMount, 429),
+    (Call::MountSetattr, 442),
+    (Call::Fsopen, 430),
+    (Call::Fsconfig, 431),
+    (Call::Fsmount, 432),
+    (Call::Fspick, 433),
+    (Call::OpenTreeAttr, 467),
+    (Call::Unshare, 97),
+    (Call::Setns, 268),
+    (Call::InitModule, 105),
+    (Call::FinitModule, 273),
+    (Call::DeleteModule, 106),
+    (Call::KexecLoad, 104),
+    (Call::KexecFileLoad, 294),
+    (Call::Reboot, 142),
+    (Call::Swapon, 224),
+    (Call::Swapoff, 225),
+    (Call::Acct, 89),
+    (Call::Quotactl, 60),
+    (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 42),
+    (Call::Sethostname, 161),
+    (Call::Setdomainname, 162),
+    (Call::Vhangup, 58),
+    (Call::Settimeofday, 170),
+    (Call::ClockSettime, 112),
+    (Call::Adjtimex, 171),
+    (Call::ClockAdjtime, 266),
+    (Call::Bpf, 280),
+    (Call::PerfEventOpen, 241),
+    (Call::Userfaultfd, 282),
+    (Call::Keyctl, 219),
+    (Call::AddKey, 217),
+    (Call::RequestKey, 218),
+    (Call::IoUringSetup, 425),
+    (Call::IoUringEnter, 426),
+    (Call::IoUringRegister, 427),
+    (Call::Syslog, 116),
+    (Call::OpenByHandleAt, 265),
+    (Call::FanotifyInit, 262),
+    (Call::FanotifyMark, 263),
+    (Call::Clone3, 435),
+    (Call::Ptrace, 117),
+    (Call::ProcessVmReadv, 270),
+    (Call::ProcessVmWritev, 271),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 272),
+    (Call::IoSetup, 0),
+    (Call::IoDestroy, 1),
+    (Call::IoSubmit, 2),
+    (Call::IoCancel, 3),
+    (Call::IoGetevents, 4),
+    (Call::IoPgetevents, 292),
+    (Call::GetMempolicy, 236),
+    (Call::SetMempolicy, 237),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 235),
+    (Call::MigratePages, 238),
+    (Call::MovePages, 239),
+    (Call::Clone, 220),
+    (Call::Ioctl, 29),
+    (Call::Socket, 198),
+    (Call::Listen, 201),
+    (Call::Sendto, 206),
+    (Call::Sendmsg, 211),
+    (Call::Sendmmsg, 269),
+    (Call::LandlockCreateRuleset, 444),
+    (Call::LandlockAddRule, 445),
+    (Call::LandlockRestrictSelf, 446),
+];
+
+/// The numbers of Linux on riscv32 (`riscv/asm/unistd_32.h`).
+#[cfg(target_arch = "riscv32")]
+const TABLE: &[(Call, libc::c_long)] = &[
+    (Call::Mount, 40),
+    (Call::Umount2, 39),
+    (Call::PivotRoot, 41),
+    (Call::Chroot, 51),
+    (Call::OpenTree, 428),
+    (Call::MoveMount, 429),
+    (Call::MountSetattr, 442),
+    (Call::Fsopen, 430),
+    (Call::Fsconfig, 431),
+    (Call::Fsmount, 432),
+    (Call::Fspick, 433),
+    (Call::OpenTreeAttr, 467),
+    (Call::Unshare, 97),
+    (Call::Setns, 268),
+    (Call::InitModule, 105),
+    (Call::FinitModule, 273),
+    (Call::DeleteModule, 106),
+    (Call::KexecLoad, 104),
+    (Call::KexecFileLoad, 294),
+    (Call::Reboot, 142),
+    (Call::Swapon, 224),
+    (Call::Swapoff, 225),
+    (Call::Acct, 89),
+    (Call::Quotactl, 60),
+    (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 42),
+    (Call::Sethostname, 161),
+    (Call::Setdomainname, 162),
+    (Call::Vhangup, 58),
+    (Call::ClockSettime64, 404),
+    (Call::ClockAdjtime64, 405),
+    (Call::Bpf, 280),
+    (Call::PerfEventOpen, 241),
+    (Call::Userfaultfd, 282),
+    (Call::Keyctl, 219),
+    (Call::AddKey, 217),
+    (Call::RequestKey, 218),
+    (Call::IoUringSetup, 425),
+    (Call::IoUringEnter, 426),
+    (Call::IoUringRegister, 427),
+    (Call::Syslog, 116),
+    (Call::OpenByHandleAt, 265),
+    (Call::FanotifyInit, 262),
+    (Call::FanotifyMark, 263),
+    (Call::Clone3, 435),
+    (Call::Ptrace, 117),
+    (Call::ProcessVmReadv, 270),
+    (Call::ProcessVmWritev, 271),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 272),
+    (Call::IoSetup, 0),
+    (Call::IoDestroy, 1),
+    (Call::IoSubmit, 2),
+    (Call::IoCancel, 3),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 236),
+    (Call::SetMempolicy, 237),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 235),
+    (Call::MigratePages, 238),
+    (Call::MovePages, 239),
+    (Call::Clone, 220),
+    (Call::Ioctl, 29),
+    (Call::Socket, 198),
+    (Call::Listen, 201),
+    (Call::Sendto, 206),
+    (Call::Sendmsg, 211),
+    (Call::Sendmmsg, 269),
+    (Call::LandlockCreateRuleset, 444),
+    (Call::LandlockAddRule, 445),
+    (Call::LandlockRestrictSelf, 446),
+];
+
+/// The numbers of Linux on loongarch64 (`loongarch/asm/unistd_64.h`).
+#[cfg(target_arch = "loongarch64")]
+const TABLE: &[(Call, libc::c_long)] = &[
+    (Call::Mount, 40),
+    (Call::Umount2, 39),
+    (Call::PivotRoot, 41),
+    (Call::Chroot, 51),
+    (Call::OpenTree, 428),
+    (Call::MoveMount, 429),
+    (Call::MountSetattr, 442),
+    (Call::Fsopen, 430),
+    (Call::Fsconfig, 431),
+    (Call::Fsmount, 432),
+    (Call::Fspick, 433),
+    (Call::OpenTreeAttr, 467),
+    (Call::Unshare, 97),
+    (Call::Setns, 268),
+    (Call::InitModule, 105),
+    (Call::FinitModule, 273),
+    (Call::DeleteModule, 106),
+    (Call::KexecLoad, 104),
+    (Call::KexecFileLoad, 294),
+    (Call::Reboot, 142),
+    (Call::Swapon, 224),
+    (Call::Swapoff, 225),
+    (Call::Acct, 89),
+    (Call::Quotactl, 60),
+    (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 42),
+    (Call::Sethostname, 161),
+    (Call::Setdomainname, 162),
+    (Call::Vhangup, 58),
+    (Call::Settimeofday, 170),
+    (Call::ClockSettime, 112),
+    (Call::Adjtimex, 171),
+    (Call::ClockAdjtime, 266),
+    (Call::Bpf, 280),
+    (Call::PerfEventOpen, 241),
+    (Call::Userfaultfd, 282),
+    (Call::Keyctl, 219),
+    (Call::AddKey, 217),
+    (Call::RequestKey, 218),
+    (Call::IoUringSetup, 425),
+    (Call::IoUringEnter, 426),
+    (Call::IoUringRegister, 427),
+    (Call::Syslog, 116),
+    (Call::OpenByHandleAt, 265),
+    (Call::FanotifyInit, 262),
+    (Call::FanotifyMark, 263),
+    (Call::Clone3, 435),
+    (Call::Ptrace, 117),
+    (Call::ProcessVmReadv, 270),
+    (Call::ProcessVmWritev, 271),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 272),
+    (Call::IoSetup, 0),
+    (Call::IoDestroy, 1),
+    (Call::IoSubmit, 2),
+    (Call::IoCancel, 3),
+    (Call::IoGetevents, 4),
+    (Call::IoPgetevents, 292),
+    (Call::GetMempolicy, 236),
+    (Call::SetMempolicy, 237),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 235),
+    (Call::MigratePages, 238),
+    (Call::MovePages, 239),
+    (Call::Clone, 220),
+    (Call::Ioctl, 29),
+    (Call::Socket, 198),
+    (Call::Listen, 201),
+    (Call::Sendto, 206),
+    (Call::Sendmsg, 211),
+    (Call::Sendmmsg, 269),
+    (Call::LandlockCreateRuleset, 444),
+    (Call::LandlockAddRule, 445),
+    (Call::LandlockRestrictSelf, 446),
+];
+
+/// The numbers of Linux on generic-32 (`asm-generic/unistd.h`).
+#[cfg(any(target_arch = "csky", target_arch = "hexagon"))]
+const TABLE: &[(Call, libc::c_long)] = &[
+    (Call::Mount, 40),
+    (Call::Umount2, 39),
+    (Call::PivotRoot, 41),
+    (Call::Chroot, 51),
+    (Call::OpenTree, 428),
+    (Call::MoveMount, 429),
+    (Call::MountSetattr, 442),
+    (Call::Fsopen, 430),
+    (Call::Fsconfig, 431),
+    (Call::Fsmount, 432),
+    (Call::Fspick, 433),
+    (Call::OpenTreeAttr, 467),
+    (Call::Unshare, 97),
+    (Call::Setns, 268),
+    (Call::InitModule, 105),
+    (Call::FinitModule, 273),
+    (Call::DeleteModule, 106),
+    (Call::KexecLoad, 104),
+    (Call::KexecFileLoad, 294),
+    (Call::Reboot, 142),
+    (Call::Swapon, 224),
+    (Call::Swapoff, 225),
+    (Call::Acct, 89),
+    (Call::Quotactl, 60),
+    (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 42),
+    (Call::Sethostname, 161),
+    (Call::Setdomainname, 162),
+    (Call::Vhangup, 58),
+    (Call::Settimeofday, 170),
+    (Call::ClockSettime, 112),
+    (Call::ClockSettime64, 404),
+    (Call::Adjtimex, 171),
+    (Call::ClockAdjtime, 266),
+    (Call::ClockAdjtime64, 405),
+    (Call::Bpf, 280),
+    (Call::PerfEventOpen, 241),
+    (Call::Userfaultfd, 282),
+    (Call::Keyctl, 219),
+    (Call::AddKey, 217),
+    (Call::RequestKey, 218),
+    (Call::IoUringSetup, 425),
+    (Call::IoUringEnter, 426),
+    (Call::IoUringRegister, 427),
+    (Call::Syslog, 116),
+    (Call::OpenByHandleAt, 265),
+    (Call::FanotifyInit, 262),
+    (Call::FanotifyMark, 263),
+    (Call::Clone3, 435),
+    (Call::Ptrace, 117),
+    (Call::ProcessVmReadv, 270),
+    (Call::ProcessVmWritev, 271),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 272),
+    (Call::IoSetup, 0),
+    (Call::IoDestroy, 1),
+    (Call::IoSubmit, 2),
+    (Call::IoCancel, 3),
+    (Call::IoGetevents, 4),
+    (Call::IoPgetevents, 292),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 236),
+    (Call::SetMempolicy, 237),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 235),
+    (Call::MigratePages, 238),
+    (Call::MovePages, 239),
+    (Call::Clone, 220),
+    (Call::Ioctl, 29),
+    (Call::Socket, 198),
+    (Call::Listen, 201),
+    (Call::Sendto, 206),
+    (Call::Sendmsg, 211),
+    (Call::Sendmmsg, 269),
+    (Call::LandlockCreateRuleset, 444),
+    (Call::LandlockAddRule, 445),
+    (Call::LandlockRestrictSelf, 446),
+];
+
+/// The numbers of Linux on powerpc (`powerpc/asm/unistd_32.h`).
 #[cfg(target_arch = "powerpc")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 21),
@@ -499,6 +1085,17 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 51),
     (Call::Quotactl, 131),
     (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 168),
+    (Call::Sethostname, 74),
+    (Call::Setdomainname, 121),
+    (Call::Vhangup, 111),
+    (Call::Settimeofday, 79),
+    (Call::Stime, 25),
+    (Call::ClockSettime, 245),
+    (Call::ClockSettime64, 404),
+    (Call::Adjtimex, 124),
+    (Call::ClockAdjtime, 347),
+    (Call::ClockAdjtime64, 405),
     (Call::Bpf, 361),
     (Call::PerfEventOpen, 319),
     (Call::Userfaultfd, 364),
@@ -509,12 +1106,38 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 346),
+    (Call::FanotifyInit, 323),
+    (Call::FanotifyMark, 324),
     (Call::Clone3, 435),
+    (Call::Vm86, 113),
+    (Call::ModifyLdt, 123),
+    (Call::Ioperm, 101),
+    (Call::Iopl, 110),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 351),
+    (Call::ProcessVmWritev, 352),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 354),
+    (Call::IoSetup, 227),
+    (Call::IoDestroy, 228),
+    (Call::IoSubmit, 230),
+    (Call::IoCancel, 231),
+    (Call::IoGetevents, 229),
+    (Call::IoPgetevents, 388),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 260),
+    (Call::SetMempolicy, 261),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 259),
+    (Call::MigratePages, 258),
+    (Call::MovePages, 301),
     (Call::Clone, 120),
     (Call::Ioctl, 54),
     (Call::Socket, 326),
     (Call::Listen, 329),
     (Call::Socketcall, 102),
+    (Call::Send, 334),
     (Call::Sendto, 335),
     (Call::Sendmsg, 341),
     (Call::Sendmmsg, 349),
@@ -523,10 +1146,11 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on powerpc64 (`arch/powerpc/kernel/syscalls/syscall.tbl`).
+/// The numbers of Linux on powerpc64 (`powerpc/asm/unistd_64.h`).
 #[cfg(target_arch = "powerpc64")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 21),
+    (Call::Umount, 22),
     (Call::Umount2, 52),
     (Call::PivotRoot, 203),
     (Call::Chroot, 61),
@@ -551,6 +1175,15 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 51),
     (Call::Quotactl, 131),
     (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 168),
+    (Call::Sethostname, 74),
+    (Call::Setdomainname, 121),
+    (Call::Vhangup, 111),
+    (Call::Settimeofday, 79),
+    (Call::Stime, 25),
+    (Call::ClockSettime, 245),
+    (Call::Adjtimex, 124),
+    (Call::ClockAdjtime, 347),
     (Call::Bpf, 361),
     (Call::PerfEventOpen, 319),
     (Call::Userfaultfd, 364),
@@ -561,12 +1194,37 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 346),
+    (Call::FanotifyInit, 323),
+    (Call::FanotifyMark, 324),
     (Call::Clone3, 435),
+    (Call::Vm86, 113),
+    (Call::ModifyLdt, 123),
+    (Call::Ioperm, 101),
+    (Call::Iopl, 110),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 351),
+    (Call::ProcessVmWritev, 352),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 354),
+    (Call::IoSetup, 227),
+    (Call::IoDestroy, 228),
+    (Call::IoSubmit, 230),
+    (Call::IoCancel, 231),
+    (Call::IoGetevents, 229),
+    (Call::IoPgetevents, 388),
+    (Call::GetMempolicy, 260),
+    (Call::SetMempolicy, 261),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 259),
+    (Call::MigratePages, 258),
+    (Call::MovePages, 301),
     (Call::Clone, 120),
     (Call::Ioctl, 54),
     (Call::Socket, 326),
     (Call::Listen, 329),
     (Call::Socketcall, 102),
+    (Call::Send, 334),
     (Call::Sendto, 335),
     (Call::Sendmsg, 341),
     (Call::Sendmmsg, 349),
@@ -575,7 +1233,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on s390x (`arch/s390/kernel/syscalls/syscall.tbl`).
+/// The numbers of Linux on s390x (`s390/asm/unistd_64.h`).
 #[cfg(target_arch = "s390x")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 21),
@@ -605,6 +1263,13 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Quotactl, 131),
     (Call::QuotactlFd, 443),
     (Call::Nfsservctl, 169),
+    (Call::Sethostname, 74),
+    (Call::Setdomainname, 121),
+    (Call::Vhangup, 111),
+    (Call::Settimeofday, 79),
+    (Call::ClockSettime, 259),
+    (Call::Adjtimex, 124),
+    (Call::ClockAdjtime, 337),
     (Call::Bpf, 351),
     (Call::PerfEventOpen, 331),
     (Call::Userfaultfd, 355),
@@ -615,7 +1280,27 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 336),
+    (Call::FanotifyInit, 332),
+    (Call::FanotifyMark, 333),
     (Call::Clone3, 435),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 340),
+    (Call::ProcessVmWritev, 341),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 343),
+    (Call::IoSetup, 243),
+    (Call::IoDestroy, 244),
+    (Call::IoSubmit, 246),
+    (Call::IoCancel, 247),
+    (Call::IoGetevents, 245),
+    (Call::IoPgetevents, 382),
+    (Call::GetMempolicy, 269),
+    (Call::SetMempolicy, 270),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 268),
+    (Call::MigratePages, 287),
+    (Call::MovePages, 310),
     (Call::Clone, 120),
     (Call::Ioctl, 54),
     (Call::Socket, 359),
@@ -629,7 +1314,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on mips-o32 (`arch/mips/kernel/syscalls/syscall_o32.tbl`).
+/// The numbers of Linux on mips-o32 (`mips/asm/unistd_o32.h`).
 #[cfg(target_arch = "mips")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 4021),
@@ -657,6 +1342,17 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 4051),
     (Call::Quotactl, 4131),
     (Call::QuotactlFd, 4443),
+    (Call::Nfsservctl, 4189),
+    (Call::Sethostname, 4074),
+    (Call::Setdomainname, 4121),
+    (Call::Vhangup, 4111),
+    (Call::Settimeofday, 4079),
+    (Call::Stime, 4025),
+    (Call::ClockSettime, 4262),
+    (Call::ClockSettime64, 4404),
+    (Call::Adjtimex, 4124),
+    (Call::ClockAdjtime, 4341),
+    (Call::ClockAdjtime64, 4405),
     (Call::Bpf, 4355),
     (Call::PerfEventOpen, 4333),
     (Call::Userfaultfd, 4357),
@@ -667,12 +1363,38 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 4426),
     (Call::IoUringRegister, 4427),
     (Call::Syslog, 4103),
+    (Call::OpenByHandleAt, 4340),
+    (Call::FanotifyInit, 4336),
+    (Call::FanotifyMark, 4337),
     (Call::Clone3, 4435),
+    (Call::Vm86, 4113),
+    (Call::ModifyLdt, 4123),
+    (Call::Ioperm, 4101),
+    (Call::Iopl, 4110),
+    (Call::Ptrace, 4026),
+    (Call::ProcessVmReadv, 4345),
+    (Call::ProcessVmWritev, 4346),
+    (Call::PidfdGetfd, 4438),
+    (Call::Kcmp, 4347),
+    (Call::IoSetup, 4241),
+    (Call::IoDestroy, 4242),
+    (Call::IoSubmit, 4244),
+    (Call::IoCancel, 4245),
+    (Call::IoGetevents, 4243),
+    (Call::IoPgetevents, 4368),
+    (Call::IoPgeteventsTime64, 4416),
+    (Call::GetMempolicy, 4269),
+    (Call::SetMempolicy, 4270),
+    (Call::SetMempolicyHomeNode, 4450),
+    (Call::Mbind, 4268),
+    (Call::MigratePages, 4287),
+    (Call::MovePages, 4308),
     (Call::Clone, 4120),
     (Call::Ioctl, 4054),
     (Call::Socket, 4183),
     (Call::Listen, 4174),
     (Call::Socketcall, 4102),
+    (Call::Send, 4178),
     (Call::Sendto, 4180),
     (Call::Sendmsg, 4179),
     (Call::Sendmmsg, 4343),
@@ -681,7 +1403,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 4446),
 ];
 
-/// The numbers of Linux on mips-n32 (`arch/mips/kernel/syscalls/syscall_n32.tbl`).
+/// The numbers of Linux on mips-n32 (`mips/asm/unistd_n32.h`).
 #[cfg(all(target_arch = "mips64", target_abi = "abin32"))]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 6160),
@@ -708,6 +1430,16 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 6158),
     (Call::Quotactl, 6172),
     (Call::QuotactlFd, 6443),
+    (Call::Nfsservctl, 6173),
+    (Call::Sethostname, 6165),
+    (Call::Setdomainname, 6166),
+    (Call::Vhangup, 6150),
+    (Call::Settimeofday, 6159),
+    (Call::ClockSettime, 6225),
+    (Call::ClockSettime64, 6404),
+    (Call::Adjtimex, 6154),
+    (Call::ClockAdjtime, 6305),
+    (Call::ClockAdjtime64, 6405),
     (Call::Bpf, 6319),
     (Call::PerfEventOpen, 6296),
     (Call::Userfaultfd, 6321),
@@ -718,7 +1450,28 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 6426),
     (Call::IoUringRegister, 6427),
     (Call::Syslog, 6101),
+    (Call::OpenByHandleAt, 6304),
+    (Call::FanotifyInit, 6300),
+    (Call::FanotifyMark, 6301),
     (Call::Clone3, 6435),
+    (Call::Ptrace, 6099),
+    (Call::ProcessVmReadv, 6309),
+    (Call::ProcessVmWritev, 6310),
+    (Call::PidfdGetfd, 6438),
+    (Call::Kcmp, 6311),
+    (Call::IoSetup, 6200),
+    (Call::IoDestroy, 6201),
+    (Call::IoSubmit, 6203),
+    (Call::IoCancel, 6204),
+    (Call::IoGetevents, 6202),
+    (Call::IoPgetevents, 6332),
+    (Call::IoPgeteventsTime64, 6416),
+    (Call::GetMempolicy, 6232),
+    (Call::SetMempolicy, 6233),
+    (Call::SetMempolicyHomeNode, 6450),
+    (Call::Mbind, 6231),
+    (Call::MigratePages, 6250),
+    (Call::MovePages, 6271),
     (Call::Clone, 6055),
     (Call::Ioctl, 6015),
     (Call::Socket, 6040),
@@ -731,7 +1484,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 6446),
 ];
 
-/// The numbers of Linux on mips-n64 (`arch/mips/kernel/syscalls/syscall_n64.tbl`).
+/// The numbers of Linux on mips-n64 (`mips/asm/unistd_n64.h`).
 #[cfg(all(target_arch = "mips64", not(target_abi = "abin32")))]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 5160),
@@ -758,6 +1511,14 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 5158),
     (Call::Quotactl, 5172),
     (Call::QuotactlFd, 5443),
+    (Call::Nfsservctl, 5173),
+    (Call::Sethostname, 5165),
+    (Call::Setdomainname, 5166),
+    (Call::Vhangup, 5150),
+    (Call::Settimeofday, 5159),
+    (Call::ClockSettime, 5221),
+    (Call::Adjtimex, 5154),
+    (Call::ClockAdjtime, 5300),
     (Call::Bpf, 5315),
     (Call::PerfEventOpen, 5292),
     (Call::Userfaultfd, 5317),
@@ -768,7 +1529,27 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 5426),
     (Call::IoUringRegister, 5427),
     (Call::Syslog, 5101),
+    (Call::OpenByHandleAt, 5299),
+    (Call::FanotifyInit, 5295),
+    (Call::FanotifyMark, 5296),
     (Call::Clone3, 5435),
+    (Call::Ptrace, 5099),
+    (Call::ProcessVmReadv, 5304),
+    (Call::ProcessVmWritev, 5305),
+    (Call::PidfdGetfd, 5438),
+    (Call::Kcmp, 5306),
+    (Call::IoSetup, 5200),
+    (Call::IoDestroy, 5201),
+    (Call::IoSubmit, 5203),
+    (Call::IoCancel, 5204),
+    (Call::IoGetevents, 5202),
+    (Call::IoPgetevents, 5328),
+    (Call::GetMempolicy, 5228),
+    (Call::SetMempolicy, 5229),
+    (Call::SetMempolicyHomeNode, 5450),
+    (Call::Mbind, 5227),
+    (Call::MigratePages, 5246),
+    (Call::MovePages, 5267),
     (Call::Clone, 5055),
     (Call::Ioctl, 5015),
     (Call::Socket, 5040),
@@ -781,7 +1562,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 5446),
 ];
 
-/// The numbers of Linux on sparc (`arch/sparc/kernel/syscalls/syscall.tbl`).
+/// The numbers of Linux on sparc (`sparc/asm/unistd_32.h`).
 #[cfg(target_arch = "sparc")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 167),
@@ -809,6 +1590,17 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 51),
     (Call::Quotactl, 165),
     (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 254),
+    (Call::Sethostname, 88),
+    (Call::Setdomainname, 163),
+    (Call::Vhangup, 76),
+    (Call::Settimeofday, 122),
+    (Call::Stime, 233),
+    (Call::ClockSettime, 256),
+    (Call::ClockSettime64, 404),
+    (Call::Adjtimex, 219),
+    (Call::ClockAdjtime, 334),
+    (Call::ClockAdjtime64, 405),
     (Call::Bpf, 349),
     (Call::PerfEventOpen, 327),
     (Call::Userfaultfd, 352),
@@ -819,6 +1611,27 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 207),
+    (Call::OpenByHandleAt, 333),
+    (Call::FanotifyInit, 329),
+    (Call::FanotifyMark, 330),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 338),
+    (Call::ProcessVmWritev, 339),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 341),
+    (Call::IoSetup, 268),
+    (Call::IoDestroy, 269),
+    (Call::IoSubmit, 270),
+    (Call::IoCancel, 271),
+    (Call::IoGetevents, 272),
+    (Call::IoPgetevents, 361),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 304),
+    (Call::SetMempolicy, 305),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 303),
+    (Call::MigratePages, 302),
+    (Call::MovePages, 307),
     (Call::Clone, 217),
     (Call::Ioctl, 54),
     (Call::Socket, 97),
@@ -832,7 +1645,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on sparc64 (`arch/sparc/kernel/syscalls/syscall.tbl`).
+/// The numbers of Linux on sparc64 (`sparc/asm/unistd_64.h`).
 #[cfg(target_arch = "sparc64")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 167),
@@ -861,6 +1674,14 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Quotactl, 165),
     (Call::QuotactlFd, 443),
     (Call::Nfsservctl, 254),
+    (Call::Sethostname, 88),
+    (Call::Setdomainname, 163),
+    (Call::Vhangup, 76),
+    (Call::Settimeofday, 122),
+    (Call::Stime, 233),
+    (Call::ClockSettime, 256),
+    (Call::Adjtimex, 219),
+    (Call::ClockAdjtime, 334),
     (Call::Bpf, 349),
     (Call::PerfEventOpen, 327),
     (Call::Userfaultfd, 352),
@@ -871,6 +1692,26 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 207),
+    (Call::OpenByHandleAt, 333),
+    (Call::FanotifyInit, 329),
+    (Call::FanotifyMark, 330),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 338),
+    (Call::ProcessVmWritev, 339),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 341),
+    (Call::IoSetup, 268),
+    (Call::IoDestroy, 269),
+    (Call::IoSubmit, 270),
+    (Call::IoCancel, 271),
+    (Call::IoGetevents, 272),
+    (Call::IoPgetevents, 361),
+    (Call::GetMempolicy, 304),
+    (Call::SetMempolicy, 305),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 303),
+    (Call::MigratePages, 302),
+    (Call::MovePages, 307),
     (Call::Clone, 217),
     (Call::Ioctl, 54),
     (Call::Socket, 97),
@@ -884,7 +1725,7 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers of Linux on m68k (`arch/m68k/kernel/syscalls/syscall.tbl`).
+/// The numbers of Linux on m68k (`m68k/asm/unistd_32.h`).
 #[cfg(target_arch = "m68k")]
 const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Mount, 21),
@@ -912,6 +1753,17 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::Acct, 51),
     (Call::Quotactl, 131),
     (Call::QuotactlFd, 443),
+    (Call::Nfsservctl, 169),
+    (Call::Sethostname, 74),
+    (Call::Setdomainname, 121),
+    (Call::Vhangup, 111),
+    (Call::Settimeofday, 79),
+    (Call::Stime, 25),
+    (Call::ClockSettime, 259),
+    (Call::ClockSettime64, 404),
+    (Call::Adjtimex, 124),
+    (Call::ClockAdjtime, 342),
+    (Call::ClockAdjtime64, 405),
     (Call::Bpf, 354),
     (Call::PerfEventOpen, 332),
     (Call::Userfaultfd, 373),
@@ -922,7 +1774,27 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::IoUringEnter, 426),
     (Call::IoUringRegister, 427),
     (Call::Syslog, 103),
+    (Call::OpenByHandleAt, 341),
+    (Call::FanotifyInit, 337),
+    (Call::FanotifyMark, 338),
     (Call::Clone3, 435),
+    (Call::Ptrace, 26),
+    (Call::ProcessVmReadv, 345),
+    (Call::ProcessVmWritev, 346),
+    (Call::PidfdGetfd, 438),
+    (Call::Kcmp, 347),
+    (Call::IoSetup, 241),
+    (Call::IoDestroy, 242),
+    (Call::IoSubmit, 244),
+    (Call::IoCancel, 245),
+    (Call::IoGetevents, 243),
+    (Call::IoPgeteventsTime64, 416),
+    (Call::GetMempolicy, 269),
+    (Call::SetMempolicy, 270),
+    (Call::SetMempolicyHomeNode, 450),
+    (Call::Mbind, 268),
+    (Call::MigratePages, 287),
+    (Call::MovePages, 310),
     (Call::Clone, 120),
     (Call::Ioctl, 54),
     (Call::Socket, 356),
@@ -936,310 +1808,1087 @@ const TABLE: &[(Call, libc::c_long)] = &[
     (Call::LandlockRestrictSelf, 446),
 ];
 
-/// The numbers Linux gives to no call on x86-64, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The numbers every cell may call on x86-64, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(target_arch = "x86_64")]
-pub const UNSPENT: &[(u32, u32)] = &[(337, 423)];
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 15),
+    (17, 40),
+    (42, 43),
+    (45, 45),
+    (47, 49),
+    (51, 55),
+    (57, 100),
+    (102, 102),
+    (104, 133),
+    (135, 135),
+    (137, 138),
+    (140, 152),
+    (157, 158),
+    (160, 160),
+    (162, 162),
+    (186, 205),
+    (211, 211),
+    (213, 213),
+    (217, 226),
+    (228, 235),
+    (240, 245),
+    (247, 247),
+    (251, 255),
+    (257, 271),
+    (273, 278),
+    (280, 297),
+    (299, 299),
+    (302, 302),
+    (306, 306),
+    (309, 309),
+    (314, 319),
+    (322, 322),
+    (324, 332),
+    (334, 336),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
 
-/// The highest number Linux gives to a call on x86-64. A cell answers
-/// `ENOSYS` above it.
+/// The highest number Linux 6.19 gives to a call on x86-64.
 #[cfg(target_arch = "x86_64")]
-pub const HIGHEST: u32 = 469;
+pub const HIGHEST: u32 = 470;
 
-/// The numbers Linux gives to no call on x86, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The numbers every cell may call on x86, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(target_arch = "x86")]
-pub const UNSPENT: &[(u32, u32)] = &[(222, 223), (251, 251), (285, 285), (387, 392), (415, 415)];
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 16),
+    (18, 20),
+    (23, 24),
+    (27, 30),
+    (33, 34),
+    (36, 43),
+    (45, 50),
+    (55, 55),
+    (57, 57),
+    (59, 60),
+    (63, 67),
+    (70, 73),
+    (75, 78),
+    (80, 85),
+    (89, 97),
+    (99, 100),
+    (104, 109),
+    (114, 114),
+    (116, 119),
+    (122, 122),
+    (125, 126),
+    (132, 133),
+    (136, 136),
+    (138, 148),
+    (150, 165),
+    (168, 168),
+    (170, 187),
+    (190, 216),
+    (218, 221),
+    (224, 244),
+    (250, 250),
+    (252, 252),
+    (254, 256),
+    (258, 263),
+    (265, 272),
+    (277, 282),
+    (284, 284),
+    (289, 293),
+    (295, 309),
+    (311, 316),
+    (318, 335),
+    (337, 337),
+    (340, 340),
+    (344, 344),
+    (351, 356),
+    (358, 358),
+    (360, 362),
+    (364, 368),
+    (371, 373),
+    (375, 384),
+    (386, 386),
+    (393, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
 
-/// The highest number Linux gives to a call on x86. A cell answers
-/// `ENOSYS` above it.
+/// The highest number Linux 6.19 gives to a call on x86.
 #[cfg(target_arch = "x86")]
-pub const HIGHEST: u32 = 469;
+pub const HIGHEST: u32 = 470;
 
-/// The numbers Linux gives to no call on arm, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The numbers every cell may call on arm, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(target_arch = "arm")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (7, 7),
-    (13, 13),
-    (17, 18),
-    (22, 22),
-    (25, 25),
-    (27, 28),
-    (30, 32),
-    (35, 35),
-    (44, 44),
-    (48, 48),
-    (53, 53),
-    (56, 56),
-    (58, 59),
-    (68, 69),
-    (76, 76),
-    (82, 82),
-    (84, 84),
-    (89, 90),
-    (98, 98),
-    (101, 102),
-    (109, 110),
-    (112, 113),
-    (117, 117),
-    (123, 123),
-    (127, 127),
-    (130, 130),
-    (137, 137),
-    (166, 167),
-    (188, 189),
-    (222, 223),
-    (254, 255),
-    (402, 402),
-    (415, 415),
-    (447, 447),
-];
-
-/// The highest number Linux gives to a call on arm. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "arm")]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on generic, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-    target_arch = "csky",
-    target_arch = "hexagon"
-))]
-pub const UNSPENT: &[(u32, u32)] = &[];
-
-/// The highest number Linux gives to a call on generic. A cell answers
-/// `ENOSYS` above it.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-    target_arch = "loongarch64",
-    target_arch = "csky",
-    target_arch = "hexagon"
-))]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on powerpc, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
-#[cfg(target_arch = "powerpc")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (224, 224),
-    (257, 257),
-    (366, 377),
-    (389, 392),
-    (415, 415),
-    (447, 447),
-];
-
-/// The highest number Linux gives to a call on powerpc. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "powerpc")]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on powerpc64, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
-#[cfg(target_arch = "powerpc64")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (192, 197),
-    (204, 204),
-    (224, 224),
-    (226, 226),
-    (254, 254),
-    (257, 257),
-    (366, 377),
-    (389, 391),
-    (403, 423),
-    (447, 447),
-];
-
-/// The highest number Linux gives to a call on powerpc64. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "powerpc64")]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on s390x, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
-#[cfg(target_arch = "s390x")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (0, 0),
-    (13, 13),
-    (16, 18),
-    (23, 25),
-    (28, 28),
-    (31, 32),
-    (35, 35),
-    (44, 44),
-    (46, 47),
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 6),
+    (8, 12),
+    (14, 16),
+    (19, 20),
+    (23, 24),
+    (29, 29),
+    (33, 34),
+    (36, 43),
+    (45, 47),
     (49, 50),
-    (53, 53),
-    (56, 56),
-    (58, 59),
-    (68, 71),
-    (76, 76),
-    (80, 82),
-    (84, 84),
-    (95, 95),
-    (98, 98),
-    (101, 101),
+    (55, 55),
+    (57, 57),
+    (60, 60),
+    (63, 67),
+    (70, 73),
+    (75, 75),
+    (77, 78),
+    (80, 81),
+    (83, 83),
+    (85, 85),
+    (91, 97),
+    (99, 100),
+    (104, 108),
+    (114, 114),
+    (116, 116),
+    (118, 119),
+    (122, 122),
+    (125, 126),
+    (132, 133),
+    (136, 136),
+    (138, 148),
+    (150, 165),
+    (168, 168),
+    (170, 187),
+    (190, 217),
+    (219, 221),
+    (224, 242),
+    (248, 248),
+    (250, 252),
+    (256, 261),
+    (263, 270),
+    (274, 280),
+    (282, 283),
+    (285, 288),
+    (291, 295),
+    (297, 308),
+    (312, 312),
+    (314, 318),
+    (322, 336),
+    (338, 343),
+    (345, 346),
+    (348, 363),
+    (365, 366),
+    (369, 369),
+    (373, 373),
+    (380, 385),
+    (387, 387),
+    (389, 398),
+    (403, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+    (983041, 983046),
+];
+
+/// The highest number Linux 6.19 gives to a call on arm.
+#[cfg(target_arch = "arm")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on aarch64, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "aarch64")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (5, 17),
+    (19, 28),
+    (30, 38),
+    (43, 50),
+    (52, 57),
+    (59, 59),
+    (61, 88),
+    (90, 96),
+    (98, 103),
+    (107, 111),
+    (113, 115),
+    (118, 141),
+    (143, 160),
+    (163, 169),
+    (172, 197),
+    (199, 200),
+    (202, 205),
+    (207, 210),
+    (212, 216),
+    (221, 223),
+    (226, 233),
+    (240, 240),
+    (242, 243),
+    (260, 261),
+    (267, 267),
+    (274, 279),
+    (281, 281),
+    (283, 291),
+    (293, 293),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on aarch64.
+#[cfg(target_arch = "aarch64")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on riscv64, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "riscv64")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (5, 17),
+    (19, 28),
+    (30, 37),
+    (43, 50),
+    (52, 57),
+    (59, 59),
+    (61, 88),
+    (90, 96),
+    (98, 103),
+    (107, 111),
+    (113, 115),
+    (118, 141),
+    (143, 160),
+    (163, 169),
+    (172, 197),
+    (199, 200),
+    (202, 205),
+    (207, 210),
+    (212, 216),
+    (221, 223),
+    (226, 233),
+    (240, 240),
+    (242, 243),
+    (258, 261),
+    (267, 267),
+    (274, 279),
+    (281, 281),
+    (283, 291),
+    (293, 293),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on riscv64.
+#[cfg(target_arch = "riscv64")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on riscv32, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "riscv32")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (5, 17),
+    (19, 28),
+    (30, 37),
+    (43, 50),
+    (52, 57),
+    (59, 59),
+    (61, 71),
+    (74, 78),
+    (81, 85),
+    (90, 96),
+    (99, 100),
+    (102, 103),
+    (107, 107),
     (109, 109),
-    (113, 113),
-    (123, 123),
-    (138, 140),
-    (164, 166),
-    (170, 171),
-    (182, 182),
-    (192, 197),
-    (221, 221),
-    (223, 223),
+    (111, 111),
+    (118, 126),
+    (128, 136),
+    (138, 141),
+    (143, 160),
+    (165, 168),
+    (172, 181),
+    (184, 191),
+    (193, 197),
+    (199, 200),
+    (202, 205),
+    (207, 210),
+    (212, 216),
+    (221, 223),
+    (226, 233),
+    (240, 240),
     (242, 242),
-    (263, 264),
-    (387, 391),
-    (403, 423),
+    (258, 259),
+    (261, 261),
+    (267, 267),
+    (274, 279),
+    (281, 281),
+    (283, 291),
+    (293, 293),
+    (403, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
 ];
 
-/// The highest number Linux gives to a call on s390x. A cell answers
-/// `ENOSYS` above it.
+/// The highest number Linux 6.19 gives to a call on riscv32.
+#[cfg(target_arch = "riscv32")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on loongarch64, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "loongarch64")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (5, 17),
+    (19, 28),
+    (30, 37),
+    (43, 50),
+    (52, 57),
+    (59, 59),
+    (61, 88),
+    (90, 96),
+    (98, 103),
+    (107, 111),
+    (113, 115),
+    (118, 141),
+    (143, 160),
+    (165, 169),
+    (172, 197),
+    (199, 200),
+    (202, 205),
+    (207, 210),
+    (212, 216),
+    (221, 223),
+    (226, 233),
+    (240, 240),
+    (242, 243),
+    (260, 261),
+    (267, 267),
+    (274, 279),
+    (281, 281),
+    (283, 291),
+    (293, 293),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on loongarch64.
+#[cfg(target_arch = "loongarch64")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on generic-32, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(any(target_arch = "csky", target_arch = "hexagon"))]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (5, 17),
+    (19, 28),
+    (30, 38),
+    (43, 50),
+    (52, 57),
+    (59, 59),
+    (61, 88),
+    (90, 96),
+    (98, 103),
+    (107, 111),
+    (113, 115),
+    (118, 141),
+    (143, 160),
+    (163, 169),
+    (172, 197),
+    (199, 200),
+    (202, 205),
+    (207, 210),
+    (212, 216),
+    (221, 223),
+    (226, 233),
+    (240, 240),
+    (242, 245),
+    (260, 261),
+    (267, 267),
+    (274, 279),
+    (281, 281),
+    (283, 291),
+    (293, 293),
+    (403, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on generic-32.
+#[cfg(any(target_arch = "csky", target_arch = "hexagon"))]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on powerpc, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "powerpc")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 16),
+    (18, 20),
+    (23, 24),
+    (27, 30),
+    (33, 34),
+    (36, 43),
+    (45, 50),
+    (55, 55),
+    (57, 57),
+    (59, 60),
+    (63, 67),
+    (70, 73),
+    (75, 78),
+    (80, 85),
+    (89, 97),
+    (99, 100),
+    (104, 109),
+    (114, 114),
+    (116, 119),
+    (122, 122),
+    (125, 126),
+    (132, 133),
+    (136, 136),
+    (138, 148),
+    (150, 165),
+    (167, 167),
+    (169, 186),
+    (189, 197),
+    (202, 202),
+    (204, 223),
+    (226, 226),
+    (232, 234),
+    (236, 238),
+    (240, 244),
+    (246, 254),
+    (262, 267),
+    (272, 277),
+    (280, 281),
+    (283, 300),
+    (302, 309),
+    (311, 318),
+    (320, 322),
+    (325, 325),
+    (327, 328),
+    (330, 333),
+    (336, 340),
+    (342, 344),
+    (348, 348),
+    (355, 360),
+    (362, 362),
+    (365, 365),
+    (378, 381),
+    (383, 387),
+    (393, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on powerpc.
+#[cfg(target_arch = "powerpc")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on powerpc64, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "powerpc64")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 16),
+    (18, 20),
+    (23, 24),
+    (27, 30),
+    (33, 34),
+    (36, 43),
+    (45, 50),
+    (55, 55),
+    (57, 57),
+    (59, 60),
+    (63, 67),
+    (70, 73),
+    (75, 78),
+    (80, 85),
+    (89, 97),
+    (99, 100),
+    (104, 109),
+    (114, 114),
+    (116, 119),
+    (122, 122),
+    (125, 126),
+    (132, 133),
+    (136, 136),
+    (138, 148),
+    (150, 165),
+    (167, 167),
+    (169, 186),
+    (189, 191),
+    (202, 202),
+    (205, 223),
+    (232, 234),
+    (236, 238),
+    (240, 244),
+    (246, 253),
+    (262, 267),
+    (272, 277),
+    (280, 281),
+    (283, 300),
+    (302, 309),
+    (311, 318),
+    (320, 322),
+    (325, 325),
+    (327, 328),
+    (330, 333),
+    (336, 340),
+    (342, 344),
+    (348, 348),
+    (355, 360),
+    (362, 362),
+    (365, 365),
+    (378, 381),
+    (383, 387),
+    (392, 402),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on powerpc64.
+#[cfg(target_arch = "powerpc64")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on s390x, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(target_arch = "s390x")]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on mips-o32, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
-#[cfg(target_arch = "mips")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (0, 3999),
-    (4279, 4279),
-    (4369, 4392),
-    (4415, 4415),
-    (4447, 4447),
+pub const ALLOWED: &[(u32, u32)] = &[
+    (1, 12),
+    (14, 15),
+    (19, 20),
+    (27, 27),
+    (29, 30),
+    (33, 34),
+    (36, 43),
+    (45, 45),
+    (48, 48),
+    (55, 55),
+    (57, 57),
+    (60, 60),
+    (63, 67),
+    (72, 73),
+    (75, 75),
+    (77, 78),
+    (83, 83),
+    (85, 85),
+    (89, 94),
+    (96, 97),
+    (99, 100),
+    (104, 108),
+    (114, 114),
+    (116, 119),
+    (122, 122),
+    (125, 126),
+    (132, 133),
+    (136, 136),
+    (141, 148),
+    (150, 163),
+    (168, 168),
+    (172, 181),
+    (183, 187),
+    (190, 191),
+    (198, 216),
+    (218, 220),
+    (222, 222),
+    (224, 241),
+    (248, 258),
+    (260, 262),
+    (265, 266),
+    (271, 276),
+    (281, 286),
+    (288, 302),
+    (304, 309),
+    (311, 316),
+    (318, 330),
+    (334, 334),
+    (338, 338),
+    (345, 350),
+    (354, 354),
+    (356, 357),
+    (360, 362),
+    (364, 368),
+    (371, 377),
+    (379, 379),
+    (383, 386),
+    (392, 402),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
 ];
 
-/// The highest number Linux gives to a call on mips-o32. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "mips")]
-pub const HIGHEST: u32 = 4469;
+/// The highest number Linux 6.19 gives to a call on s390x.
+#[cfg(target_arch = "s390x")]
+pub const HIGHEST: u32 = 470;
 
-/// The numbers Linux gives to no call on mips-n32, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
-#[cfg(all(target_arch = "mips64", target_abi = "abin32"))]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (0, 5999),
-    (6242, 6242),
-    (6333, 6402),
-    (6415, 6415),
-    (6447, 6447),
+/// The numbers every cell may call on mips-o32, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "mips")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (4001, 4016),
+    (4019, 4020),
+    (4023, 4024),
+    (4027, 4027),
+    (4029, 4030),
+    (4033, 4034),
+    (4036, 4043),
+    (4045, 4050),
+    (4055, 4055),
+    (4057, 4057),
+    (4060, 4060),
+    (4063, 4067),
+    (4070, 4073),
+    (4075, 4078),
+    (4080, 4081),
+    (4083, 4083),
+    (4085, 4085),
+    (4089, 4097),
+    (4099, 4100),
+    (4104, 4108),
+    (4114, 4114),
+    (4116, 4119),
+    (4122, 4122),
+    (4125, 4126),
+    (4132, 4133),
+    (4136, 4136),
+    (4138, 4147),
+    (4149, 4149),
+    (4151, 4152),
+    (4154, 4173),
+    (4175, 4177),
+    (4181, 4182),
+    (4184, 4186),
+    (4188, 4188),
+    (4190, 4207),
+    (4210, 4215),
+    (4217, 4220),
+    (4222, 4240),
+    (4246, 4246),
+    (4248, 4250),
+    (4252, 4261),
+    (4263, 4267),
+    (4271, 4276),
+    (4278, 4278),
+    (4283, 4286),
+    (4288, 4302),
+    (4304, 4307),
+    (4309, 4310),
+    (4312, 4317),
+    (4319, 4332),
+    (4334, 4335),
+    (4338, 4338),
+    (4342, 4342),
+    (4349, 4354),
+    (4356, 4356),
+    (4358, 4367),
+    (4393, 4403),
+    (4406, 4414),
+    (4417, 4424),
+    (4434, 4434),
+    (4436, 4437),
+    (4439, 4439),
+    (4441, 4441),
+    (4444, 4446),
+    (4449, 4449),
+    (4452, 4453),
+    (4462, 4462),
 ];
 
-/// The highest number Linux gives to a call on mips-n32. A cell answers
-/// `ENOSYS` above it.
+/// The highest number Linux 6.19 gives to a call on mips-o32.
+#[cfg(target_arch = "mips")]
+pub const HIGHEST: u32 = 4470;
+
+/// The numbers every cell may call on mips-n32, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(all(target_arch = "mips64", target_abi = "abin32"))]
-pub const HIGHEST: u32 = 6469;
+pub const ALLOWED: &[(u32, u32)] = &[
+    (6000, 6014),
+    (6016, 6039),
+    (6041, 6042),
+    (6044, 6044),
+    (6046, 6048),
+    (6050, 6054),
+    (6056, 6098),
+    (6100, 6100),
+    (6102, 6132),
+    (6134, 6135),
+    (6137, 6149),
+    (6153, 6153),
+    (6155, 6155),
+    (6157, 6157),
+    (6178, 6192),
+    (6194, 6197),
+    (6199, 6199),
+    (6205, 6205),
+    (6207, 6209),
+    (6211, 6224),
+    (6226, 6230),
+    (6234, 6239),
+    (6241, 6241),
+    (6246, 6249),
+    (6251, 6265),
+    (6267, 6270),
+    (6272, 6273),
+    (6275, 6280),
+    (6282, 6295),
+    (6297, 6299),
+    (6302, 6302),
+    (6306, 6306),
+    (6313, 6318),
+    (6320, 6320),
+    (6322, 6331),
+    (6403, 6403),
+    (6406, 6414),
+    (6417, 6424),
+    (6434, 6434),
+    (6436, 6437),
+    (6439, 6439),
+    (6441, 6441),
+    (6444, 6446),
+    (6449, 6449),
+    (6452, 6453),
+    (6462, 6462),
+];
 
-/// The numbers Linux gives to no call on mips-n64, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The highest number Linux 6.19 gives to a call on mips-n32.
+#[cfg(all(target_arch = "mips64", target_abi = "abin32"))]
+pub const HIGHEST: u32 = 6470;
+
+/// The numbers every cell may call on mips-n64, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(all(target_arch = "mips64", not(target_abi = "abin32")))]
-pub const UNSPENT: &[(u32, u32)] = &[(0, 4999), (5238, 5238), (5329, 5423), (5447, 5447)];
+pub const ALLOWED: &[(u32, u32)] = &[
+    (5000, 5014),
+    (5016, 5039),
+    (5041, 5042),
+    (5044, 5044),
+    (5046, 5048),
+    (5050, 5054),
+    (5056, 5098),
+    (5100, 5100),
+    (5102, 5132),
+    (5134, 5135),
+    (5137, 5149),
+    (5153, 5153),
+    (5155, 5155),
+    (5157, 5157),
+    (5178, 5192),
+    (5194, 5197),
+    (5199, 5199),
+    (5205, 5205),
+    (5207, 5209),
+    (5211, 5220),
+    (5222, 5226),
+    (5230, 5235),
+    (5237, 5237),
+    (5242, 5245),
+    (5247, 5261),
+    (5263, 5266),
+    (5268, 5269),
+    (5271, 5276),
+    (5278, 5291),
+    (5293, 5294),
+    (5297, 5297),
+    (5301, 5301),
+    (5308, 5314),
+    (5316, 5316),
+    (5318, 5327),
+    (5424, 5424),
+    (5434, 5434),
+    (5436, 5437),
+    (5439, 5439),
+    (5441, 5441),
+    (5444, 5446),
+    (5449, 5449),
+    (5452, 5453),
+    (5462, 5462),
+];
 
-/// The highest number Linux gives to a call on mips-n64. A cell answers
-/// `ENOSYS` above it.
+/// The highest number Linux 6.19 gives to a call on mips-n64.
 #[cfg(all(target_arch = "mips64", not(target_abi = "abin32")))]
-pub const HIGHEST: u32 = 5469;
+pub const HIGHEST: u32 = 5470;
 
-/// The numbers Linux gives to no call on sparc, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The numbers every cell may call on sparc, whatever the arguments, as
+/// runs from the first to the last, in order.
 #[cfg(target_arch = "sparc")]
-pub const UNSPENT: &[(u32, u32)] = &[
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 17),
+    (19, 25),
+    (27, 44),
+    (46, 50),
+    (53, 53),
+    (56, 60),
+    (62, 75),
+    (77, 84),
+    (86, 87),
+    (89, 96),
+    (98, 113),
+    (115, 121),
+    (123, 132),
+    (134, 145),
+    (147, 147),
+    (150, 158),
+    (162, 162),
+    (166, 166),
+    (169, 183),
+    (185, 189),
+    (191, 191),
+    (193, 198),
+    (201, 202),
+    (204, 205),
+    (209, 212),
+    (214, 216),
+    (218, 218),
+    (220, 220),
+    (224, 224),
+    (228, 232),
+    (234, 250),
+    (252, 253),
+    (255, 255),
+    (257, 266),
+    (273, 280),
+    (284, 298),
+    (300, 301),
+    (308, 326),
+    (328, 328),
+    (331, 331),
+    (335, 335),
+    (340, 340),
+    (343, 348),
+    (350, 351),
+    (353, 353),
+    (355, 360),
+    (362, 365),
+    (393, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
+];
+
+/// The highest number Linux 6.19 gives to a call on sparc.
+#[cfg(target_arch = "sparc")]
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on sparc64, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "sparc64")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 17),
+    (19, 25),
+    (27, 30),
+    (33, 34),
+    (36, 43),
+    (46, 50),
     (52, 52),
-    (164, 164),
-    (366, 392),
-    (415, 415),
-    (435, 435),
-    (447, 447),
+    (57, 60),
+    (62, 68),
+    (71, 71),
+    (73, 75),
+    (78, 81),
+    (83, 83),
+    (86, 86),
+    (90, 90),
+    (92, 93),
+    (95, 96),
+    (98, 111),
+    (113, 113),
+    (116, 121),
+    (123, 132),
+    (134, 145),
+    (147, 147),
+    (150, 154),
+    (156, 158),
+    (162, 162),
+    (166, 166),
+    (169, 183),
+    (185, 189),
+    (191, 191),
+    (193, 198),
+    (201, 202),
+    (204, 205),
+    (209, 212),
+    (214, 216),
+    (218, 218),
+    (220, 220),
+    (224, 224),
+    (228, 230),
+    (232, 232),
+    (234, 250),
+    (252, 253),
+    (255, 255),
+    (257, 266),
+    (273, 280),
+    (284, 298),
+    (300, 301),
+    (308, 326),
+    (328, 328),
+    (331, 331),
+    (335, 335),
+    (340, 340),
+    (343, 348),
+    (350, 351),
+    (353, 353),
+    (355, 360),
+    (362, 365),
+    (392, 402),
+    (424, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
 ];
 
-/// The highest number Linux gives to a call on sparc. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "sparc")]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on sparc64, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The highest number Linux 6.19 gives to a call on sparc64.
 #[cfg(target_arch = "sparc64")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (31, 32),
-    (35, 35),
-    (44, 44),
-    (53, 53),
-    (56, 56),
-    (69, 70),
-    (72, 72),
-    (77, 77),
-    (82, 82),
-    (84, 84),
-    (87, 87),
-    (89, 89),
-    (91, 91),
-    (94, 94),
-    (112, 112),
-    (115, 115),
-    (155, 155),
-    (231, 231),
-    (366, 391),
-    (403, 423),
-    (435, 435),
-    (447, 447),
+pub const HIGHEST: u32 = 470;
+
+/// The numbers every cell may call on m68k, whatever the arguments, as
+/// runs from the first to the last, in order.
+#[cfg(target_arch = "m68k")]
+pub const ALLOWED: &[(u32, u32)] = &[
+    (0, 16),
+    (18, 20),
+    (23, 24),
+    (27, 30),
+    (33, 34),
+    (36, 43),
+    (45, 50),
+    (55, 55),
+    (57, 57),
+    (60, 60),
+    (63, 67),
+    (70, 73),
+    (75, 78),
+    (80, 85),
+    (89, 97),
+    (99, 100),
+    (104, 108),
+    (114, 114),
+    (116, 119),
+    (122, 123),
+    (125, 126),
+    (132, 133),
+    (136, 136),
+    (138, 148),
+    (150, 166),
+    (168, 168),
+    (170, 187),
+    (190, 216),
+    (220, 240),
+    (246, 247),
+    (249, 251),
+    (253, 258),
+    (260, 267),
+    (271, 277),
+    (282, 286),
+    (288, 302),
+    (304, 309),
+    (311, 312),
+    (314, 331),
+    (333, 336),
+    (339, 339),
+    (343, 343),
+    (349, 353),
+    (355, 355),
+    (357, 359),
+    (361, 365),
+    (368, 371),
+    (374, 384),
+    (393, 403),
+    (406, 414),
+    (417, 424),
+    (434, 434),
+    (436, 437),
+    (439, 439),
+    (441, 441),
+    (444, 446),
+    (449, 449),
+    (452, 453),
+    (462, 462),
 ];
 
-/// The highest number Linux gives to a call on sparc64. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "sparc64")]
-pub const HIGHEST: u32 = 469;
-
-/// The numbers Linux gives to no call on m68k, as runs from the first
-/// to the last. A cell answers `ENOSYS` to them, whatever a later kernel
-/// puts there.
+/// The highest number Linux 6.19 gives to a call on m68k.
 #[cfg(target_arch = "m68k")]
-pub const UNSPENT: &[(u32, u32)] = &[
-    (17, 17),
-    (31, 32),
-    (35, 35),
-    (44, 44),
-    (53, 53),
-    (56, 56),
-    (58, 59),
-    (98, 98),
-    (101, 101),
-    (109, 110),
-    (112, 113),
-    (137, 137),
-    (218, 219),
-    (278, 278),
-    (385, 392),
-    (415, 415),
-    (447, 447),
-];
-
-/// The highest number Linux gives to a call on m68k. A cell answers
-/// `ENOSYS` above it.
-#[cfg(target_arch = "m68k")]
-pub const HIGHEST: u32 = 469;
+pub const HIGHEST: u32 = 470;
 
 /// The identifier seccomp gives to the machine code of this program.
 /// x86-64: `AUDIT_ARCH_X86_64`.
@@ -1384,11 +3033,3 @@ pub const CLONE_FLAGS_ARGUMENT: u32 = 1;
 /// Which argument of `clone(2)` holds the flags.
 #[cfg(not(target_arch = "s390x"))]
 pub const CLONE_FLAGS_ARGUMENT: u32 = 0;
-
-/// Where the calls private to arm begin, above its whole
-/// table. A cell may make them: they change nothing a cell is kept from.
-#[cfg(target_arch = "arm")]
-pub const PRIVATE_FROM: Option<u32> = Some(0x000f_0000);
-/// Where the calls private to the machine begin, if it has any.
-#[cfg(not(any(target_arch = "arm")))]
-pub const PRIVATE_FROM: Option<u32> = None;

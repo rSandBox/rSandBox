@@ -33,6 +33,7 @@
 
 use crate::cell::{Plan, Spec};
 use crate::gate::{self, Name, Place, Rule};
+use crate::sign;
 use rsandbox_sys::linux as sys;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -223,6 +224,8 @@ pub struct Engagement {
     path: PathBuf,
     /// The SHA-256 of the file, as `sha256sum` says it.
     digest: String,
+    /// The key it is signed with, where one was asked for.
+    signed_by: Option<String>,
     /// The file as it was written.
     file: File,
     /// The first second of it, and the first second after it.
@@ -246,16 +249,52 @@ pub struct Stated {
     pub not_after: String,
     /// The SHA-256 of the file.
     pub digest: String,
+    /// The key whose signature the file was checked to have, by its name.
+    /// `None` where no key was asked for: nothing is said of a signature that
+    /// was not checked.
+    pub signed_by: Option<String>,
 }
 
-/// Read the engagement in the file at `path`.
-pub fn load(path: &Path) -> Result<Engagement, String> {
-    let said = |why: String| format!("the engagement '{}': {why}", path.display());
+/// The bytes of the file at `path`, up to one more than `longest`.
+fn bytes_of(path: &Path, longest: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .and_then(|file| file.take(LONGEST + 1).read_to_end(&mut bytes))
-        .map_err(|error| said(format!("cannot be read: {error}")))?;
-    read(&bytes, path).map_err(said)
+        .and_then(|file| file.take(longest + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("cannot be read: {error}"))?;
+    Ok(bytes)
+}
+
+/// Read the engagement in the file at `path`. With `key`, a file with a
+/// public key, it has to be signed with that key, by a signature beside it.
+pub fn load(path: &Path, key: Option<&Path>) -> Result<Engagement, String> {
+    let said = |why: String| format!("the engagement '{}': {why}", path.display());
+    let bytes = bytes_of(path, LONGEST).map_err(said)?;
+    let mut engagement = read(&bytes, path).map_err(said)?;
+    if let Some(key) = key {
+        let key = sign::Public::read(key)?;
+        // What was read is what the signature is held against.
+        signed(&bytes, path, &key).map_err(said)?;
+        engagement.signed_by = Some(key.id().to_string());
+    }
+    Ok(engagement)
+}
+
+/// Whether the engagement with these `bytes`, read from `path`, has a
+/// signature by `key` in the file beside it.
+fn signed(bytes: &[u8], path: &Path, key: &sign::Public) -> Result<(), String> {
+    let mut beside = path.as_os_str().to_os_string();
+    beside.push(".sig");
+    let beside = PathBuf::from(beside);
+    let said = |why: String| format!("its signature '{}': {why}", beside.display());
+    // The file is in it once more, a third longer.
+    let longest = LONGEST * 2;
+    let envelope = bytes_of(&beside, longest).map_err(said)?;
+    if envelope.len() as u64 > longest {
+        return Err(said("it is longer than one can be".to_string()));
+    }
+    let envelope =
+        std::str::from_utf8(&envelope).map_err(|_| said("it is not text".to_string()))?;
+    sign::holds(envelope, key, sign::ENGAGEMENT, bytes).map_err(said)
 }
 
 /// The engagement in the `bytes` of a file. What is digested is what is read:
@@ -323,6 +362,7 @@ pub fn read(bytes: &[u8], path: &Path) -> Result<Engagement, String> {
     Ok(Engagement {
         path: path.to_path_buf(),
         digest: crate::record::digest(bytes),
+        signed_by: None,
         file,
         begins,
         ends,
@@ -422,6 +462,7 @@ impl Engagement {
             reference: self.file.reference.clone(),
             not_after: self.file.not_after.clone(),
             digest: self.digest.clone(),
+            signed_by: self.signed_by.clone(),
         }
     }
 
@@ -680,6 +721,7 @@ struct Checked<'a> {
     /// `open`, `not-yet` or `over`.
     state: &'static str,
     digest: &'a str,
+    signed_by: Option<&'a str>,
     #[serde(flatten)]
     file: &'a File,
     /// The names in scope that no address is known for: without a range that
@@ -687,8 +729,9 @@ struct Checked<'a> {
     unpinned: Vec<String>,
 }
 
-/// `rsandbox engagement check FILE` and `rsandbox engagement pin FILE
-/// [NAME...]`.
+/// `rsandbox engagement check FILE [--engagement-key FILE]`, `rsandbox
+/// engagement pin FILE [NAME...]` and `rsandbox engagement sign FILE
+/// [--sign-key FILE]`.
 pub fn show(args: &[OsString]) -> ExitCode {
     let usage = |message: &str| {
         eprintln!("rsandbox engagement: {message}\n\n{}", crate::usage::USAGE);
@@ -696,15 +739,26 @@ pub fn show(args: &[OsString]) -> ExitCode {
     };
     let (Some(verb), Some(path)) = (args.first().and_then(|verb| verb.to_str()), args.get(1))
     else {
-        return usage("say what to do and with which file: check FILE, or pin FILE [NAME...]");
+        return usage(
+            "say what to do and with which file: check FILE, pin FILE [NAME...], or sign FILE",
+        );
     };
-    if !matches!(verb, "check" | "pin") {
-        return usage(&format!("'{verb}' is neither check nor pin"));
+    let option = match verb {
+        "check" => "--engagement-key",
+        "sign" => "--sign-key",
+        "pin" => "",
+        _ => return usage(&format!("'{verb}' is neither check, pin nor sign")),
+    };
+    let key = match &args[2..] {
+        _ if verb == "pin" => None,
+        [] => None,
+        [given, key] if given == option && !key.is_empty() => Some(Path::new(key)),
+        _ => return usage(&format!("{verb} takes one file, and {option} with a key")),
+    };
+    if verb == "sign" {
+        return put_a_name_to(Path::new(path), key);
     }
-    if verb == "check" && args.len() > 2 {
-        return usage("check takes one file");
-    }
-    let engagement = match load(Path::new(path)) {
+    let engagement = match load(Path::new(path), key) {
         Ok(engagement) => engagement,
         Err(why) => {
             eprintln!("rsandbox engagement: {why}");
@@ -745,6 +799,7 @@ impl Engagement {
         let checked = Checked {
             state,
             digest: &self.digest,
+            signed_by: self.signed_by.as_deref(),
             file: &self.file,
             unpinned: self
                 .unpinned()
@@ -823,6 +878,25 @@ impl Engagement {
             ..self.file.clone()
         };
         print(&pinned).err().unwrap_or(ExitCode::SUCCESS)
+    }
+}
+
+/// Print the signature of the engagement at `path`, by the key in the file
+/// `key` or by this user's own. What is no engagement is not signed.
+fn put_a_name_to(path: &Path, key: Option<&Path>) -> ExitCode {
+    let signed = bytes_of(path, LONGEST)
+        .and_then(|bytes| read(&bytes, path).map(|_| bytes))
+        .map_err(|why| format!("the engagement '{}': {why}", path.display()))
+        .and_then(|bytes| sign::engagement(&bytes, key).map_err(|error| error.to_string()));
+    match signed {
+        Ok(envelope) => {
+            println!("{envelope}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("rsandbox engagement: {why}");
+            ExitCode::from(1)
+        }
     }
 }
 

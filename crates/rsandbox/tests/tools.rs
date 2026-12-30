@@ -535,6 +535,115 @@ fn gcc_builds_in_the_profile_build() {
     assert!(!dir.join("hello").exists());
 }
 
+/// What the group `debug` is for, by the tools themselves: strace and gdb on
+/// a program of the cell, and the leak check of a program built with
+/// AddressSanitizer, which traces the program as it ends. The profile `build`
+/// opens the group; in a cell without it each of them says that it may not.
+#[test]
+fn a_program_is_traced_and_checked_for_leaks_where_the_calls_were_given() {
+    if unavailable() {
+        return;
+    }
+    let closed = |command: &[&str]| {
+        let dir = scratch("untraced");
+        Cell::profile("workspace", &dir).run(command)
+    };
+    if tool("tracer", &["strace"]).is_some() {
+        let command = [
+            "strace",
+            "-f",
+            "-e",
+            "trace=execve",
+            "sh",
+            "-c",
+            "exec true",
+        ];
+        let dir = scratch("strace");
+        let ran = Cell::profile("workspace", &dir)
+            .and(&["--calls", "debug"])
+            .run(&command)
+            .ended(0, "strace in the cell");
+        assert!(ran.err.contains("execve("), "{}", ran.describe());
+        let ran = closed(&command);
+        assert_ne!(ran.code(), 0, "{}", ran.describe());
+        assert!(
+            ran.err.contains("Operation not permitted"),
+            "{}",
+            ran.describe()
+        );
+        // The page of the calls says how to find one a program lacks: strace
+        // shows the calls that failed, by name.
+        let dir = scratch("strace-failed");
+        let ran = Cell::profile("workspace", &dir)
+            .and(&["--calls", "debug"])
+            .run(&["strace", "-f", "-Z", "unshare", "-U", "true"]);
+        assert!(
+            ran.err.contains("unshare(CLONE_NEWUSER") && ran.err.contains("EPERM"),
+            "{}",
+            ran.describe()
+        );
+    }
+    if tool("C compiler", &["gcc", "cc"]).is_none() {
+        return;
+    }
+    let dir = scratch("leak");
+    put(
+        &dir,
+        "leak.c",
+        "#include <stdlib.h>\n\
+         int main(int argc, char **argv) {\n\
+         \x20   char *lost = argc > 1 ? malloc(12345) : 0;\n\
+         \x20   if (lost) lost[0] = 1;\n\
+         \x20   lost = 0;\n\
+         \x20   return argc > 9 ? (int)(long)lost : 0;\n\
+         }\n",
+    );
+    // Not optimized: the block must be made and lost as written.
+    let built = Cell::profile("build", &dir).run(&[
+        "gcc",
+        "-g",
+        "-O0",
+        "-fsanitize=address",
+        "-o",
+        "leak",
+        "leak.c",
+    ]);
+    if built.code() != 0 {
+        missing(format!(
+            "this host builds nothing with AddressSanitizer: {}",
+            built.describe()
+        ));
+    } else {
+        let ran = Cell::profile("build", &dir).run(&["./leak", "lose"]);
+        assert_ne!(ran.code(), 0, "{}", ran.describe());
+        assert!(
+            ran.err.contains("detected memory leaks") && ran.err.contains("12345 byte"),
+            "{}",
+            ran.describe()
+        );
+        Cell::profile("build", &dir)
+            .run(&["./leak"])
+            .ended(0, "a program that loses nothing");
+        // Without the calls the check says that it cannot be made, and does
+        // not pass for one that found nothing.
+        let ran = Cell::profile("workspace", &dir).run(&["./leak", "lose"]);
+        assert_ne!(ran.code(), 0, "{}", ran.describe());
+        assert!(
+            !ran.err.contains("detected memory leaks"),
+            "{}",
+            ran.describe()
+        );
+    }
+    if tool("debugger", &["gdb"]).is_some() {
+        let script = "gcc -g -O0 -o plain leak.c && gdb -nx -batch -ex 'break main' -ex run \
+                      -ex 'print argc' -ex kill ./plain";
+        let ran = Cell::profile("build", &dir).run(&["sh", "-c", script]);
+        assert!(ran.out.contains("$1 = 1"), "{}", ran.describe());
+        let ran = Cell::profile("workspace", &dir).run(&["sh", "-c", script]);
+        assert!(!ran.out.contains("$1 = 1"), "{}", ran.describe());
+    }
+}
+
 #[test]
 fn cargo_builds_offline_with_the_registry_of_the_host_read_only() {
     if unavailable() {

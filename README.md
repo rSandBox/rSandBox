@@ -62,11 +62,13 @@ What it gives an agent platform:
   exceptions, where the read-only mount alone holds a grant: Landlock has no
   rule for a file's mode, owner, times or extended attributes; and it cannot
   make a directory stricter than one it is in, so a read-only grant inside a
-  writable one (`--rw . --ro ./.git`) is writable as far as Landlock knows. A seccomp
-  filter refuses the calls that could change the view (mount, new namespaces,
-  kernel modules, `io_uring`, `bpf` and others), and the two `ioctl` requests
-  that type into a terminal (`TIOCSTI`, `TIOCLINUX`), so a cell cannot put a
-  command into the shell that started it.
+  writable one (`--rw . --ro ./.git`) is writable as far as Landlock knows. A
+  seccomp filter denies by default: a cell may make the
+  [system calls on a list](docs/system-calls.md), and no other reaches the
+  kernel, not even one that a later kernel adds. Mounting, new namespaces,
+  kernel modules, `io_uring` and `bpf` are not on it. Nor are the two `ioctl`
+  requests that type into a terminal (`TIOCSTI`, `TIOCLINUX`), so a cell
+  cannot put a command into the shell that started it.
 - **Governance built in.** Before a call: what it could change, whether it
   could leak secrets, and whether a person must approve it. After a call: a
   JSON result line and a tamper-evident record.
@@ -101,19 +103,20 @@ graphical interface.
 
 ## Status
 
-**Version 0.2.1.** A working prototype, not yet independently audited.
+**Version 0.3.0.** A working prototype, not yet independently audited.
 
 - Tested on x86-64 Linux 6.18 (WSL2) and 7.0 (GitHub's runners).
 - Compiles for every Linux target the Rust toolchain publishes (35).
-- 392 tests; every input reader fuzzed (ten targets) on every pull
+- 442 tests; every input reader fuzzed (ten targets) on every pull
   request and nightly.
 
 Upgrade from any earlier version with `cargo install --locked rsandbox`.
-0.2.1 fixes bugs of 0.2.0 that let a cell reach or do more than it was
-granted. Versions 0.1.0 and 0.1.1 are superseded, and 0.1.1 is yanked on
-crates.io. From 0.1.x one change needs attention:
-a cell that could reach secrets and also has a way out is now refused unless
-a person approves it ([the exposure guard](#the-exposure-guard)). The
+0.3.0 fixes the [exposure guard](#the-exposure-guard), which missed credentials
+in three cases in 0.2.0 and 0.2.1, and lets a cell make only the
+system calls on a list. Two things may need an option now: a debugger outside
+the profile `build` (`--calls debug`), and a recorded cell that is granted your
+whole home, because the key that signs the record is in it. Earlier versions
+are superseded, and 0.1.1 is yanked on crates.io. The
 [changelog](CHANGELOG.md) has the details. Where the project is going, and
 why it does not embed a BSD, is in [docs/direction.md](docs/direction.md).
 
@@ -124,14 +127,14 @@ why it does not embed a BSD, is in [docs/direction.md](docs/direction.md).
 ```console
 $ cargo install --locked rsandbox
 $ rsandbox --version
-rsandbox 0.2.1
+rsandbox 0.3.0
 ```
 
 **As a static binary** for x86-64 Linux. Every release is built from its tag
 by the release workflow and attested by GitHub:
 
 ```console
-$ V=0.2.1
+$ V=0.3.0
 $ curl -LO https://github.com/rSandBox/rSandBox/releases/download/v$V/rsandbox-$V-x86_64-unknown-linux-musl.tar.gz
 $ curl -LO https://github.com/rSandBox/rSandBox/releases/download/v$V/SHA256SUMS
 $ sha256sum -c SHA256SUMS
@@ -191,6 +194,7 @@ when the cell ends.
 | `--memory SIZE` | the most memory the cell may hold, as `512M` or `2G` ([limits](#limits-results-and-capacity)) |
 | `--cpus N` | the processor time the cell may use, as `2` or `0.5` processors |
 | `--nodev` | no device files at all |
+| `--calls GROUP` | system calls beside [those every cell may make](docs/system-calls.md): `debug` for gdb, strace and leak checks, `aio` for libaio, `numa` for placing memory |
 | `--profile NAME\|FILE` | start from a named set of grants ([profiles](#profiles-and-rules)) |
 | `--confidential PATH` | mark a host path as confidential; grants nothing ([exposure](#the-exposure-guard)) |
 | `--approve` | a person approved what the profile or the exposure guard asks a person to approve |
@@ -300,6 +304,21 @@ file-reversible allow
 `~/.aws`, `~/.kube`, `~/.config/gh`, agent-harness logins, `.env` files, the
 session bus and others). It looks at names only; it never reads a file.
 
+**Check the walls on your own machine.** `plan` reads what the cell is meant
+to be. `plan --probe` builds that cell and tries its walls from inside, with a
+listener outside to hear whether anything came through. No command runs, and
+nothing leaves the machine. Do it once before you run something hostile, and
+again after a kernel update:
+
+```console
+$ rsandbox plan --probe --ro /usr --ro /etc \
+    | python3 -c 'import json,sys; w=json.load(sys.stdin)["walls"]; print(w["held"], *[t["wall"] for t in w["tried"] if not t["held"]])'
+True
+```
+
+The exit is `1` if a wall does not hold
+([what is tried](docs/architecture.md#the-walls-tried)).
+
 ### The exposure guard
 
 A prompt injection leaks data when one context holds **private data** and **a
@@ -346,8 +365,8 @@ through.) A cell that holds no way out skips that look altogether, so the
 guard costs a plain cell nothing measurable.
 
 `rsandbox plan` exits `0` when the cell would run, `3` when it would be
-refused, `1` when the grants cannot be read, and `2` for a mistake in the
-options.
+refused, `1` when the grants cannot be read or, with `--probe`, a wall does
+not hold, and `2` for a mistake in the options.
 
 ### Profiles and rules
 
@@ -491,6 +510,7 @@ allowed, nothing expanded); `ro_if_there` (granted only where the system has
 the directory and it is not a link into `/usr`); `env`; `pids`, `time`,
 `memory`, `cpus`, `tmpfs_size` and `nodev` (used where the command line
 names none); `reach` (rules as `--reach` takes them, added to the command
+line's); `calls` (groups as `--calls` takes them, added to the command
 line's); `confidential`; `rules`.
 A misspelt field makes the file invalid rather than quietly granting nothing.
 
@@ -534,6 +554,21 @@ time-limit 1
 Each line carries the SHA-256 of the line before it. The launcher writes it
 from outside the cell, so a cell can neither read nor change it.
 
+**Every line is signed** (Ed25519), by a key made for you on first use. Give
+somebody the record and the public key, and they can check who wrote it,
+offline, on a machine that has never seen yours:
+
+```console
+$ rsandbox public-key > lab.pem
+$ rsandbox verify work.jsonl --public-key lab.pem
+whole: 12 lines, the last ending at 5c1e…
+signed: every line, with the key given (9f0a…)
+```
+
+`rsandbox attest work.jsonl` prints the same lines as
+[in-toto](https://in-toto.io) attestations, for tools that check those. A cell
+that could read the signing key is refused.
+
 **Arguments and environment values are never stored.** Each is replaced by a
 keyed digest (HMAC-SHA-256 under a key of yours, made on first use at
 `~/.local/state/rsandbox/key`, mode 0600). You can still search for a value
@@ -544,7 +579,9 @@ the policy.
 `rsandbox verify FILE` checks the chain and names any line that was edited,
 moved or removed from the middle. A chain cannot show that the *newest* lines
 were removed, so keep the last digest elsewhere and check with
-`--expect-last HASH`. Exit `0` whole, `1` not whole, `2` usage error.
+`--expect-last HASH`, or with `--expect-line HASH` once the record has grown.
+Any time-stamping authority can [stamp that
+digest](docs/architecture.md#the-signature-of-a-line). Exit `0` whole, `1` not whole, `2` usage error.
 `--send-journal` also sends each line to journald (lines over 4,096 bytes are
 shortened to the id, outcome and digest).
 
@@ -662,14 +699,16 @@ arithmetic.
 Stated plainly, so nobody relies on what is not there:
 
 - **The kernel is shared.** A kernel exploit is outside what a cell can stop.
-  A microVM tier for high-risk calls is on the roadmap
-  ([direction](docs/direction.md)).
+  Where one is plausible, run rSandBox inside a VM
+  ([threat model](docs/threat-model.md)).
 - **Memory and processor limits need a delegated cgroup.** On a machine
   without a systemd user manager (or another cgroup this user owns), a cell
   that asks for `--memory` or `--cpus` is refused, and one that asks for
   neither can use the host's memory.
-- **The seccomp filter refuses a list of calls** and allows the rest. A
-  deny-by-default filter is planned.
+- **A program that needs a system call outside the list fails in a cell,**
+  with "Operation not permitted" or "Function not implemented". `--calls`
+  opens three groups; the rest stays closed. Under `--profile build` programs
+  may trace each other, under the other profiles not.
 - **A port grant is a port, not an address:** `--net 5432` reaches that port
   on loopback and everywhere else. Use `--reach` for destinations.
 - **`--listen` is exact only for sockets that were bound;** an unbound socket
@@ -687,10 +726,12 @@ Stated plainly, so nobody relies on what is not there:
   deeper in a writable directory than `plan` looks, or one that appears after
   the cell starts, is not counted. Covert channels (timing) are out of scope.
 - **`plan` looks, it does not prove:** a credential stored under an unknown
-  name, or deeper than it looks, is not found.
-- **The record is chained, not signed.** Whoever can write the file can change
-  it; the chain shows that but does not prevent it. A killed launcher writes no
-  line.
+  name, deeper than it looks, or as a hard link outside its store, is not
+  found. `plan --probe` tries the walls,
+  and says nothing of a hole in the kernel itself.
+- **The record is signed with your key.** Whoever has that key, which is every
+  program of yours outside a cell, can write a record anew. A digest or a time
+  stamp kept elsewhere shows that. A killed launcher writes no line.
 - **Hooks are not a boundary;** the MCP server is.
 - **The standard streams are passed as they are:** if the launcher runs on a
   terminal, the command can write to it.
@@ -727,9 +768,10 @@ machine does:
 ## Project
 
 **Direction.** rSandBox works *like* a BSD (jails, unveil, pledge, Capsicum,
-ZFS-style snapshots) without being one. The plan adds transactional
-workspaces, a microVM tier, signed receipts and policy that chooses isolation
-per call. See [docs/direction.md](docs/direction.md) and
+ZFS-style snapshots) without being one ([docs/direction.md](docs/direction.md)).
+What comes next serves one job: finding out whether a vulnerability report
+proves what it claims, with a small model on the same machine. The model
+designs experiments, cells run them, and a fixed rule decides. See
 [docs/roadmap.md](docs/roadmap.md).
 
 **What a cell contains.** [docs/threat-model.md](docs/threat-model.md) says
@@ -753,7 +795,7 @@ docs/                 direction, architecture, agents, integrations, tools, scal
                       NIST, Rust practices, research, roadmap
 ```
 
-Four direct dependencies: `libc`, `serde`, `serde_json`, `sha2`.
+Six direct dependencies: `ed25519-dalek`, `zeroize`, `libc`, `serde`, `serde_json`, `sha2`.
 
 **Contributing.** See [CONTRIBUTING.md](CONTRIBUTING.md). Most valuable now:
 test runs on other kernels and machines, a report from a kernel with Landlock

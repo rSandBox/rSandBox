@@ -80,6 +80,9 @@ pub struct Spec {
     pub cwd: PathBuf,
     /// Whether the device files are present.
     pub dev: bool,
+    /// The system calls the cell may make beside those every cell may, by
+    /// group, in order and without a double.
+    pub calls: Vec<sys::seccomp::Group>,
     /// How many processes the command and all it starts may run at once. Zero
     /// means no limit.
     pub max_processes: u64,
@@ -99,6 +102,11 @@ pub struct Spec {
     /// The file the record is digested under. `None` is this user's own key,
     /// which is made the first time it is needed.
     pub record_key: Option<PathBuf>,
+    /// The file with the private key the record is signed with. `None` is
+    /// this user's own key, which is made the first time it is needed.
+    pub sign_key: Option<PathBuf>,
+    /// Whether the record is kept without signatures.
+    pub unsigned: bool,
     /// Whether the line is sent to journald as well. It needs `record`.
     pub send_journal: bool,
     /// The profile the grants came from; `None` for none.
@@ -497,6 +505,7 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         env: Vec::new(),
         cwd: PathBuf::from("/"),
         dev: true,
+        calls: Vec::new(),
         max_processes: 0,
         limits: crate::limits::Limits::default(),
         network: None,
@@ -504,6 +513,8 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         notice: None,
         record: None,
         record_key: None,
+        sign_key: None,
+        unsigned: false,
         send_journal: false,
         profile: None,
         rules: Vec::new(),
@@ -513,10 +524,14 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
         engagement: None,
         id: String::new(),
     };
+    // The engagement and the key it is to be signed with are read once both
+    // are known.
+    let (mut engagement, mut engagement_key) = (None, None);
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         index += 1;
         if arg == "--" {
+            spec.engagement = held_to(engagement, engagement_key)?;
             together(&spec)?;
             return Ok((spec, Some(index)));
         }
@@ -629,6 +644,8 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
             Some("--record-key") => {
                 spec.record_key = Some(file(&value(&mut index)?, "--record-key")?)
             }
+            Some("--sign-key") => spec.sign_key = Some(file(&value(&mut index)?, "--sign-key")?),
+            Some("--unsigned") => spec.unsigned = true,
             Some("--send-journal") => spec.send_journal = true,
             Some("--approve") => spec.approve = true,
             Some("--confidential") => {
@@ -657,21 +674,80 @@ pub(crate) fn options(args: &[OsString]) -> Result<(Spec, Option<usize>), String
             }
             Some("--engagement") => {
                 let path = file(&value(&mut index)?, "--engagement")?;
-                if spec.engagement.is_some() {
+                if engagement.replace(path).is_some() {
                     return Err(
                         "--engagement was given twice: a cell is held to one, and which of two \
                          was meant cannot be known"
                             .to_string(),
                     );
                 }
-                spec.engagement = Some(crate::engagement::load(&path)?);
+            }
+            Some("--engagement-key") => {
+                let path = file(&value(&mut index)?, "--engagement-key")?;
+                if engagement_key.replace(path).is_some() {
+                    return Err(
+                        "--engagement-key was given twice: an engagement is signed by one, and \
+                         which of two was meant cannot be known"
+                            .to_string(),
+                    );
+                }
             }
             Some("--nodev") => spec.dev = false,
+            Some("--calls") => {
+                let group = calls("--calls", text(&value(&mut index)?)?)?;
+                spec.open(group);
+            }
             _ => return Err(format!("unknown option '{}'", option.to_string_lossy())),
         }
     }
+    spec.engagement = held_to(engagement, engagement_key)?;
     together(&spec)?;
     Ok((spec, None))
+}
+
+/// The group of system calls that `option` names.
+pub(crate) fn calls(option: &str, name: &str) -> Result<sys::seccomp::Group, String> {
+    sys::seccomp::Group::named(name).ok_or_else(|| {
+        let names = sys::seccomp::Group::ALL.map(sys::seccomp::Group::name);
+        format!(
+            "{option} names a group of system calls, and '{name}' is none of them: {}",
+            names.join(", ")
+        )
+    })
+}
+
+impl Spec {
+    /// Let the cell make the calls of `group` too.
+    pub(crate) fn open(&mut self, group: sys::seccomp::Group) {
+        self.calls.push(group);
+        self.calls.sort_unstable();
+        self.calls.dedup();
+    }
+
+    /// The groups of calls the cell may make beside every cell's, by name.
+    pub(crate) fn calls_said(&self) -> Vec<String> {
+        self.calls
+            .iter()
+            .map(|group| group.name().to_string())
+            .collect()
+    }
+}
+
+/// Read the engagement in the file named, which has to be signed with the key
+/// named where one is.
+fn held_to(
+    engagement: Option<PathBuf>,
+    key: Option<PathBuf>,
+) -> Result<Option<crate::engagement::Engagement>, String> {
+    match (engagement, key) {
+        (None, Some(_)) => Err(
+            "--engagement-key is the key an engagement is signed with, and no --engagement was \
+             given"
+                .to_string(),
+        ),
+        (None, None) => Ok(None),
+        (Some(path), key) => crate::engagement::load(&path, key.as_deref()).map(Some),
+    }
 }
 
 /// Say whether the options make sense together: what is right on its own may
@@ -680,6 +756,19 @@ fn together(spec: &Spec) -> Result<(), String> {
     if spec.tmpfs_size.is_some() && spec.tmpfs.is_empty() {
         return Err(
             "--tmpfs-size is the size of each --tmpfs directory, and none was given".to_string(),
+        );
+    }
+    if spec.record.is_none() && (spec.sign_key.is_some() || spec.unsigned) {
+        return Err(
+            "--sign-key and --unsigned say how a record is kept, and no --record was given"
+                .to_string(),
+        );
+    }
+    if spec.sign_key.is_some() && spec.unsigned {
+        return Err(
+            "--sign-key and --unsigned cannot be given together: a record is signed with the \
+             key, or it is not"
+                .to_string(),
         );
     }
     if spec.reach.is_none() {
@@ -771,7 +860,7 @@ fn split_option(arg: &OsString) -> Result<(OsString, Option<OsString>), String> 
 }
 
 /// Cut at the first `=`, or give the whole argument and nothing.
-fn split_at_first_equals(arg: &OsStr) -> (OsString, OsString) {
+pub(crate) fn split_at_first_equals(arg: &OsStr) -> (OsString, OsString) {
     let bytes = arg.as_encoded_bytes();
     match bytes.iter().position(|byte| *byte == b'=') {
         // `=` is ASCII, so cutting the bytes there never splits a character.
@@ -985,19 +1074,24 @@ pub fn run(
         .engagement
         .as_ref()
         .map(crate::engagement::Engagement::stated);
+    line.calls = spec.calls_said();
     line.memory_limit = spec.limits.memory;
     line.cpu_limit = spec.limits.cpu;
     line.tmpfs_size = (!spec.tmpfs.is_empty()).then(|| spec.tmpfs_size.unwrap_or(TMPFS_SIZE));
     line.gate = spec.reach.as_ref().map(|rules| {
         crate::notice::Gate::asked(crate::gate::Gate::port_for(&spec.id), rules.said())
     });
-    // The id, the record and its key before anything runs.
-    let key = id
+    // What the signals did before the cell. They are put back once its line is
+    // in the record: a request to stop that comes when the cell has ended has
+    // nothing left to stop, and would end the launcher before the line is kept.
+    let mut before = None;
+    // The id, the record and its keys before anything runs.
+    let keys = id
         .map_err(|error| io::Error::other(format!("cannot draw the cell's id: {error}")))
-        .and_then(|_id| key_for_the_record(&spec));
-    let outcome = if key.is_err() {
+        .and_then(|_id| keys_for_the_record(&spec));
+    let outcome = if keys.is_err() {
         Err(io::Error::other(
-            key.as_ref()
+            keys.as_ref()
                 .err()
                 .map_or_else(String::new, ToString::to_string),
         ))
@@ -1015,6 +1109,13 @@ pub fn run(
             );
             if let Some(host) = &mut line.host {
                 host.filter = filter_digest(&plan);
+            }
+            let signer = match &keys {
+                Ok(Some(keys)) => keys.signer.as_ref(),
+                _ => None,
+            };
+            if let Some(signer) = signer {
+                out_of_reach(signer, &plan).map_err(unrecorded)?;
             }
             // The engagement first: what it refuses, nobody can approve.
             if let Some(why) = spec
@@ -1041,7 +1142,8 @@ pub fn run(
                 if let Some(path) = &spec.record {
                     // A line for each connection through the gate, as it
                     // ends: the same record, the same chain.
-                    let connections = record::Connections::of(path, &spec.id, spec.send_journal);
+                    let connections =
+                        record::Connections::of(path, signer, &spec.id, spec.send_journal);
                     gate.tell_with(move |ended| connections.keep(ended).map(|_| ()));
                 }
             }
@@ -1049,9 +1151,9 @@ pub fn run(
             line.ready = served.is_some();
             let started = match served {
                 Some(started) => started,
-                None => begin(&mut plan, spec.limits, Some(command))?,
+                None => begin(&mut plan, spec.limits, Order::Command(command))?,
             };
-            let end = watch(&mut plan, started, &mut line, began);
+            let end = watch(&mut plan, started, &mut line, began, &mut before).map(|(end, _)| end);
             if let (Some(group), Ok(_)) = (&plan.group, &end) {
                 line.used(group.usage());
             }
@@ -1071,11 +1173,12 @@ pub fn run(
     // The line in the record, then the line about the cell: the second names
     // the first.
     let kept: io::Result<()> = (|| {
-        if let (Ok(Some(key)), Some(path)) = (&key, &spec.record) {
-            let mut record = record::Record::open(path).map_err(unrecorded)?;
+        if let (Ok(Some(keys)), Some(path)) = (&keys, &spec.record) {
+            let mut record =
+                record::Record::open(path, keys.signer.as_ref()).map_err(unrecorded)?;
             let prev = record.last().map_err(unrecorded)?;
             let entry = record::Entry::new(
-                key,
+                &keys.digests,
                 record::Launcher::mine(),
                 command,
                 &spec.env,
@@ -1097,6 +1200,11 @@ pub fn run(
         }
         Ok(())
     })();
+    // The line about the cell goes where the caller said, who may never read
+    // it: from here on a request to stop ends the launcher again.
+    if let Some(before) = &before {
+        sys::signal::restore(before);
+    }
     // What went wrong with the cell is said first, and what went wrong with
     // its record after it is said with it: neither hides the other.
     let outcome = match (kept, outcome) {
@@ -1110,10 +1218,18 @@ pub fn run(
     outcome
 }
 
-/// The record and its key, seen to before anything runs: a record that
+/// The keys of a record.
+struct Keys {
+    /// What arguments and values are digested under.
+    digests: record::Key,
+    /// Who signs each line; `None` where the record is kept without.
+    signer: Option<crate::sign::Signer>,
+}
+
+/// The record and its keys, seen to before anything runs: a record that
 /// cannot be written to, or a key that cannot be had, ends the cell there,
 /// and nothing runs. `None` when no record was asked for.
-fn key_for_the_record(spec: &Spec) -> io::Result<Option<record::Key>> {
+fn keys_for_the_record(spec: &Spec) -> io::Result<Option<Keys>> {
     let Some(path) = &spec.record else {
         return Ok(None);
     };
@@ -1125,11 +1241,49 @@ fn key_for_the_record(spec: &Spec) -> io::Result<Option<record::Key>> {
              /run/systemd/journal/socket), and --send-journal needs it",
         )));
     }
-    // The key first among what is made: a key that cannot be had leaves no
+    // The keys first among what is made: a key that cannot be had leaves no
     // record begun.
-    let key = record::Key::load(spec.record_key.as_deref()).map_err(unrecorded)?;
+    let digests = record::Key::load(spec.record_key.as_deref()).map_err(unrecorded)?;
+    let signer = if spec.unsigned {
+        None
+    } else {
+        Some(crate::sign::Signer::load(spec.sign_key.as_deref()).map_err(unrecorded)?)
+    };
     record::can_be_written(path).map_err(unrecorded)?;
-    Ok(Some(key))
+    Ok(Some(Keys { digests, signer }))
+}
+
+/// Refuse a cell that could read the key its own record is signed with: it
+/// could write any line in the launcher's name, and the signatures would say
+/// nothing.
+fn out_of_reach(signer: &crate::sign::Signer, plan: &Plan) -> io::Result<()> {
+    let key = signer.path();
+    // Where the file is, and where its name is: a link's place decides which
+    // key is read when the line is signed.
+    let named = key
+        .parent()
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            }
+        })
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .zip(key.file_name())
+        .map(|(dir, name)| dir.join(name));
+    for place in std::fs::canonicalize(key).ok().into_iter().chain(named) {
+        if let Some(grant) = crate::posture::shown_by(&place, plan)? {
+            return Err(io::Error::other(format!(
+                "the cell could reach the key that signs it, '{}', through the grant '{}', and \
+                 could then write what it likes in the launcher's name. Grant less, keep the key \
+                 elsewhere with --sign-key, or keep the record without signatures with --unsigned",
+                key.display(),
+                grant.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How an error of the record begins, as one of the line does.
@@ -1199,21 +1353,40 @@ impl Started {
     }
 }
 
+/// What a cell is started for.
+pub(crate) enum Order<'a> {
+    /// This command.
+    Command(&'a [OsString]),
+    /// One that is told later, to [`Started::tells`].
+    Later,
+    /// No command: its walls are tried.
+    Walls(&'a crate::walls::Walls),
+}
+
 /// What the command of a cell is to its processes.
 enum Runs<'a> {
     /// Known: it starts as soon as the cell is built.
     This(&'a [OsString]),
     /// Not known yet: the cell is built, and waits for it here.
     WhatComes(OwnedFd),
+    /// None: where it would start, the walls are tried.
+    Walls(&'a crate::walls::Walls),
 }
 
-/// Make what the cell of `plan` has outside itself, and start its processes:
-/// for `command`, or, where there is none yet, for what [`Started::tells`] is
-/// told.
+/// What the last process of the chain does.
+enum Does<'a> {
+    /// It becomes this command.
+    Run(&'a [OsString]),
+    /// It tries the walls, says what it found, and ends.
+    Try(&'a crate::walls::Walls),
+}
+
+/// Make what the cell of `plan` has outside itself, and start its processes
+/// for `order`.
 pub(crate) fn begin(
     plan: &mut Plan,
     limits: crate::limits::Limits,
-    command: Option<&[OsString]>,
+    order: Order<'_>,
 ) -> io::Result<Started> {
     if limits.any() {
         plan.group = Some(crate::limits::Group::make(&plan.id, limits)?);
@@ -1221,7 +1394,7 @@ pub(crate) fn begin(
     if let Some(dir) = &plan.owned_anchor {
         std::fs::create_dir(dir)?;
     }
-    let started = start(plan, command);
+    let started = start(plan, order);
     if started.is_err() {
         plan.clear_up();
     }
@@ -1229,7 +1402,7 @@ pub(crate) fn begin(
 }
 
 /// Start the chain.
-fn start(plan: &mut Plan, command: Option<&[OsString]>) -> io::Result<Started> {
+fn start(plan: &mut Plan, order: Order<'_>) -> io::Result<Started> {
     let caught = sys::signal::catch(&sys::SUPERVISOR_SIGNALS)?;
     // Whatever started the launcher may hold those signals back. A held-back
     // signal never reaches its handler, and the launcher would wait for good.
@@ -1246,20 +1419,22 @@ fn start(plan: &mut Plan, command: Option<&[OsString]>) -> io::Result<Started> {
     let (life_read, life_write) = sys::pipe()?;
     // A pair, and no pipe: where nobody hears any more, telling is an error
     // and raises no signal.
-    let told = match command {
-        Some(_) => None,
-        None => Some(sys::gate::pair()?),
+    let told = match order {
+        Order::Later => Some(sys::gate::pair()?),
+        Order::Command(_) | Order::Walls(_) => None,
     };
     let stage = match sys::fork().map_err(said_fork)? {
         sys::Fork::Child => {
-            let runs = match told {
-                Some((tells, hears)) => {
+            let runs = match (told, order) {
+                (Some((tells, hears)), _) => {
                     // The launcher's end: the cell must learn when that is
                     // let go of.
                     drop(tells);
                     Runs::WhatComes(hears)
                 }
-                None => Runs::This(command.unwrap_or_default()),
+                (None, Order::Command(command)) => Runs::This(command),
+                (None, Order::Walls(walls)) => Runs::Walls(walls),
+                (None, Order::Later) => Runs::This(&[]),
             };
             stage(plan, runs, launcher, news_write, life_read, life_write)
         }
@@ -1283,9 +1458,38 @@ fn start(plan: &mut Plan, command: Option<&[OsString]>) -> io::Result<Started> {
     })
 }
 
+/// Build the cell of `plan`, and try its walls in place of a command. The
+/// spec holds the cell's id.
+pub(crate) fn probe(spec: &Spec, plan: &mut Plan) -> io::Result<crate::walls::Answer> {
+    let walls = crate::walls::Walls::around(plan)?;
+    if let Some(gate) = &mut plan.gate {
+        // It is asked for what it must refuse.
+        gate.says_nothing();
+    }
+    let mut line = Line::asked(spec.id.clone(), None, Vec::new(), 0, false, None, None);
+    let started = begin(plan, spec.limits, Order::Walls(&walls))?;
+    let ended = watch(plan, started, &mut line, now(), &mut None);
+    plan.clear_up();
+    match (ended?, line.error) {
+        ((_, Some(found)), _) => walls.judged(&found),
+        (_, Some(why)) => Err(io::Error::other(why)),
+        _ => Err(io::Error::other(format!(
+            "the cell was built, and it ended before its walls were tried ({})",
+            line.ended
+        ))),
+    }
+}
+
 /// The launcher from here on: pass stop requests on, keep the time limit,
-/// report the end.
-fn watch(plan: &mut Plan, started: Started, line: &mut Line, began: u64) -> io::Result<End> {
+/// report the end; and with it what was found where walls were tried. The
+/// signals stay caught, and what they did before is left in `before`.
+fn watch(
+    plan: &mut Plan,
+    started: Started,
+    line: &mut Line,
+    began: u64,
+    before: &mut Option<sys::signal::Saved>,
+) -> io::Result<(End, Option<Vec<u8>>)> {
     let Started {
         stage,
         tells,
@@ -1293,6 +1497,7 @@ fn watch(plan: &mut Plan, started: Started, line: &mut Line, began: u64) -> io::
         life,
         caught,
     } = started;
+    *before = Some(caught);
     // It has its command, and is told no more.
     drop(tells);
     // The gate writes to sockets of programs that may be gone by then. A
@@ -1352,22 +1557,26 @@ fn watch(plan: &mut Plan, started: Started, line: &mut Line, began: u64) -> io::
     let ended = now();
     drop(life);
     let news = read_news(news_read);
-    sys::signal::restore(&caught);
-    let (command_at, failure) = news?;
+    let News {
+        started: command_at,
+        failure,
+        found,
+    } = news?;
     line.timed(began, command_at, ended);
     if timed_out.get() {
         line.ended_in("time-limit", None, None);
-        return Ok(End::TimedOut);
+        return Ok((End::TimedOut, None));
     }
     if let Some(why) = failure {
         // Nothing ran, whatever number the chain ended with: the cell could
         // not be built, or the command could not start, and that number is
         // not a command's.
         line.failed(&why, began, ended);
-        return Ok(match watched.end {
+        let end = match watched.end {
             sys::Exit::Code(code) => End::Code(code as u8),
             sys::Exit::Signal(signal) => End::BySignal(signal),
-        });
+        };
+        return Ok((end, None));
     }
     match watched.end {
         sys::Exit::Signal(signal) => {
@@ -1382,7 +1591,7 @@ fn watch(plan: &mut Plan, started: Started, line: &mut Line, began: u64) -> io::
                 None,
                 Some(signal),
             );
-            Ok(End::BySignal(signal))
+            Ok((End::BySignal(signal), found))
         }
         sys::Exit::Code(code) => {
             line.ended_in(
@@ -1396,25 +1605,35 @@ fn watch(plan: &mut Plan, started: Started, line: &mut Line, began: u64) -> io::
                 Some(code),
                 None,
             );
-            Ok(End::Code(code as u8))
+            Ok((End::Code(code as u8), found))
         }
     }
 }
 
-/// What the chain said on the launcher's pipe: the moment the command
-/// started, in the kernel's clock, where it did; and why it could not, where
-/// a process of the chain gave up. `None` for the moment when nothing came:
-/// the command never started.
-fn read_news(news: OwnedFd) -> io::Result<(Option<u64>, Option<String>)> {
+/// What the chain said on the launcher's pipe.
+#[derive(Debug, PartialEq, Eq)]
+struct News {
+    /// The moment the command started, in the kernel's clock. `None` when
+    /// nothing came: it never started.
+    started: Option<u64>,
+    /// Why it could not, where a process of the chain gave up.
+    failure: Option<String>,
+    /// What was found, where the walls were tried in place of a command.
+    found: Option<Vec<u8>>,
+}
+
+/// What the chain said on the launcher's pipe, which has ended.
+fn read_news(news: OwnedFd) -> io::Result<News> {
     let mut news = std::fs::File::from(news);
     let mut said = Vec::new();
     news.read_to_end(&mut said)?;
     Ok(understood(&said))
 }
 
-/// The two parts of the news, each behind its mark: a cell that could not be
-/// built says the second and never the first.
-fn understood(said: &[u8]) -> (Option<u64>, Option<String>) {
+/// The parts of the news, each behind its mark: a cell that could not be built
+/// says why and never when it started, and what was found of the walls comes
+/// alone after the start.
+fn understood(said: &[u8]) -> News {
     let (started, rest) = match said.split_first() {
         Some((&STARTED, rest)) => match rest.split_first_chunk::<8>() {
             Some((at, rest)) => (Some(u64::from_le_bytes(*at)), rest),
@@ -1422,16 +1641,23 @@ fn understood(said: &[u8]) -> (Option<u64>, Option<String>) {
         },
         _ => (None, said),
     };
-    let failure = match rest.split_first() {
-        Some((&FAILED, why)) => Some(String::from_utf8_lossy(why).into_owned()),
-        _ => None,
+    let (failure, found) = match rest.split_first() {
+        Some((&FAILED, why)) => (Some(String::from_utf8_lossy(why).into_owned()), None),
+        Some((&FOUND, found)) if started.is_some() => (None, Some(found.to_vec())),
+        _ => (None, None),
     };
-    (started, failure)
+    News {
+        started,
+        failure,
+        found,
+    }
 }
 
 /// The mark of the moment the command starts on the launcher's pipe, before
 /// that moment.
 const STARTED: u8 = b'S';
+/// The mark of what was found of the walls, before it.
+const FOUND: u8 = b'W';
 /// The mark of a failure on the launcher's pipe, before the sentence of it.
 const FAILED: u8 = b'F';
 /// The most of a sentence that is carried: a line stays a line.
@@ -1742,8 +1968,9 @@ fn init(
     // The cell is whole. One built before it was called for waits here, with
     // both locks closed on this process already, for what it is to run.
     let told;
-    let (cwd, command) = match runs {
-        Runs::This(command) => (plan.cwd.as_path(), command),
+    let (cwd, does) = match runs {
+        Runs::This(command) => (plan.cwd.as_path(), Does::Run(command)),
+        Runs::Walls(walls) => (plan.cwd.as_path(), Does::Try(walls)),
         // A request to stop is let through for as long as it waits, and ends
         // it: held back, it would be made of the command that comes next.
         Runs::WhatComes(hears) => match sys::signal::unblock(&sys::STOP_SIGNALS)
@@ -1756,7 +1983,7 @@ fn init(
                     say(&message);
                 }
                 told = heard;
-                (told.cwd.as_path(), told.command.as_slice())
+                (told.cwd.as_path(), Does::Run(&told.command))
             }
             // The launcher let go of the cell: nothing runs in it.
             Ok(None) => sys::exit_now(0),
@@ -1796,7 +2023,7 @@ fn init(
     // Requests to stop are held back over this fork, as they were for the
     // building: the command's process lets them through by itself.
     let payload = match sys::fork() {
-        Ok(sys::Fork::Child) => payload(plan, cwd, command, news),
+        Ok(sys::Fork::Child) => payload(plan, cwd, does, news),
         Ok(sys::Fork::Parent(payload)) => payload,
         Err(error) => fail(
             news,
@@ -1990,9 +2217,10 @@ fn lock(plan: &Plan) -> io::Result<()> {
     }
     if !plan.unlocked.off(Lock::Seccomp) {
         step(Point::Seccomp, "closing the seccomp lock", || {
-            let program = sys::seccomp::cell_program(filter_network(plan)).ok_or_else(|| {
-                io::Error::other("rSandBox has no system-call table for this machine")
-            })?;
+            let program = sys::seccomp::cell_program(filter_network(plan), &plan.calls)
+                .ok_or_else(|| {
+                    io::Error::other("rSandBox has no system-call table for this machine")
+                })?;
             sys::seccomp::install(&program)
         })?;
     }
@@ -2018,7 +2246,7 @@ fn filter_digest(plan: &Plan) -> Option<String> {
     if plan.unlocked.off(Lock::Seccomp) {
         return None;
     }
-    let program = sys::seccomp::cell_program(filter_network(plan))?;
+    let program = sys::seccomp::cell_program(filter_network(plan), &plan.calls)?;
     let digest = Sha256::digest(sys::seccomp::bytes_of(&program));
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
@@ -2129,9 +2357,9 @@ fn landlock(plan: &Plan) -> io::Result<()> {
     ruleset.restrict()
 }
 
-/// Forked from `init`: become the command. Never returns.
-fn payload(plan: &Plan, cwd: &Path, command: &[OsString], news: &mut std::fs::File) -> ! {
-    let (program, arguments) = (&command[0], &command[1..]);
+/// Forked from `init`: become the command, or try the walls in its place.
+/// Never returns.
+fn payload(plan: &Plan, cwd: &Path, does: Does<'_>, news: &mut std::fs::File) -> ! {
     let directory =
         test_point(Point::CommandDirectory).and_then(|()| std::env::set_current_dir(cwd));
     if let Err(error) = directory {
@@ -2175,6 +2403,19 @@ fn payload(plan: &Plan, cwd: &Path, command: &[OsString], news: &mut std::fs::Fi
             &format!("cannot prepare the command: {error}"),
         );
     }
+    let command = match does {
+        Does::Run(command) => command,
+        // With more than a command has: the rights over the cell's own
+        // namespaces are taken away by the `exec`, and there is none here. A
+        // wall that holds against this process holds against a command.
+        Does::Try(walls) => {
+            let mut found = vec![FOUND];
+            found.extend(walls.try_each(plan));
+            let _ = news.write_all(&found);
+            sys::exit_now(0)
+        }
+    };
+    let (program, arguments) = (&command[0], &command[1..]);
     if let Err(error) = test_point(Point::Find) {
         fail(news, BUILD_FAILED, &error.to_string());
     }
@@ -2946,6 +3187,8 @@ pub(crate) struct Plan {
     env: Vec<(String, String)>,
     cwd: PathBuf,
     dev: bool,
+    /// The groups of system calls opened beside those of every cell.
+    calls: Vec<sys::seccomp::Group>,
     max_processes: u64,
     /// The locks a test took off.
     unlocked: Unlocks,
@@ -3010,6 +3253,7 @@ pub(crate) struct Rest {
     tmpfs_size: u64,
     env: Vec<(String, String)>,
     dev: bool,
+    calls: Vec<sys::seccomp::Group>,
     max_processes: u64,
     unlocked: Unlocks,
     network: Option<Network>,
@@ -3334,6 +3578,7 @@ impl Plan {
             env,
             cwd: clean(&spec.cwd)?,
             dev: spec.dev,
+            calls: spec.calls.clone(),
             max_processes: spec.max_processes,
             unlocked,
             network,
@@ -3444,6 +3689,7 @@ impl Plan {
             tmpfs_size,
             env,
             dev,
+            calls,
             max_processes,
             unlocked,
             network,
@@ -3469,12 +3715,18 @@ impl Plan {
             tmpfs_size: *tmpfs_size,
             env: env.clone(),
             dev: *dev,
+            calls: calls.clone(),
             max_processes: *max_processes,
             unlocked: *unlocked,
             network: network.clone(),
             gate: gate.as_ref().map(crate::gate::Gate::port),
             id: id.clone(),
         }
+    }
+
+    /// The groups of system calls opened beside those of every cell.
+    pub(crate) fn groups(&self) -> &[sys::seccomp::Group] {
+        &self.calls
     }
 
     /// Where the command starts.
@@ -3858,16 +4110,28 @@ mod tests {
         let failed = |why: &str| [&[FAILED][..], why.as_bytes()].concat();
         // Longer than a moment, and a second mark where one would end.
         let why = "Fannot Fuild FFFF: attaching the grants";
-        assert_eq!(understood(&[]), (None, None));
-        assert_eq!(understood(&started), (Some(at), None));
-        assert_eq!(understood(&failed(why)), (None, Some(why.to_string())));
-        assert_eq!(understood(&failed("")), (None, Some(String::new())));
+        let news = |started: Option<u64>, failure: Option<&str>, found: Option<&[u8]>| News {
+            started,
+            failure: failure.map(str::to_string),
+            found: found.map(<[u8]>::to_vec),
+        };
+        assert_eq!(understood(&[]), news(None, None, None));
+        assert_eq!(understood(&started), news(Some(at), None, None));
+        assert_eq!(understood(&failed(why)), news(None, Some(why), None));
+        assert_eq!(understood(&failed("")), news(None, Some(""), None));
         assert_eq!(
             understood(&[&started[..], &failed(why)].concat()),
-            (Some(at), Some(why.to_string()))
+            news(Some(at), Some(why), None)
         );
         // Cut short, it says nothing that was not said.
-        assert_eq!(understood(&started[..5]), (None, None));
+        assert_eq!(understood(&started[..5]), news(None, None, None));
+        // What was found of the walls comes after the start, and never alone.
+        let found = [&[FOUND][..], b"[{}]"].concat();
+        assert_eq!(
+            understood(&[&started[..], &found].concat()),
+            news(Some(at), None, Some(b"[{}]"))
+        );
+        assert_eq!(understood(&found), news(None, None, None));
     }
 
     #[test]
@@ -4146,6 +4410,7 @@ mod tests {
                 env: Vec::new(),
                 cwd: PathBuf::from("/"),
                 dev: false,
+                calls: Vec::new(),
                 max_processes: 0,
                 unlocked: Unlocks::default(),
                 network: None,

@@ -342,7 +342,7 @@ impl Ahead {
             look,
             started: None,
         };
-        ahead.started = Some(cell::begin(&mut ahead.plan, spec.limits, None).ok()?);
+        ahead.started = Some(cell::begin(&mut ahead.plan, spec.limits, cell::Order::Later).ok()?);
         Some(ahead)
     }
 

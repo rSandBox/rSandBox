@@ -742,25 +742,38 @@ fn check(name: &str, rest: &[OsString]) -> Outcome {
                 )
             }
         }
-        // Numbers the kernel gives to no call, and the one above them all: a
-        // cell answers ENOSYS, whatever a later kernel puts there.
-        "unspent" => {
-            let numbers: Vec<u32> = syscalls::UNSPENT
-                .iter()
-                .flat_map(|&(first, last)| [first, last])
-                .chain([syscalls::HIGHEST + 1])
-                .collect();
-            let tried = numbers.len();
-            let mut went_through = Vec::new();
-            for number in numbers {
-                if sys::call(number).is_ok() {
-                    went_through.push(number);
-                }
-            }
-            if went_through.is_empty() {
-                Ok(format!("{tried} numbers given to no call were refused"))
+        // Every number that is not on the list of what a cell may call, made
+        // for real.
+        "unlisted" => {
+            let (tried, wrong) = crate::walls::refused_calls(&[]);
+            if wrong.is_empty() {
+                Ok(format!(
+                    "{tried} numbers that are not on the list were refused"
+                ))
             } else {
-                Err(format!("these went through: {went_through:?}"))
+                Err(format!(
+                    "not refused as they should be: {}",
+                    wrong.join("; ")
+                ))
+            }
+        }
+        // The answers to the calls of one group, each made on nothing: the
+        // kernel's own where the group is open, or no filter is.
+        "group" => {
+            let group = one(name, rest)?;
+            let said: Vec<String> = syscalls::Call::ALL
+                .into_iter()
+                .filter(|call| call.group().is_some_and(|of| of.name() == group))
+                .filter_map(|call| Some((call, u32::try_from(call.number()).ok()?)))
+                .map(|(call, number)| match sys::call(number) {
+                    Ok(answer) => format!("{call:?}: {answer}"),
+                    Err(error) => format!("{call:?}: {error}"),
+                })
+                .collect();
+            if said.is_empty() {
+                Err(format!("'{group}' opens no call"))
+            } else {
+                Ok(said.join("; "))
             }
         }
         // The cell's own process holds nothing a process of the cell may

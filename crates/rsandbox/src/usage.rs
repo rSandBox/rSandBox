@@ -18,18 +18,32 @@ USAGE:
                                  path or the paths given. Not for a debug build
     rsandbox run [GRANTS...] -- COMMAND
                                  run COMMAND inside a cell that holds only the grants
-    rsandbox plan [GRANTS...] [-- COMMAND]
+    rsandbox plan [--probe] [GRANTS...] [-- COMMAND]
                                  say, as JSON, what the cell could change and what it
                                  could reach, and whether its profile lets it run.
-                                 Nothing is built
-    rsandbox engagement check FILE
+                                 Nothing is built, unless --probe comes first: then the
+                                 cell is, and its walls are tried from inside in place
+                                 of COMMAND. The exit is 1 where one does not hold
+    rsandbox engagement check FILE [--engagement-key KEY]
                                  say, as JSON, what an engagement states, its digest and
                                  whether it is open now; the exit is 3 where it is not
     rsandbox engagement pin FILE [NAME...]
                                  print the file again, with every name in scope pinned to
                                  the addresses it resolves to now, and each NAME under one
-    rsandbox verify FILE [--expect-last HASH] [--json]
-                                 say whether a record is whole
+    rsandbox engagement sign FILE [--sign-key KEY]
+                                 print the signature of an engagement, to be kept beside
+                                 it as FILE.sig
+    rsandbox verify FILE [--public-key KEY]... [--expect-line HASH]
+                         [--expect-last HASH] [--json]
+                                 say whether a record is whole; with a public key, whether
+                                 every line is signed with it; and whether it still holds,
+                                 or ends at, the line whose digest a witness kept
+    rsandbox attest FILE [--cell ID] [--line N]
+                                 print the signed lines of a record as attestations, for
+                                 a verifier of in-toto and DSSE that knows no rSandBox
+    rsandbox public-key [KEY | --new KEY]
+                                 print the public half of the key that signs this user's
+                                 records, or of the one in KEY; --new makes one there
     rsandbox digest [--key FILE] [VALUE...]
                                  the keyed digests of values that are known, to look for
                                  them in a record; one value per line on the standard
@@ -62,6 +76,12 @@ GRANTS:
                                  by default
     --nodev                      no device files; otherwise null, zero, full, random,
                                  urandom, the cell's own pseudo-terminals and /dev/shm
+    --calls GROUP                system calls beside those every cell may make: debug,
+                                 to trace the cell's own processes (gdb, strace, the
+                                 leak check of AddressSanitizer); aio, for libaio;
+                                 numa, to place memory on the nodes of a large machine.
+                                 Every call that is not on the list is refused:
+                                 docs/system-calls.md
     --net [PORTS]                the host's network: TCP to any port, or only to PORTS,
                                  a list and ranges as 80,443,8000-8999
     --listen PORTS               TCP ports the cell may listen on, in the host's network
@@ -81,6 +101,8 @@ GRANTS:
                                  nothing runs, whoever approves; the gate refuses what
                                  is out of scope inside --reach, and an address that a
                                  name was not pinned to. The cell ends with it
+    --engagement-key KEY         the engagement has to be signed with this public key, by
+                                 the signature beside it in FILE.sig, or nothing runs
     --profile NAME | FILE        start from a profile's grants and add the rest: a
                                  built-in one (shell, build, workspace; browser,
                                  desktop or device for the host's tools; poc or
@@ -119,10 +141,16 @@ LIMITS AND REPORTS:
                                  SHA-256. The arguments and the values of the
                                  environment are keyed digests in it, never their
                                  text. With --reach, a line for every connection
-                                 as it ends. rsandbox verify reads it back
+                                 as it ends. rsandbox verify reads it back. Each line
+                                 is signed, and a cell that could read the key it is
+                                 signed with is refused
     --record-key FILE            the file holding the key they are digested under.
                                  This user's own by default, made the first time
                                  a record is asked for
+    --sign-key KEY               the file with the private key the record is signed with,
+                                 Ed25519 in PEM. This user's own by default, made the
+                                 first time a record is asked for
+    --unsigned                   keep the record without signatures
     --send-journal               send the line to journald as well, as a copy that
                                  holds what journald notes of whoever sent it.
                                  Needs --record

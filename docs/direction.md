@@ -9,6 +9,10 @@ questions the owner asked:
 3. What would make it excellent, fast and secure for AI agents, and
    different from what exists?
 
+The [roadmap](roadmap.md) has narrowed since: on 30 December 2026 the project
+took one speciality, and the microVM tier, Cedar and the rest of phases 3 to 6
+of this page were set aside. This page stays as the record of the decision.
+
 Every number below is labelled **measured** (run here, method given),
 **verified** (read in a primary source) or **reported** (secondary source).
 

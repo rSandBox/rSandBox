@@ -50,12 +50,16 @@ pub mod profiles;
 pub mod record;
 #[path = "../../crates/rsandbox/src/report.rs"]
 pub mod report;
+#[path = "../../crates/rsandbox/src/sign.rs"]
+pub mod sign;
 #[path = "../../crates/rsandbox/src/tls.rs"]
 pub mod tls;
 #[path = "../../crates/rsandbox/src/usage.rs"]
 pub mod usage;
 #[path = "../../crates/rsandbox/src/verify.rs"]
 pub mod verify;
+#[path = "../../crates/rsandbox/src/walls.rs"]
+pub mod walls;
 
 #[cfg(test)]
 mod declared {
@@ -98,6 +102,7 @@ mod declared {
                 "profiles",
                 "record",
                 "report",
+                "sign",
                 "tls",
                 "usage",
                 "verify",

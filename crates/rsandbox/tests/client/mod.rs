@@ -27,7 +27,10 @@ impl Client {
     /// Start the server with these arguments.
     pub fn start(args: &[&str]) -> Client {
         let mut command = Command::new(EXE);
-        command.arg("mcp").args(args);
+        command
+            .arg("mcp")
+            .args(args)
+            .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"));
         Client::from(command)
     }
 
